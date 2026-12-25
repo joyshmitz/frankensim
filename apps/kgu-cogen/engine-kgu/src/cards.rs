@@ -40,41 +40,65 @@ pub const NOMINAL_FREQUENCY_HZ: f64 = 50.0;
 // Passport efficiency curves and the fuel
 // ---------------------------------------------------------------------------
 
-/// The plant passport: electrical efficiency and thermal recovery against
-/// electrical load.
-///
-/// Origin: **passport**, SPEC 3.2 and `vkgu/station.py` (`ETA_EL`, `ETA_TH`).
-/// Between points the efficiency is interpolated linearly in load, as the
-/// station's simulator does. Below the first point the passport has no data;
-/// see [`PassportCard::fuel_for_electric_w`].
+/// Most points a [`LoadCurve`] holds.
+pub const LOAD_CURVE_POINTS: usize = 8;
+
+/// A quantity tabulated against electrical load [% of rated]: linear between
+/// its points, held at the end values outside them.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PassportCard {
-    /// `(load [% of rated], electrical efficiency [%])`, at the terminals.
-    pub electric_efficiency_pct: [(f64, f64); 5],
-    /// `(load [% of rated], recoverable heat [% of fuel power])`.
-    pub thermal_recovery_pct: [(f64, f64); 5],
+pub struct LoadCurve {
+    points: [(f64, f64); LOAD_CURVE_POINTS],
+    len: usize,
 }
 
-impl PassportCard {
-    /// The training station's passport.
-    pub const STATION: Self = Self {
-        electric_efficiency_pct: [
-            (30.0, 30.0),
-            (50.0, 35.0),
-            (75.0, 38.0),
-            (90.0, 39.3),
-            (100.0, 40.0),
-        ],
-        thermal_recovery_pct: [
-            (30.0, 49.0),
-            (50.0, 47.0),
-            (75.0, 45.0),
-            (90.0, 43.5),
-            (100.0, 43.0),
-        ],
-    };
+impl LoadCurve {
+    /// A curve through `points`, which must be one to eight in rising load.
+    #[must_use]
+    pub const fn new<const N: usize>(points: [(f64, f64); N]) -> Self {
+        assert!(N >= 1 && N <= LOAD_CURVE_POINTS);
+        let mut held = [(0.0, 0.0); LOAD_CURVE_POINTS];
+        let mut index = 0;
+        while index < N {
+            assert!(index == 0 || points[index].0 > points[index - 1].0);
+            held[index] = points[index];
+            index += 1;
+        }
+        Self { points: held, len: N }
+    }
 
-    fn interpolate(curve: &[(f64, f64); 5], load_pct: f64) -> f64 {
+    /// The same from values given as `load, value, load, value, ...`.
+    ///
+    /// # Errors
+    /// A number of points outside one to eight, loads that do not rise, or
+    /// values that are not positive.
+    pub fn from_pairs(values: &[f64]) -> Result<Self, String> {
+        let len = values.len() / 2;
+        if values.len() % 2 != 0 || len == 0 || len > LOAD_CURVE_POINTS {
+            return Err(format!("needs 1 to {LOAD_CURVE_POINTS} pairs of load and value"));
+        }
+        if !values.iter().all(|value| value.is_finite() && *value > 0.0) {
+            return Err("needs positive numbers".to_owned());
+        }
+        let mut points = [(0.0, 0.0); LOAD_CURVE_POINTS];
+        for (point, pair) in points.iter_mut().zip(values.chunks(2)) {
+            *point = (pair[0], pair[1]);
+        }
+        if points[..len].windows(2).any(|pair| pair[1].0 <= pair[0].0) {
+            return Err("needs loads in rising order".to_owned());
+        }
+        Ok(Self { points, len })
+    }
+
+    /// The points in rising load.
+    #[must_use]
+    pub fn points(&self) -> &[(f64, f64)] {
+        &self.points[..self.len]
+    }
+
+    /// The value at `load_pct`.
+    #[must_use]
+    pub fn at(&self, load_pct: f64) -> f64 {
+        let curve = self.points();
         if load_pct <= curve[0].0 {
             return curve[0].1;
         }
@@ -84,37 +108,95 @@ impl PassportCard {
                 return y0 + (y1 - y0) * (load_pct - x0) / (x1 - x0);
             }
         }
-        curve[4].1
+        curve[curve.len() - 1].1
+    }
+
+    /// The curve with every value replaced by `value(load, value)`.
+    #[must_use]
+    pub fn map(&self, value: impl Fn(f64, f64) -> f64) -> Self {
+        let mut mapped = *self;
+        for point in &mut mapped.points[..self.len] {
+            point.1 = value(point.0, point.1);
+        }
+        mapped
+    }
+}
+
+/// The plant passport: ratings, electrical efficiency and thermal recovery
+/// against electrical load.
+///
+/// Origin of the station's: **passport**, SPEC 3.2 and `vkgu/station.py`
+/// (`ETA_EL`, `ETA_TH`). Between points the efficiency is interpolated
+/// linearly in load, as the station's simulator does. Below the first point
+/// the passport has no data; see [`PassportCard::fuel_for_electric_w`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PassportCard {
+    /// Rated electrical power at the generator terminals [W].
+    pub rated_electric_w: f64,
+    /// Rated crankshaft speed [rpm].
+    pub rated_speed_rpm: f64,
+    /// `(load [% of rated], electrical efficiency [%])`, at the terminals.
+    /// At least two points.
+    pub electric_efficiency_pct: LoadCurve,
+    /// `(load [% of rated], recoverable heat [% of fuel power])`.
+    pub thermal_recovery_pct: LoadCurve,
+}
+
+impl PassportCard {
+    /// The training station's passport.
+    pub const STATION: Self = Self {
+        rated_electric_w: RATED_ELECTRIC_W,
+        rated_speed_rpm: RATED_SPEED_RPM,
+        electric_efficiency_pct: LoadCurve::new([
+            (30.0, 30.0),
+            (50.0, 35.0),
+            (75.0, 38.0),
+            (90.0, 39.3),
+            (100.0, 40.0),
+        ]),
+        thermal_recovery_pct: LoadCurve::new([
+            (30.0, 49.0),
+            (50.0, 47.0),
+            (75.0, 45.0),
+            (90.0, 43.5),
+            (100.0, 43.0),
+        ]),
+    };
+
+    /// Rated crankshaft speed [rad/s].
+    #[must_use]
+    pub fn rated_omega_rad_s(&self) -> f64 {
+        self.rated_speed_rpm * PI / 30.0
     }
 
     /// Passport electrical efficiency [-] at `load_frac` of rated power,
     /// held at the end values outside the tabulated range.
     #[must_use]
     pub fn electric_efficiency(&self, load_frac: f64) -> f64 {
-        Self::interpolate(&self.electric_efficiency_pct, 100.0 * load_frac) / 100.0
+        self.electric_efficiency_pct.at(100.0 * load_frac) / 100.0
     }
 
     /// Passport thermal recovery [-] (recoverable heat over fuel power) at
     /// `load_frac`, held at the end values outside the tabulated range.
     #[must_use]
     pub fn thermal_recovery(&self, load_frac: f64) -> f64 {
-        Self::interpolate(&self.thermal_recovery_pct, 100.0 * load_frac) / 100.0
+        self.thermal_recovery_pct.at(100.0 * load_frac) / 100.0
     }
 
     /// Slope [W fuel per W electric] and intercept [W fuel] of the Willans
     /// line through the two lowest passport points.
     ///
-    /// **Assumption**, not passport data: below 30 % load the passport is
-    /// silent, and the fuel line of the 30-50 % segment is continued to zero
-    /// load. Its intercept is the fuel the engine burns at rated speed with
-    /// no electrical output (357 kW for the station's passport, 14 % of the
-    /// rated fuel power).
+    /// **Assumption**, not passport data: below its first point (30 % load for
+    /// the station) the passport is silent, and the fuel line of the first
+    /// segment is continued to zero load. Its intercept is the fuel the engine
+    /// burns at rated speed with no electrical output (357 kW for the
+    /// station's passport, 14 % of the rated fuel power).
     #[must_use]
     pub fn willans_line(&self) -> (f64, f64) {
-        let (l0, e0) = self.electric_efficiency_pct[0];
-        let (l1, e1) = self.electric_efficiency_pct[1];
-        let p0 = RATED_ELECTRIC_W * l0 / 100.0;
-        let p1 = RATED_ELECTRIC_W * l1 / 100.0;
+        let points = self.electric_efficiency_pct.points();
+        let ((l0, e0), (l1, e1)) = (points[0], points[1]);
+        let p0 = self.rated_electric_w * l0 / 100.0;
+        let p1 = self.rated_electric_w * l1 / 100.0;
         let f0 = p0 / (e0 / 100.0);
         let f1 = p1 / (e1 / 100.0);
         let slope = (f1 - f0) / (p1 - p0);
@@ -129,9 +211,9 @@ impl PassportCard {
     /// (less fuel than the no-load line needs).
     #[must_use]
     pub fn fuel_for_electric_w(&self, electric_w: f64) -> f64 {
-        let first = RATED_ELECTRIC_W * self.electric_efficiency_pct[0].0 / 100.0;
+        let first = self.rated_electric_w * self.electric_efficiency_pct.points()[0].0 / 100.0;
         if electric_w >= first {
-            electric_w / self.electric_efficiency(electric_w / RATED_ELECTRIC_W)
+            electric_w / self.electric_efficiency(electric_w / self.rated_electric_w)
         } else {
             let (slope, intercept) = self.willans_line();
             intercept + slope * electric_w
@@ -143,14 +225,15 @@ impl PassportCard {
     /// (efficiency linear in power gives `P = a F / (1 - b F)`).
     #[must_use]
     pub fn electric_for_fuel_w(&self, fuel_w: f64) -> f64 {
-        let points = &self.electric_efficiency_pct;
-        let power = |index: usize| RATED_ELECTRIC_W * points[index].0 / 100.0;
+        let points = self.electric_efficiency_pct.points();
+        let last = points.len() - 1;
+        let power = |index: usize| self.rated_electric_w * points[index].0 / 100.0;
         let fuel = |index: usize| power(index) / (points[index].1 / 100.0);
         if fuel_w <= fuel(0) {
             let (slope, intercept) = self.willans_line();
             return (fuel_w - intercept) / slope;
         }
-        for index in 0..4 {
+        for index in 0..last {
             if fuel_w <= fuel(index + 1) {
                 // eta = a + b P on this segment.
                 let (p0, p1) = (power(index), power(index + 1));
@@ -161,7 +244,7 @@ impl PassportCard {
             }
         }
         // Above the last point the efficiency is held.
-        fuel_w * points[4].1 / 100.0
+        fuel_w * points[last].1 / 100.0
     }
 }
 
@@ -195,6 +278,10 @@ pub struct FuelGasCard {
     pub cp_j_kg_k: f64,
     /// Isentropic exponent [-] (assumed: methane near 290 K).
     pub isentropic_exponent: f64,
+    /// Temperature of the combustion air [K]: the zero of the fuel's and the
+    /// exhaust's sensible heat, so that air brings none. It need not be the
+    /// temperature the cubic metre is counted at.
+    pub datum_temperature_k: f64,
 }
 
 /// Molar gas constant [J/(mol K)] (exact SI value).
@@ -209,6 +296,7 @@ impl FuelGasCard {
         molar_mass_kg_mol: 16.043e-3,
         cp_j_kg_k: 2_200.0,
         isentropic_exponent: 1.31,
+        datum_temperature_k: 293.15,
     };
 
     /// Specific gas constant [J/(kg K)].
@@ -230,18 +318,18 @@ impl FuelGasCard {
     }
 
     /// Specific enthalpy [J/kg] on the stream's datum: products of complete
-    /// combustion at the standard temperature with water as vapour. The
+    /// combustion at the datum temperature with water as vapour. The
     /// chemical part is the lower heating value; the sensible part is the
-    /// gas's own heat above the standard temperature.
+    /// gas's own heat above the datum temperature.
     #[must_use]
     pub fn specific_enthalpy_j_kg(&self, temperature_k: f64) -> f64 {
-        self.lower_heating_value_j_kg() + self.cp_j_kg_k * (temperature_k - self.standard_temperature_k)
+        self.lower_heating_value_j_kg() + self.cp_j_kg_k * (temperature_k - self.datum_temperature_k)
     }
 
     /// Temperature [K] of gas with that specific enthalpy.
     #[must_use]
     pub fn temperature_k(&self, specific_enthalpy_j_kg: f64) -> f64 {
-        self.standard_temperature_k
+        self.datum_temperature_k
             + (specific_enthalpy_j_kg - self.lower_heating_value_j_kg()) / self.cp_j_kg_k
     }
 }
@@ -339,6 +427,8 @@ pub fn orifice_mass_flux_kg_m2_s(
 pub struct FrictionCard {
     /// Friction torque at rated speed [N m].
     pub rated_torque_nm: f64,
+    /// Rated speed [rad/s].
+    pub rated_omega_rad_s: f64,
     /// Share of it that does not depend on speed [-] (assumed).
     pub constant_share: f64,
     /// Speed scale of the `tanh` that takes the torque through zero [rad/s].
@@ -352,7 +442,7 @@ impl FrictionCard {
     pub fn torque_nm(&self, omega_rad_s: f64) -> f64 {
         let magnitude = self.rated_torque_nm
             * (self.constant_share
-                + (1.0 - self.constant_share) * omega_rad_s.abs() / RATED_OMEGA_RAD_S);
+                + (1.0 - self.constant_share) * omega_rad_s.abs() / self.rated_omega_rad_s);
         magnitude * (omega_rad_s / self.regularisation_rad_s).tanh()
     }
 }
@@ -425,10 +515,13 @@ pub struct IndicatedWorkCard {
 }
 
 impl IndicatedWorkCard {
+    /// Largest output of the loss table over the rated output [-].
+    pub const LOSS_TABLE_SPAN: f64 = 1.6;
+
     /// Fit the card to `passport` through the generator loss `loss_w(P)`.
     pub fn fitted(passport: PassportCard, loss_w: impl Fn(f64) -> f64) -> Self {
         const POINTS: usize = 65;
-        let span = 1.6 * RATED_ELECTRIC_W;
+        let span = Self::LOSS_TABLE_SPAN * passport.rated_electric_w;
         let generator_loss_w: Vec<f64> = (0..POINTS)
             .map(|index| loss_w(span * index as f64 / (POINTS - 1) as f64))
             .collect();
@@ -473,8 +566,10 @@ impl IndicatedWorkCard {
     /// The friction card that goes with this fit.
     #[must_use]
     pub fn friction(&self) -> FrictionCard {
+        let rated_omega_rad_s = self.passport.rated_omega_rad_s();
         FrictionCard {
-            rated_torque_nm: self.rated_friction_w / RATED_OMEGA_RAD_S,
+            rated_torque_nm: self.rated_friction_w / rated_omega_rad_s,
+            rated_omega_rad_s,
             constant_share: 0.60,
             regularisation_rad_s: 1.0,
         }
@@ -490,20 +585,55 @@ impl IndicatedWorkCard {
 /// the oil and reaches the jacket coolant through the oil cooler. With the
 /// station's passport the jacket then carries 22 % of the fuel power at rated
 /// load and the exhaust 36 %.
+///
+/// Both shares may depend on load: a machine whose passport states its heat
+/// balance has them **fitted** to it ([`Self::fitted_to_heat`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatSplitCard {
     /// Share of the non-work heat that enters the jacket coolant [-].
-    pub wall_share: f64,
+    pub wall_share: LoadCurve,
     /// Share of the fuel power radiated and convected to the room [-].
-    pub radiation_share: f64,
+    pub radiation_share: LoadCurve,
 }
 
 impl HeatSplitCard {
     /// The assumed split.
     pub const ASSUMED: Self = Self {
-        wall_share: 0.30,
-        radiation_share: 0.025,
+        wall_share: LoadCurve::new([(100.0, 0.30)]),
+        radiation_share: LoadCurve::new([(100.0, 0.025)]),
     };
+
+    /// The split that gives the passport's jacket heat and the heat that
+    /// leaves the engine by neither jacket nor exhaust, both in kW against
+    /// load. A curve that is not given keeps the share it has.
+    ///
+    /// # Errors
+    /// Jacket heat below the friction heat, which reaches the jacket anyway,
+    /// or shares that leave nothing for the exhaust.
+    pub fn fitted_to_heat(
+        mut self,
+        work: &IndicatedWorkCard,
+        jacket_heat_kw: Option<LoadCurve>,
+        other_heat_kw: Option<LoadCurve>,
+    ) -> Result<Self, String> {
+        let passport = &work.passport;
+        let fuel = |load: f64| passport.fuel_for_electric_w(passport.rated_electric_w * load / 100.0);
+        if let Some(heat) = other_heat_kw {
+            self.radiation_share = heat.map(|load, kw| 1.0e3 * kw / fuel(load));
+        }
+        if let Some(heat) = jacket_heat_kw {
+            self.wall_share = heat.map(|load, kw| {
+                (1.0e3 * kw - work.rated_friction_w)
+                    / (fuel(load) - work.indicated_power_w(fuel(load)))
+            });
+        }
+        for curve in [&self.wall_share, &self.radiation_share] {
+            if curve.points().iter().any(|(_, share)| !(*share > 0.0 && *share < 1.0)) {
+                return Err("the heat balance leaves a share outside 0 to 1".to_owned());
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// Limits of the combustion model. Origin: **assumed**.
@@ -734,6 +864,8 @@ pub struct ControllerSetpoints {
     /// the order of the station simulator's 90 s of starting and 30 s of
     /// synchronising (`vkgu/station.py`: `START_S`, `SYNC_S`).
     pub warm_up_time_s: f64,
+    /// Rated electrical power the load reference is a share of [W].
+    pub rated_electric_w: f64,
     /// Largest valve demand while running up [-].
     pub start_fuel_limit: f64,
     /// Crankshaft speed at which gas and ignition are switched on [rad/s].
@@ -803,6 +935,7 @@ impl ControllerSetpoints {
         pre_lubrication_time_s: 30.0,
         purge_time_s: 5.0,
         warm_up_time_s: 45.0,
+        rated_electric_w: RATED_ELECTRIC_W,
         start_fuel_limit: 0.50,
         firing_speed_rad_s: 120.0 * PI / 30.0,
         starter_release_rad_s: 300.0 * PI / 30.0,
@@ -1068,8 +1201,8 @@ impl MeterCard {
 /// mass flow; with these numbers it is about 485 C at rated load.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExhaustGasCard {
-    /// Excess-air ratio [-].
-    pub excess_air_ratio: f64,
+    /// Excess-air ratio [-] against load.
+    pub excess_air_ratio: LoadCurve,
     /// Stoichiometric air demand [kg air per kg fuel] (methane).
     pub stoichiometric_air_kg_kg: f64,
     /// Isobaric heat capacity [J/(kg K)].
@@ -1085,7 +1218,7 @@ pub struct ExhaustGasCard {
 impl ExhaustGasCard {
     /// The assumed exhaust gas.
     pub const ASSUMED: Self = Self {
-        excess_air_ratio: 1.9,
+        excess_air_ratio: LoadCurve::new([(100.0, 1.9)]),
         stoichiometric_air_kg_kg: 17.2,
         cp_j_kg_k: 1_150.0,
         viscosity_pa_s: 3.0e-5,
@@ -1093,12 +1226,35 @@ impl ExhaustGasCard {
         prandtl: 0.72,
     };
 
-    /// Exhaust heat-capacity rate [W/K] for a fuel mass flow [kg/s].
+    /// Exhaust heat-capacity rate [W/K] for a fuel mass flow [kg/s] at
+    /// `load_pct`.
     #[must_use]
-    pub fn capacity_rate_w_k(&self, fuel_kg_s: f64) -> f64 {
+    pub fn capacity_rate_w_k(&self, fuel_kg_s: f64, load_pct: f64) -> f64 {
         fuel_kg_s.max(0.0)
-            * (1.0 + self.excess_air_ratio * self.stoichiometric_air_kg_kg)
+            * (1.0 + self.excess_air_ratio.at(load_pct) * self.stoichiometric_air_kg_kg)
             * self.cp_j_kg_k
+    }
+
+    /// The gas with the excess air that gives the passport's exhaust mass
+    /// flow [kg/h] against load.
+    ///
+    /// # Errors
+    /// An exhaust flow below that of the fuel.
+    pub fn fitted_to_flow(
+        mut self,
+        passport: &PassportCard,
+        fuel: &FuelGasCard,
+        exhaust_kg_h: LoadCurve,
+    ) -> Result<Self, String> {
+        self.excess_air_ratio = exhaust_kg_h.map(|load, kg_h| {
+            let fuel_w = passport.fuel_for_electric_w(passport.rated_electric_w * load / 100.0);
+            let fuel_kg_s = fuel_w / fuel.lower_heating_value_j_kg();
+            (kg_h / 3_600.0 / fuel_kg_s - 1.0) / self.stoichiometric_air_kg_kg
+        });
+        if self.excess_air_ratio.points().iter().any(|(_, ratio)| !(*ratio > 0.0)) {
+            return Err("the exhaust flow is below the fuel's own mass".to_owned());
+        }
+        Ok(self)
     }
 }
 
@@ -1265,7 +1421,7 @@ mod card_checks {
             );
         }
         // The passport points themselves.
-        for (load, eta) in passport.electric_efficiency_pct {
+        for &(load, eta) in passport.electric_efficiency_pct.points() {
             let electric = RATED_ELECTRIC_W * load / 100.0;
             let fuel = passport.fuel_for_electric_w(electric);
             assert!((electric / fuel - eta / 100.0).abs() < 1.0e-12);

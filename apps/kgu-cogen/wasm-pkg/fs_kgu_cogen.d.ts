@@ -2,6 +2,35 @@
 /* eslint-disable */
 
 /**
+ * The description of a machine other than the station's, for
+ * [`KguSim::for_machine`]. In JavaScript a refusal is thrown as its text.
+ */
+export class KguMachine {
+    free(): void;
+    [Symbol.dispose](): void;
+    /**
+     * A machine of `rated_electric_kw` with the station's assumed sizes in
+     * proportion to power ([`MachineCard::scaled`]).
+     *
+     * # Errors
+     * A power that is not a positive number.
+     */
+    constructor(rated_electric_kw: number);
+    /**
+     * Names [`Self::set`] knows, comma separated.
+     */
+    static parameter_names(): string;
+    /**
+     * Set a named parameter: one number, or a curve against load as
+     * `load %, value, load %, value, ...`.
+     *
+     * # Errors
+     * An unknown name or a value the parameter cannot take; nothing changes.
+     */
+    set(name: string, values: Float64Array): void;
+}
+
+/**
  * The cogeneration unit as the console drives it.
  */
 export class KguSim {
@@ -93,6 +122,13 @@ export class KguSim {
      */
     events(): Float64Array;
     /**
+     * The same for another machine.
+     *
+     * # Errors
+     * Machine data that do not fit together ([`KguPlant::build`]).
+     */
+    static for_machine(machine: KguMachine): KguSim;
+    /**
      * The last solver refusal, empty when healthy.
      */
     last_error(): string;
@@ -126,7 +162,11 @@ export class KguSim {
      */
     meter_events(): Float64Array;
     /**
-     * A unit at standstill, cold and ready to start, on a healthy bus.
+     * The station's unit at standstill, cold and ready to start, on a healthy
+     * bus.
+     *
+     * # Panics
+     * If the station's own cards do not build: a defect of this crate.
      */
     constructor();
     /**
@@ -251,7 +291,11 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_kgumachine_free: (a: number, b: number) => void;
     readonly __wbg_kgusim_free: (a: number, b: number) => void;
+    readonly kgumachine_new: (a: number) => [number, number, number];
+    readonly kgumachine_parameter_names: () => [number, number];
+    readonly kgumachine_set: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly kgusim_analyser_events: (a: number) => [number, number];
     readonly kgusim_clear_analyser_events: (a: number) => void;
     readonly kgusim_clear_events: (a: number) => void;
@@ -264,6 +308,7 @@ export interface InitOutput {
     readonly kgusim_cmd_stop: (a: number) => void;
     readonly kgusim_cmd_synchronise: (a: number) => number;
     readonly kgusim_events: (a: number) => [number, number];
+    readonly kgusim_for_machine: (a: number) => [number, number, number];
     readonly kgusim_last_error: (a: number) => [number, number];
     readonly kgusim_limit_field_names: (a: number) => [number, number];
     readonly kgusim_limits: (a: number) => [number, number];
@@ -296,7 +341,10 @@ export interface InitOutput {
     readonly kgusim_step: (a: number, b: number) => number;
     readonly kgusim_sub_step_s: (a: number) => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
+    readonly __externref_table_dealloc: (a: number) => void;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __wbindgen_malloc: (a: number, b: number) => number;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_start: () => void;
 }
 

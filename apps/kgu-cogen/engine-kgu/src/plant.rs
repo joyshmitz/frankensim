@@ -43,13 +43,12 @@ use crate::cabinet::{
     sequence_components,
 };
 use crate::cards::{
-    BUS_VOLTAGE_V, BreakerCabinetCard, CombustionLimitsCard, ControllerSetpoints, CoolantCard,
-    DEFAULT_CONDITION_FACTOR, DumpCoolerCard, ExhaustExchangerCard, ExhaustGasCard, FuelGasCard,
-    GasValveCard, GeneratorCard, HeatSplitCard, IndicatedWorkCard, NOMINAL_FREQUENCY_HZ,
-    MeterCard, NetworkExchangerCard, PassportCard, PowerQualityCard, RATED_ELECTRIC_W,
-    RATED_OMEGA_RAD_S, RestorationCard, SHAFT_INERTIA_KG_M2, StandstillCard, StarterCard,
-    SynchronisationWindowCard,
+    BreakerCabinetCard, CombustionLimitsCard, ControllerSetpoints, CoolantCard,
+    DEFAULT_CONDITION_FACTOR, ExhaustExchangerCard, FuelGasCard, GasValveCard, GeneratorCard,
+    IndicatedWorkCard, MeterCard, NOMINAL_FREQUENCY_HZ, PowerQualityCard, RestorationCard,
+    StandstillCard, SynchronisationWindowCard,
 };
+use crate::machine::MachineCard;
 use crate::meter::RevenueMeter;
 use crate::components::{
     GasControlValveComponent, GasEngineComponent, GasEngineState, GasValveState, GeneratorState,
@@ -308,6 +307,8 @@ pub struct KguNodes {
 
 /// The sealed plant with its operator registers and event log.
 pub struct KguPlant {
+    /// The machine the plant was built for.
+    pub machine: MachineCard,
     /// The sealed system.
     pub system: System,
     /// Node handles.
@@ -353,83 +354,104 @@ pub struct KguPlant {
 const EVENT_LOG_CAPACITY: usize = 512;
 
 impl KguPlant {
-    /// Build and seal the plant at standstill, ready to start.
+    /// Build and seal the plant of `machine` at standstill, ready to start.
+    ///
+    /// # Errors
+    /// Machine data that do not fit together: a generator too small for the
+    /// output, a heat balance that leaves nothing for the exhaust, more heat
+    /// recovered than the exhaust can give.
     ///
     /// # Panics
     /// If the description is refused by the kernel: that is a defect of this
     /// crate, not a run-time condition.
-    #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn build() -> Self {
-        let gas = FuelGasCard::STATION;
-        let passport = PassportCard::STATION;
-        let generator_card = GeneratorCard::ASSUMED;
-        let setpoints = ControllerSetpoints::DEFAULT;
+    pub fn build(machine: &MachineCard) -> Result<Self, String> {
+        let gas = machine.gas;
+        let passport = machine.passport;
+        let rated_electric_w = passport.rated_electric_w;
+        let rated_omega_rad_s = passport.rated_omega_rad_s();
+        let generator_card = machine.generator;
+        let setpoints = machine.setpoints;
         let window = SynchronisationWindowCard::ASSUMED;
 
         // The indicated-work card is fitted through this plant's own generator model.
         let generator_c = SynchronousGeneratorComponent::new(generator_card);
+        // The largest output of the table is the one that can be out of the machine's reach.
+        generator_c
+            .reference_loss_w(IndicatedWorkCard::LOSS_TABLE_SPAN * rated_electric_w)
+            .map_err(|error| format!("the generator does not suit the rated power: {error:?}"))?;
         let work = IndicatedWorkCard::fitted(passport, |electric_w| {
             generator_c
                 .reference_loss_w(electric_w)
                 .expect("generator reference loss inside the fitted range")
         });
         let rated_friction_w = work.rated_friction_w;
+        if !(rated_friction_w > 0.0) {
+            return Err("the fuel at no load does not cover the generator's own loss".to_owned());
+        }
         // What holds the stopped shaft: the constant part of the same friction.
         let standstill_card = StandstillCard::from_friction(&work.friction());
-        let rated_indicated_w = work.indicated_power_w(passport.fuel_for_electric_w(RATED_ELECTRIC_W));
+        let rated_indicated_w = work.indicated_power_w(passport.fuel_for_electric_w(rated_electric_w));
         let no_load_torque_nm =
-            (rated_friction_w + work.reference_generator_loss_w(0.0)) / RATED_OMEGA_RAD_S;
+            (rated_friction_w + work.reference_generator_loss_w(0.0)) / rated_omega_rad_s;
         let limits = CombustionLimitsCard {
-            largest_indicated_torque_nm: 1.15 * rated_indicated_w / RATED_OMEGA_RAD_S,
+            largest_indicated_torque_nm: 1.15 * rated_indicated_w / rated_omega_rad_s,
             torque_speed_floor_rad_s: setpoints.firing_speed_rad_s,
         };
         // Rated fuel flow of the machine in its default condition.
-        let rated_fuel_kg_s = passport.fuel_for_electric_w(RATED_ELECTRIC_W)
-            / DEFAULT_CONDITION_FACTOR
+        let rated_fuel_kg_s = passport.fuel_for_electric_w(rated_electric_w)
+            / machine.condition_factor
             / gas.lower_heating_value_j_kg();
         let valve_card = GasValveCard::sized_for(&gas, rated_fuel_kg_s);
 
         let gas_valve_c = GasControlValveComponent::new(gas, valve_card);
-        let exhaust_gas = ExhaustGasCard::ASSUMED;
-        let engine_c =
-            GasEngineComponent::new(gas, work, HeatSplitCard::ASSUMED, limits, exhaust_gas);
+        let exhaust_gas = match machine.exhaust_flow_kg_h {
+            Some(flow) => machine.exhaust_gas.fitted_to_flow(&passport, &gas, flow)?,
+            None => machine.exhaust_gas,
+        };
+        let heat_split = machine.heat_split.fitted_to_heat(
+            &work,
+            machine.jacket_heat_kw,
+            machine.other_heat_kw,
+        )?;
+        let engine_c = GasEngineComponent::new(gas, work, heat_split, limits, exhaust_gas);
 
         // Heat recovery. The exhaust exchanger's tube length is fitted at the passport's
         // rated point: what it recovers there plus the jacket heat is the passport's thermal
         // recovery. Everything else about the heat side is computed.
-        let coolant_card = CoolantCard::ASSUMED;
+        let coolant_card = machine.coolant;
         let rated = engine_c.balance(
             rated_fuel_kg_s,
             rated_fuel_kg_s * gas.specific_enthalpy_j_kg(GasValveCard::SIZING_TEMPERATURE_K),
-            RATED_OMEGA_RAD_S,
+            rated_omega_rad_s,
             true,
-            DEFAULT_CONDITION_FACTOR,
+            machine.condition_factor,
         );
         let rated_recovery_w = passport.thermal_recovery(1.0) * rated.fuel_power_w;
         let exhaust_card = ExhaustHeatExchangerComponent::fitted_card(
             &exhaust_gas,
             &gas,
+            machine.exhaust_tubes,
             rated.exhaust_enthalpy_w,
             rated.exhaust_capacity_rate_w_k,
             rated_recovery_w - rated.jacket_heat_w,
         )
-        .expect("exhaust exchanger fit at the rated point");
+        .map_err(|error| format!("the thermal recovery does not suit the exhaust: {error:?}"))?;
         let exhaust_hx_c = ExhaustHeatExchangerComponent::new(exhaust_gas, exhaust_card, &gas)
-            .expect("exhaust exchanger inside its correlation card");
+            .map_err(|error| format!("exhaust exchanger outside its correlation: {error:?}"))?;
         let network_hx_c = NetworkHeatExchangerComponent::new(
-            NetworkExchangerCard::ASSUMED,
+            machine.network,
             coolant_card.pump_capacity_rate_w_k,
         );
-        let dump_card = DumpCoolerCard::ASSUMED;
-        let dump_cooler_c =
-            DumpCoolerComponent::new(dump_card).expect("dump cooler inside its correlation card");
+        let dump_cooler_c = DumpCoolerComponent::new(machine.dump_cooler)
+            .expect("dump cooler inside its correlation card");
         let coolant_c = HeatCapacity::new(coolant_card.capacity_j_k).expect("coolant capacity");
         let block_loss_c =
             Conductance::new(coolant_card.room_conductance_w_k).expect("block conductance");
-        let shaft_c = ShaftComponent::new(SHAFT_INERTIA_KG_M2, standstill_card);
-        let starter_c = StarterMotorComponent::new(StarterCard::ASSUMED);
-        let cabinet_card = BreakerCabinetCard::DEFAULT;
+        let shaft_c = ShaftComponent::new(machine.shaft_inertia_kg_m2, standstill_card);
+        let starter_c = StarterMotorComponent::new(machine.starter);
+        let battery_voltage_v = machine.starter.battery_voltage_v;
+        let cabinet_card = machine.cabinet;
         let restoration_card = RestorationCard::DEFAULT;
         let cabinet_c = BreakerCabinetComponent::new(
             cabinet_card,
@@ -447,7 +469,10 @@ impl KguPlant {
             )
         };
 
-        let operator = OperatorInputs::default();
+        let operator = OperatorInputs {
+            condition_factor: machine.condition_factor,
+            ..OperatorInputs::default()
+        };
         let shared = Rc::new(RefCell::new(Shared {
             operator,
             sensed: Sensed {
@@ -648,7 +673,7 @@ impl KguPlant {
         // --- Heat leaves the system to named sinks.
         for (source, name, kelvin) in [
             (network_out, sink::NETWORK, NETWORK_SINK_K),
-            (dump_air, sink::DUMP, dump_card.ambient_k),
+            (dump_air, sink::DUMP, machine.dump_cooler.ambient_k),
             (exhaust_stack, sink::EXHAUST, STACK_SINK_K),
             (engine_unburned, sink::EXHAUST, STACK_SINK_K),
             (engine_radiation, sink::RADIATION, ROOM_K),
@@ -692,7 +717,7 @@ impl KguPlant {
         }
         b.boundary(
             starter_battery,
-            Box::new(|_t0, _dt, values| values[0] = StarterCard::ASSUMED.battery_voltage_v),
+            Box::new(move |_t0, _dt, values| values[0] = battery_voltage_v),
         )
         .expect("battery boundary");
         {
@@ -815,7 +840,8 @@ impl KguPlant {
             let _ = system.guess(wire, &[coolant_card.standby_k]);
         }
 
-        Self {
+        Ok(Self {
+            machine: *machine,
             system,
             nodes: KguNodes {
                 gas_valve,
@@ -853,7 +879,7 @@ impl KguPlant {
             meter_valve: GasControlValveComponent::new(gas, valve_card),
             time_debt_s: 0.0,
             commands: VecDeque::new(),
-        }
+        })
     }
 
     /// Operator inputs as they stand.
@@ -1327,10 +1353,10 @@ impl KguPlant {
             .sum()
     }
 
-    /// Bus voltage [V] on the 10 kV side.
+    /// Bus voltage [V] on the high-voltage side of the unit transformer.
     #[must_use]
     pub fn bus_voltage_v(&self) -> f64 {
-        self.operator().grid_sequences().positive_magnitude() * BUS_VOLTAGE_V
+        self.operator().grid_sequences().positive_magnitude() * self.machine.bus_voltage_v
     }
 }
 

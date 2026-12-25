@@ -4,6 +4,8 @@
 //! the composition kernel (Component contract v0):
 //!
 //! - [`cards`]: every fitted, assumed or passport number, with its origin.
+//! - [`machine`]: the cards of one machine together, and the named parameters
+//!   by which a caller describes another one.
 //! - [`components`]: gas control valve, engine (brake side), starter and
 //!   synchronous generator as `fs_ports::component::Component`s.
 //! - [`controller`]: the genset controller (governor on
@@ -21,6 +23,7 @@ pub mod analyser;
 pub mod cabinet;
 pub mod controller;
 pub mod heat;
+pub mod machine;
 pub mod meter;
 pub mod plant;
 
@@ -33,10 +36,8 @@ use std::sync::OnceLock;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
-use crate::cards::{
-    BUS_VOLTAGE_V, CYLINDERS, RATED_ELECTRIC_W, RATED_SPEED_RPM, SHAFT_INERTIA_KG_M2,
-};
 use crate::controller::command;
+use crate::machine::{MACHINE_PARAMETERS, MachineCard};
 use crate::plant::{KguPlant, SUB_STEP_S};
 
 /// Version of the snapshot layout. It changes when a slot changes meaning or
@@ -296,6 +297,42 @@ pub fn with_clock_free_cx<R>(f: impl FnOnce(&fs_exec::Cx<'_>) -> R) -> R {
     f(&cx)
 }
 
+/// The description of a machine other than the station's, for
+/// [`KguSim::for_machine`]. In JavaScript a refusal is thrown as its text.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct KguMachine {
+    card: MachineCard,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl KguMachine {
+    /// A machine of `rated_electric_kw` with the station's assumed sizes in
+    /// proportion to power ([`MachineCard::scaled`]).
+    ///
+    /// # Errors
+    /// A power that is not a positive number.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
+    pub fn new(rated_electric_kw: f64) -> Result<Self, String> {
+        let card = MachineCard::scaled(rated_electric_kw * 1.0e3)?;
+        Ok(Self { card })
+    }
+
+    /// Set a named parameter: one number, or a curve against load as
+    /// `load %, value, load %, value, ...`.
+    ///
+    /// # Errors
+    /// An unknown name or a value the parameter cannot take; nothing changes.
+    pub fn set(&mut self, name: &str, values: &[f64]) -> Result<(), String> {
+        self.card.set(name, values)
+    }
+
+    /// Names [`Self::set`] knows, comma separated.
+    #[must_use]
+    pub fn parameter_names() -> String {
+        MACHINE_PARAMETERS.join(",")
+    }
+}
+
 /// The cogeneration unit as the console drives it.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct KguSim {
@@ -312,17 +349,23 @@ impl Default for KguSim {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl KguSim {
-    /// A unit at standstill, cold and ready to start, on a healthy bus.
+    /// The station's unit at standstill, cold and ready to start, on a healthy
+    /// bus.
+    ///
+    /// # Panics
+    /// If the station's own cards do not build: a defect of this crate.
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     #[must_use]
     pub fn new() -> Self {
-        let mut sim = Self {
-            plant: KguPlant::build(),
-            snapshot: vec![f64::NAN; SNAPSHOT_LEN],
-            last_error: String::new(),
-        };
-        sim.pack_snapshot();
-        sim
+        Self::of_plant(KguPlant::build(&MachineCard::STATION).expect("the station's unit builds"))
+    }
+
+    /// The same for another machine.
+    ///
+    /// # Errors
+    /// Machine data that do not fit together ([`KguPlant::build`]).
+    pub fn for_machine(machine: &KguMachine) -> Result<Self, String> {
+        KguPlant::build(&machine.card).map(Self::of_plant)
     }
 
     // --- Setters ----------------------------------------------------------------------
@@ -641,8 +684,8 @@ impl KguSim {
         let rated_current = self.plant.generator_card.rated_current_a();
         let rpm = 30.0 / PI;
         vec![
-            RATED_ELECTRIC_W * 1.0e-3,
-            RATED_SPEED_RPM,
+            self.plant.machine.passport.rated_electric_w * 1.0e-3,
+            self.plant.machine.passport.rated_speed_rpm,
             set.overspeed_trip_rad_s * rpm,
             set.firing_speed_rad_s * rpm,
             set.coolant_warning_k - 273.15,
@@ -710,7 +753,7 @@ impl KguSim {
             self.plant.standstill_card.static_friction_torque_nm,
             self.plant
                 .standstill_card
-                .rest_speed_rad_s(SHAFT_INERTIA_KG_M2, SUB_STEP_S)
+                .rest_speed_rad_s(self.plant.machine.shaft_inertia_kg_m2, SUB_STEP_S)
                 * rpm,
             set.synchronising_time_limit_s,
             f64::from(quality.record_capacity),
@@ -814,12 +857,12 @@ impl KguSim {
     pub fn machine_facts(&self) -> Vec<f64> {
         let card = &self.plant.generator_card;
         vec![
-            f64::from(CYLINDERS),
+            f64::from(self.plant.machine.cylinders),
             f64::from(card.pole_pairs),
-            SHAFT_INERTIA_KG_M2,
+            self.plant.machine.shaft_inertia_kg_m2,
             card.rated_va * 1.0e-3,
             card.rated_voltage_v,
-            BUS_VOLTAGE_V * 1.0e-3,
+            self.plant.machine.bus_voltage_v * 1.0e-3,
             self.plant.rated_friction_w * 1.0e-3,
             self.plant.rated_fuel_kg_s,
         ]
@@ -827,6 +870,16 @@ impl KguSim {
 }
 
 impl KguSim {
+    fn of_plant(plant: KguPlant) -> Self {
+        let mut sim = Self {
+            plant,
+            snapshot: vec![f64::NAN; SNAPSHOT_LEN],
+            last_error: String::new(),
+        };
+        sim.pack_snapshot();
+        sim
+    }
+
     /// The plant, for native tests and tools.
     #[must_use]
     pub fn plant(&self) -> &KguPlant {
@@ -849,6 +902,8 @@ impl KguSim {
         let network = plant.network_hx_state();
         let dump = plant.dump_cooler_state();
         let omega = shaft.velocity_m_s;
+        let rated_electric_w = plant.machine.passport.rated_electric_w;
+        let shaft_inertia = plant.machine.shaft_inertia_kg_m2;
         let pole_pairs = f64::from(plant.generator_card.pole_pairs);
 
         let net_torque =
@@ -884,7 +939,7 @@ impl KguSim {
         s[snap::ELECTRIC_POWER_KW] = generator.electric_power_w * 1.0e-3;
         s[snap::REACTIVE_POWER_KVAR] = generator.reactive_power_var * 1.0e-3;
         s[snap::STATOR_CURRENT_A] = generator.line_current_a;
-        s[snap::POWER_FACTOR] = generator.power_factor();
+        s[snap::POWER_FACTOR] = generator.power_factor(rated_electric_w);
         s[snap::LOAD_ANGLE_DEG] = generator.load_angle_rad.to_degrees();
         s[snap::GENERATOR_VOLTAGE_V] = generator.terminal_voltage_v;
         s[snap::BUS_VOLTAGE_KV] = plant.bus_voltage_v() * 1.0e-3;
@@ -934,7 +989,7 @@ impl KguSim {
         s[snap::EXHAUST_TEMPERATURE_C] = kelvin_to_c(exhaust.exhaust_k);
         s[snap::LOAD_REFERENCE_PCT] = 100.0 * controller.load_reference;
         s[snap::SPEED_REFERENCE_RPM] = controller.speed_reference_rad_s * 30.0 / PI;
-        s[snap::PASSPORT_LOAD_PCT] = 100.0 * engine.passport_electric_w / RATED_ELECTRIC_W;
+        s[snap::PASSPORT_LOAD_PCT] = 100.0 * engine.passport_electric_w / rated_electric_w;
         s[snap::LEDGER_RESIDUAL_J] = ledger.energy_residual_j();
         s[snap::LEDGER_BOUNDARY_ENERGY_MJ] = plant.boundary_energy_in_j("gas_valve.inlet") * 1.0e-6;
         s[snap::ENERGY_ELECTRIC_KWH] = -plant.boundary_energy_in_j("generator.grid") / 3.6e6;
@@ -944,7 +999,7 @@ impl KguSim {
         s[snap::GAS_METER_M3] = valve.meter_volume_m3;
         s[snap::ENGINE_HOURS] = controller.running_time_s / 3_600.0;
         s[snap::START_COUNT] = f64::from(controller.starts);
-        s[snap::KINETIC_ENERGY_KJ] = 0.5 * SHAFT_INERTIA_KG_M2 * omega * omega * 1.0e-3;
+        s[snap::KINETIC_ENERGY_KJ] = 0.5 * shaft_inertia * omega * omega * 1.0e-3;
         s[snap::NEWTON_ITERATIONS] = f64::from(plant.last_iterations);
         s[snap::LAST_CLOSE_REFUSAL_BITS] = f64::from(controller.last_close_refusal);
 

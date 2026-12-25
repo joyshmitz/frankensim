@@ -1,7 +1,11 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const __wbg_kgumachine_free: (a: number, b: number) => void;
 export const __wbg_kgusim_free: (a: number, b: number) => void;
+export const kgumachine_new: (a: number) => [number, number, number];
+export const kgumachine_parameter_names: () => [number, number];
+export const kgumachine_set: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const kgusim_analyser_events: (a: number) => [number, number];
 export const kgusim_clear_analyser_events: (a: number) => void;
 export const kgusim_clear_events: (a: number) => void;
@@ -14,6 +18,7 @@ export const kgusim_cmd_start: (a: number) => void;
 export const kgusim_cmd_stop: (a: number) => void;
 export const kgusim_cmd_synchronise: (a: number) => number;
 export const kgusim_events: (a: number) => [number, number];
+export const kgusim_for_machine: (a: number) => [number, number, number];
 export const kgusim_last_error: (a: number) => [number, number];
 export const kgusim_limit_field_names: (a: number) => [number, number];
 export const kgusim_limits: (a: number) => [number, number];
@@ -46,5 +51,8 @@ export const kgusim_snapshot_field_names: (a: number) => [number, number];
 export const kgusim_step: (a: number, b: number) => number;
 export const kgusim_sub_step_s: (a: number) => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
+export const __externref_table_dealloc: (a: number) => void;
 export const __wbindgen_free: (a: number, b: number, c: number) => void;
+export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
 export const __wbindgen_start: () => void;

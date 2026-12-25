@@ -140,12 +140,12 @@ impl ExhaustHeatExchangerComponent {
             ],
             gas,
             card,
-            datum_k: fuel.standard_temperature_k,
+            datum_k: fuel.datum_temperature_k,
             nusselt,
         })
     }
 
-    /// The geometry whose tube length makes the exchanger recover
+    /// The geometry whose tube length makes an exchanger of `tubes` recover
     /// `target_w` from an exhaust enthalpy rate `exhaust_w` at capacity rate
     /// `capacity_rate_w_k` into coolant at
     /// [`ExhaustExchangerCard::FIT_COOLANT_K`] (the fit of the card).
@@ -155,16 +155,17 @@ impl ExhaustHeatExchangerComponent {
     pub fn fitted_card(
         gas: &ExhaustGasCard,
         fuel: &FuelGasCard,
+        tubes: f64,
         exhaust_w: f64,
         capacity_rate_w_k: f64,
         target_w: f64,
     ) -> Result<ExhaustExchangerCard, KguError> {
         let mut card = ExhaustExchangerCard {
-            tubes: ExhaustExchangerCard::TUBES,
+            tubes,
             bore_m: ExhaustExchangerCard::BORE_M,
             length_m: 1.0,
         };
-        let gas_k = fuel.standard_temperature_k + exhaust_w / capacity_rate_w_k;
+        let gas_k = fuel.datum_temperature_k + exhaust_w / capacity_rate_w_k;
         let available = capacity_rate_w_k * (gas_k - ExhaustExchangerCard::FIT_COOLANT_K);
         let effectiveness = target_w / available;
         if !(effectiveness > 0.0 && effectiveness < 1.0) {

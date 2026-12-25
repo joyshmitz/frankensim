@@ -27,7 +27,8 @@ use crate::controller::{
 };
 use crate::meter::{METER_EVENT_STRIDE, journal};
 use crate::plant::event_kind;
-use crate::{EVENT_STRIDE, KguSim, snap, with_clock_free_cx};
+use crate::machine::MachineCard;
+use crate::{EVENT_STRIDE, KguMachine, KguSim, snap, with_clock_free_cx};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -3515,4 +3516,121 @@ fn random_inputs_and_commands_never_stop_the_model_seed_3() {
 #[test]
 fn random_inputs_and_commands_never_stop_the_model_seed_4() {
     assert_walked(&random_walk(0x0123_4567_89AB_CDEF, 3_000));
+}
+
+// ---------------------------------------------------------------------------
+// A machine other than the station's
+// ---------------------------------------------------------------------------
+
+/// An invented 2 000 kW unit: load %, fuel, jacket heat, other heat [kW],
+/// exhaust flow [kg/h].
+const OTHER_UNIT: [[f64; 5]; 3] = [
+    [50.0, 2_560.0, 590.0, 140.0, 5_750.0],
+    [75.0, 3_640.0, 830.0, 190.0, 8_300.0],
+    [100.0, 4_700.0, 1_100.0, 230.0, 11_000.0],
+];
+
+fn other_unit() -> KguMachine {
+    let mut machine = KguMachine::new(2_000.0).expect("rated power");
+    for (column, name) in
+        ["FUEL_KW", "JACKET_HEAT_KW", "OTHER_HEAT_KW", "EXHAUST_FLOW_KG_H"].iter().enumerate()
+    {
+        let curve: Vec<f64> =
+            OTHER_UNIT.iter().flat_map(|row| [row[0], row[column + 1]]).collect();
+        machine.set(name, &curve).expect(name);
+    }
+    for (name, value) in [
+        ("CYLINDERS", 16.0),
+        ("GENERATOR_VOLTAGE_V", 6_300.0),
+        ("BUS_VOLTAGE_V", 6_300.0),
+        ("TRANSFORMER_REACTANCE_PU", 0.0),
+        ("GAS_STANDARD_TEMPERATURE_C", 0.0),
+    ] {
+        machine.set(name, &[value]).expect(name);
+    }
+    machine
+}
+
+/// The heat balance given to the machine at three loads comes back from the
+/// running plant, and the exhaust temperature, which is not given, is the one
+/// the first law leaves: worked out here from the table by hand.
+#[test]
+fn another_machine_runs_at_its_own_heat_balance() {
+    let mut sim = KguSim::for_machine(&other_unit()).expect("machine");
+    assert_eq!(sim.machine_facts()[0], 16.0);
+    sim.set_load_ramp_pct_per_min(300.0);
+    sim.set_load_setpoint_pct(100.0);
+    sim.cmd_start();
+    advance_until(&mut sim, 200.0, "breaker closed", |s| s[snap::BREAKER_CLOSED] == 1.0);
+    for [load, fuel, jacket, other, flow] in OTHER_UNIT.into_iter().rev() {
+        sim.set_load_setpoint_pct(load);
+        advance(&mut sim, 120.0);
+        let s = sim.snapshot();
+        let electric = 20.0 * load;
+        for (slot, expected) in [
+            (snap::ELECTRIC_POWER_KW, electric),
+            (snap::FUEL_POWER_KW, fuel),
+            (snap::JACKET_HEAT_KW, jacket),
+            (snap::RADIATION_LOSS_KW, other),
+        ] {
+            assert!((s[slot] / expected - 1.0).abs() < 2.0e-3, "{load} %: {} not {expected}", s[slot]);
+        }
+        let exhaust_kw = fuel - electric - s[snap::GENERATOR_LOSS_KW] - jacket - other;
+        let exhaust_c = 20.0 + exhaust_kw / (flow / 3_600.0 * 1.15);
+        let computed = s[snap::EXHAUST_TEMPERATURE_C];
+        assert!((computed - exhaust_c).abs() < 2.0, "{load} %: {computed} C, by hand {exhaust_c} C");
+        assert!(ledger_relative_residual(&s) < 1.0e-9);
+    }
+}
+
+#[test]
+fn a_machine_whose_data_do_not_fit_is_refused_and_keeps_what_it_had() {
+    assert!(KguMachine::new(0.0).is_err());
+    assert!(KguMachine::new(f64::NAN).is_err());
+    let mut machine = other_unit();
+    let before = machine.card;
+    for (name, values) in [
+        ("FUEL", &[1.0][..]),
+        ("CYLINDERS", &[1.0, 2.0]),
+        ("CYLINDERS", &[12.5]),
+        ("RATED_SPEED_RPM", &[1_400.0]),
+        ("CONDITION_FACTOR", &[1.1]),
+        ("BUS_VOLTAGE_V", &[0.0]),
+        ("GAS_STANDARD_TEMPERATURE_C", &[-300.0]),
+        ("GENERATOR_LOSS_RESISTANCE_PU", &[0.05]),
+        ("FUEL_KW", &[100.0, 4_700.0]),
+        ("FUEL_KW", &[50.0, 900.0, 100.0, 4_700.0]),
+        ("FUEL_KW", &[100.0, 4_700.0, 50.0, 2_560.0]),
+        ("FUEL_KW", &[50.0, 2_560.0, 100.0]),
+        ("JACKET_HEAT_KW", &[100.0, f64::NAN]),
+    ] {
+        assert!(machine.set(name, values).is_err(), "{name} {values:?} was taken");
+    }
+    assert_eq!(machine.card, before);
+    // Each is a number a machine may have; together they are no machine.
+    for (name, values) in [
+        ("GENERATOR_RATED_KVA", &[500.0][..]),
+        ("JACKET_HEAT_KW", &[100.0, 20.0]),
+        ("JACKET_HEAT_KW", &[100.0, 4_600.0]),
+        ("EXHAUST_FLOW_KG_H", &[100.0, 100.0]),
+        ("THERMAL_RECOVERY_PCT", &[100.0, 70.0]),
+    ] {
+        let mut machine = other_unit();
+        machine.set(name, values).expect(name);
+        assert!(KguSim::for_machine(&machine).is_err(), "{name} {values:?} was built");
+    }
+}
+
+/// Scaling to the station's own power changes nothing but the condition, and
+/// every name offered is one that can be set.
+#[test]
+fn a_machine_of_the_stations_power_is_the_stations() {
+    let mut machine = KguMachine::new(1_000.0).expect("rated power");
+    machine.set("CONDITION_FACTOR", &[DEFAULT_CONDITION_FACTOR]).expect("condition");
+    assert_eq!(machine.card, MachineCard::STATION);
+    for name in KguMachine::parameter_names().split(',') {
+        let curve = [50.0, 2_000.0, 100.0, 3_000.0];
+        let refusal = machine.set(name, &curve).and_then(|()| machine.set(name, &[1.0]));
+        assert!(!refusal.unwrap_err().contains("unknown"), "{name}");
+    }
 }

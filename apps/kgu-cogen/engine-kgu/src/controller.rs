@@ -33,8 +33,7 @@ use fs_ports::component::{Class, Component, PortSpec, Proposal, Receipt};
 
 use crate::cabinet::protection;
 use crate::cards::{
-    ControllerSetpoints, NOMINAL_FREQUENCY_HZ, RATED_ELECTRIC_W, RestorationCard,
-    SynchronisationWindowCard,
+    ControllerSetpoints, NOMINAL_FREQUENCY_HZ, RestorationCard, SynchronisationWindowCard,
 };
 use crate::components::{KguError, all_finite, check_cx, nz, sid, wrap_angle};
 
@@ -901,7 +900,7 @@ impl Component for GensetControllerComponent {
             tripped |= alarm::OIL_PRESSURE;
         }
         let gas_low = operator.gas_gauge_pa < set.gas_low_pressure_pa;
-        let short = RATED_ELECTRIC_W * old.load_reference - electric_power > set.power_shortfall_w;
+        let short = set.rated_electric_w * old.load_reference - electric_power > set.power_shortfall_w;
         next.gas_shortfall_time_s =
             if on_bus && gas_low && short && old.valve_demand >= set.valve_saturated_demand {
                 old.gas_shortfall_time_s + dt_s
@@ -1315,8 +1314,9 @@ impl Component for GensetControllerComponent {
             let (reference, feed_forward, demand_limit) = if on_bus_now {
                 // Droop on measured power around the nominal speed setting.
                 let reference = nominal_omega
-                    * (1.0 + set.droop * (next.load_reference - electric_power / RATED_ELECTRIC_W));
-                let load_torque = next.load_reference * RATED_ELECTRIC_W / nominal_omega;
+                    * (1.0
+                        + set.droop * (next.load_reference - electric_power / set.rated_electric_w));
+                let load_torque = next.load_reference * set.rated_electric_w / nominal_omega;
                 (reference, self.no_load_torque_nm + load_torque, 1.0)
             } else {
                 let limit = if next.sequence == Sequence::RunUp {

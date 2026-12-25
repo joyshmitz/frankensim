@@ -34,7 +34,7 @@ use fs_system::elements::{Mass, Motion};
 
 use crate::cards::{
     CombustionLimitsCard, ExhaustGasCard, FrictionCard, FuelGasCard, GasValveCard, GeneratorCard,
-    HeatSplitCard, IndicatedWorkCard, RATED_ELECTRIC_W, StandstillCard, StarterCard,
+    HeatSplitCard, IndicatedWorkCard, StandstillCard, StarterCard,
     orifice_mass_flux_kg_m2_s,
 };
 
@@ -391,10 +391,11 @@ impl GasEngineComponent {
 
         // Heat: burned fuel that is not work is split between walls, room and exhaust;
         // unburned fuel leaves with the exhaust. The exhaust is the first law's remainder.
+        let load_pct = 100.0 * passport_electric / self.work.passport.rated_electric_w;
         let (wall_heat, radiation) = if firing {
             (
-                self.heat.wall_share * (fuel_power - indicated_power).max(0.0),
-                self.heat.radiation_share * fuel_power,
+                self.heat.wall_share.at(load_pct) * (fuel_power - indicated_power).max(0.0),
+                self.heat.radiation_share.at(load_pct) * fuel_power,
             )
         } else {
             (0.0, 0.0)
@@ -417,7 +418,7 @@ impl GasEngineComponent {
             unburned_w: if firing { 0.0 } else { enthalpy_rate_w },
             radiation_w: radiation,
             exhaust_capacity_rate_w_k: if firing {
-                self.exhaust.capacity_rate_w_k(mass_flow_kg_s)
+                self.exhaust.capacity_rate_w_k(mass_flow_kg_s, load_pct)
             } else {
                 0.0
             },
@@ -772,11 +773,12 @@ impl GeneratorState {
             + self.negative_sequence_rotor_loss_w
     }
 
-    /// Power factor at the bus, or NaN when no power flows.
+    /// Power factor at the bus, or NaN when no power flows: less than a
+    /// thousandth of the machine's `rated_electric_w`.
     #[must_use]
-    pub fn power_factor(&self) -> f64 {
+    pub fn power_factor(&self, rated_electric_w: f64) -> f64 {
         let apparent = self.electric_power_w.hypot(self.reactive_power_var);
-        if self.breaker_closed && apparent > 1.0e-3 * RATED_ELECTRIC_W {
+        if self.breaker_closed && apparent > 1.0e-3 * rated_electric_w {
             self.electric_power_w / apparent
         } else {
             f64::NAN

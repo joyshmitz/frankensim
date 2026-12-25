@@ -1,9 +1,85 @@
 /* @ts-self-types="./fs_kgu_cogen.d.ts" */
 
 /**
+ * The description of a machine other than the station's, for
+ * [`KguSim::for_machine`]. In JavaScript a refusal is thrown as its text.
+ */
+export class KguMachine {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        KguMachineFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_kgumachine_free(ptr, 0);
+    }
+    /**
+     * A machine of `rated_electric_kw` with the station's assumed sizes in
+     * proportion to power ([`MachineCard::scaled`]).
+     *
+     * # Errors
+     * A power that is not a positive number.
+     * @param {number} rated_electric_kw
+     */
+    constructor(rated_electric_kw) {
+        const ret = wasm.kgumachine_new(rated_electric_kw);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        KguMachineFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * Names [`Self::set`] knows, comma separated.
+     * @returns {string}
+     */
+    static parameter_names() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.kgumachine_parameter_names();
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Set a named parameter: one number, or a curve against load as
+     * `load %, value, load %, value, ...`.
+     *
+     * # Errors
+     * An unknown name or a value the parameter cannot take; nothing changes.
+     * @param {string} name
+     * @param {Float64Array} values
+     */
+    set(name, values) {
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArrayF64ToWasm0(values, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.kgumachine_set(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+}
+if (Symbol.dispose) KguMachine.prototype[Symbol.dispose] = KguMachine.prototype.free;
+
+/**
  * The cogeneration unit as the console drives it.
  */
 export class KguSim {
+    static __wrap(ptr) {
+        const obj = Object.create(KguSim.prototype);
+        obj.__wbg_ptr = ptr;
+        KguSimFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
         this.__wbg_ptr = 0;
@@ -136,6 +212,22 @@ export class KguSim {
         return v1;
     }
     /**
+     * The same for another machine.
+     *
+     * # Errors
+     * Machine data that do not fit together ([`KguPlant::build`]).
+     * @param {KguMachine} machine
+     * @returns {KguSim}
+     */
+    static for_machine(machine) {
+        _assertClass(machine, KguMachine);
+        const ret = wasm.kgusim_for_machine(machine.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return KguSim.__wrap(ret[0]);
+    }
+    /**
      * The last solver refusal, empty when healthy.
      * @returns {string}
      */
@@ -215,7 +307,11 @@ export class KguSim {
         return v1;
     }
     /**
-     * A unit at standstill, cold and ready to start, on a healthy bus.
+     * The station's unit at standstill, cold and ready to start, on a healthy
+     * bus.
+     *
+     * # Panics
+     * If the station's own cards do not build: a defect of this crate.
      */
     constructor() {
         const ret = wasm.kgusim_new();
@@ -438,6 +534,11 @@ function __wbg_get_imports() {
         __wbg___wbindgen_throw_5d9e815e6fdf150f: function(arg0, arg1) {
             throw new Error(getStringFromWasm0(arg0, arg1));
         },
+        __wbindgen_generic_0000000000000001: function(arg0, arg1) {
+            // Cast intrinsic for `Ref(String) -> Externref`.
+            const ret = getStringFromWasm0(arg0, arg1);
+            return ret;
+        },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
             const offset = table.grow(4);
@@ -454,9 +555,18 @@ function __wbg_get_imports() {
     };
 }
 
+const KguMachineFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_kgumachine_free(ptr, 1));
 const KguSimFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_kgusim_free(ptr, 1));
+
+function _assertClass(instance, klass) {
+    if (!(instance instanceof klass)) {
+        throw new Error(`expected instance of ${klass.name}`);
+    }
+}
 
 function getArrayF64FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
@@ -483,6 +593,56 @@ function getUint8ArrayMemory0() {
     return cachedUint8ArrayMemory0;
 }
 
+function passArrayF64ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 8, 8) >>> 0;
+    getFloat64ArrayMemory0().set(arg, ptr / 8);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
+function passStringToWasm0(arg, malloc, realloc) {
+    if (realloc === undefined) {
+        const buf = cachedTextEncoder.encode(arg);
+        const ptr = malloc(buf.length, 1) >>> 0;
+        getUint8ArrayMemory0().subarray(ptr, ptr + buf.length).set(buf);
+        WASM_VECTOR_LEN = buf.length;
+        return ptr;
+    }
+
+    let len = arg.length;
+    let ptr = malloc(len, 1) >>> 0;
+
+    const mem = getUint8ArrayMemory0();
+
+    let offset = 0;
+
+    for (; offset < len; offset++) {
+        const code = arg.charCodeAt(offset);
+        if (code > 0x7F) break;
+        mem[ptr + offset] = code;
+    }
+    if (offset !== len) {
+        if (offset !== 0) {
+            arg = arg.slice(offset);
+        }
+        ptr = realloc(ptr, len, len = offset + arg.length * 3, 1) >>> 0;
+        const view = getUint8ArrayMemory0().subarray(ptr + offset, ptr + len);
+        const ret = cachedTextEncoder.encodeInto(arg, view);
+
+        offset += ret.written;
+        ptr = realloc(ptr, len, offset, 1) >>> 0;
+    }
+
+    WASM_VECTOR_LEN = offset;
+    return ptr;
+}
+
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_externrefs.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
+}
+
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
 cachedTextDecoder.decode();
 const MAX_SAFARI_DECODE_BYTES = 2146435072;
@@ -496,6 +656,21 @@ function decodeText(ptr, len) {
     }
     return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
+
+const cachedTextEncoder = new TextEncoder();
+
+if (!('encodeInto' in cachedTextEncoder)) {
+    cachedTextEncoder.encodeInto = function (arg, view) {
+        const buf = cachedTextEncoder.encode(arg);
+        view.set(buf);
+        return {
+            read: arg.length,
+            written: buf.length
+        };
+    };
+}
+
+let WASM_VECTOR_LEN = 0;
 
 let wasmModule, wasmInstance, wasm;
 function __wbg_finalize_init(instance, module) {

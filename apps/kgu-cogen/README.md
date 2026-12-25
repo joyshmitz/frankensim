@@ -120,6 +120,33 @@ Not fitted, and compared with the passport all the same: thermal recovery is 45.
 
 Away from 1.00 pu excitation the electrical efficiency moves with the generator's losses (more stator current, more core flux); that is computed.
 
+### Another machine
+
+`new KguSim()` is the training station's unit. `KguSim.for_machine(machine)` runs the same plant for a machine its caller describes:
+
+```js
+const machine = new KguMachine(2000);                  // rated kW
+machine.set("FUEL_KW", [50, 2560, 75, 3640, 100, 4700]); // a curve: load %, value, load %, value, ...
+machine.set("GENERATOR_VOLTAGE_V", [6300]);            // one number
+const sim = KguSim.for_machine(machine);
+```
+
+`KguMachine.parameter_names()` lists the names; `engine-kgu/src/machine.rs` says what each is. An unknown name, a value a parameter cannot take, or numbers that do not make a machine together are refused with the reason, thrown in JavaScript. What is not set is the station's **assumed** value, multiplied by the ratio of rated powers where it goes with power (inertia, governor gains, coolant, exchangers); condition is 1.0. Fuel, jacket heat, other heat and exhaust flow are inputs, reproduced and no evidence. The exhaust temperature is not an input: it is what the first law leaves, and is the thing to compare with a machine's passport, as is the thermal recovery below rated load. The exhaust's heat capacity is an input that bears on it.
+
+No other machine's data are kept here. They stay with whoever holds the documents.
+
+### Keeping it in a fork
+
+Upstream has no `apps/kgu-cogen`. As long as the fork changes nothing outside this directory, taking upstream in cannot conflict in text; what can break is the interface of the `fs-*` crates, and the compiler and the tests here show that. To see where the fork stands:
+
+```bash
+git fetch upstream
+git diff --stat "$(git merge-base main upstream/main)" main -- . ':!apps/kgu-cogen'   # must print nothing
+git rev-list --count main..upstream/main                                          # commits behind
+```
+
+Then build and test this app against `upstream/main` with the `asupersync` revision its root `Cargo.lock` expects, before merging it.
+
 ## Not Modelled
 
 - The in-cylinder cycle: no pressure trace, no combustion, no air path, turbocharger, mixture or knock. Brake behaviour is the fitted card. Cylinders are a number. Per-cylinder exhaust temperatures and misfire are absent.
@@ -175,7 +202,7 @@ Protection as modelled: A-105 trips when the coolant state reaches 98 °C; A-150
 
 ## Tests
 
-Native (`engine-kgu/src/tests.rs`, `cards.rs`, `analyser.rs`, `meter.rs`): 82 tests. Four of them, in `cards.rs` and named `card_check_…`, compare a card with itself (a map inverts, a fit returns the point it was fitted to): they guard the cards' arithmetic and are no evidence about the plant. The test that the meter's active registers equal the engine's counter is a check of the transfer, both being the kernel ledger's energy, and says so. The cabinet's functions are tested against their own card: that the device does what it is set to; the settings themselves are inputs to be verified. Every in-app Component passes `fs_ports::component::conformance::check_component` at several operating points (purity, the first-law audit, admission, cancellation). Scenario tests each check a quantity that was not an input: steady 100 % and 50 % load; droop; full-load rejection; synchronisation refused outside the window and accepted inside; excitation against reactive power; start from standstill; a start without gas; normal stop (cool-down burns gas, coast-down burns none, to the bit); emergency stop and acknowledgement; low gas pressure; oil pressure and under-voltage; heat to the network; heat to the dump cooler; fan failure to the coolant trip; partial demand; bit-for-bit repeatability. The ledger's relative residual stays below 1e-9 in every scenario that checks it (measured: 1e-14).
+Native (`engine-kgu/src/tests.rs`, `cards.rs`, `analyser.rs`, `meter.rs`): 85 tests. Four of them, in `cards.rs` and named `card_check_…`, compare a card with itself (a map inverts, a fit returns the point it was fitted to): they guard the cards' arithmetic and are no evidence about the plant. The test that the meter's active registers equal the engine's counter is a check of the transfer, both being the kernel ledger's energy, and says so. The cabinet's functions are tested against their own card: that the device does what it is set to; the settings themselves are inputs to be verified. Every in-app Component passes `fs_ports::component::conformance::check_component` at several operating points (purity, the first-law audit, admission, cancellation). Scenario tests each check a quantity that was not an input: steady 100 % and 50 % load; droop; full-load rejection; synchronisation refused outside the window and accepted inside; excitation against reactive power; start from standstill; a start without gas; normal stop (cool-down burns gas, coast-down burns none, to the bit); emergency stop and acknowledgement; low gas pressure; oil pressure and under-voltage; heat to the network; heat to the dump cooler; fan failure to the coolant trip; partial demand; bit-for-bit repeatability. The ledger's relative residual stays below 1e-9 in every scenario that checks it (measured: 1e-14).
 
 For the three-phase bus and the cabinet: sequence components; the generator's negative-sequence current and where its heat comes from; every protection function at its setting and the `1 / I2²` law of the rotor's replica; a balanced bus against the numbers recorded before the bus had three phases; one phase at 0.73 pu; all three at 0.73 pu; unbalance without low voltage; a small unbalance that runs on; automatic restoration (return, lasting disturbance, flickering grid); manual restoration; over-current as a unit fault; the analyser's record and clock.
 
@@ -185,4 +212,6 @@ For standstill: the shaft component's conformance and its law (a slow undriven s
 
 From the third round of review, each a test that failed before its fix: an engine with ignition and no gas stalls, is tripped with its own alarm and stands (waiting for the grid, cooling down, at the synchroniser); all three phases gone trips the cabinet's under-voltage after its delay, with its event; no closing onto a bus with a phase below the cabinet's setting, by request or by the armed synchroniser; a synchronisation that cannot be made stopped at its time limit with the reason; a stop on each sub-step around a protection trip; commands given without a step between, in order, each with its outcome; a breaker opening on each sub-step around a trip; a step longer than an hour refused whole, and an hour in one call against an hour in parts, to the bit; the lock-out and the longest wait against a switch of the mode; a grid that turns bad during the return; two functions tripping in one sub-step; the negative sequence in the reactive power; the return line after an emergency stop; the analyser's displaced events and its separate interruption; the meter's one record of a deep disturbance; a breaker opening while unloading; the jolt of a manual closing ahead of and behind the bus; and the random walk (four seeds, 3 000 actions and more than an hour of model time each; each walk must have started the unit, run it on the bus and had the cabinet trip it, or it does not count).
 
-Node (`test/kguEngine.test.mjs`): 47 tests, the same scenarios against the built package, plus the layout check and the check that no event code is in the package. The balanced-bus test holds the package to the recorded numbers to 1e-12 (they are reproduced digit for digit); natively the same numbers are met to 1e-7: the native build differs from the package in the ninth digit (1000.000003 kW against 1000.000001 kW), which was not investigated and is presumed to come from the two targets' elementary functions.
+For another machine: an invented 2 000 kW unit gives back its own heat balance at three loads, with the exhaust temperature within 2 K of the balance worked out by hand; data that do not fit are refused; a machine scaled to the station's power is the station's.
+
+Node (`test/kguEngine.test.mjs`): 48 tests, the same scenarios against the built package, plus the layout check and the check that no event code is in the package. The balanced-bus test holds the package to the recorded numbers to 1e-12 (they are reproduced digit for digit); natively the same numbers are met to 1e-7: the native build differs from the package in the ninth digit (1000.000003 kW against 1000.000001 kW), which was not investigated and is presumed to come from the two targets' elementary functions.

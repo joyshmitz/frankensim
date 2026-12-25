@@ -8,7 +8,7 @@ import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import initWasm, { KguSim } from "../wasm-pkg/fs_kgu_cogen.js";
+import initWasm, { KguMachine, KguSim } from "../wasm-pkg/fs_kgu_cogen.js";
 import {
   ALARM,
   CLOSE_REFUSAL,
@@ -71,6 +71,32 @@ function onLoad(loadPct, rampPctPerMin = 300) {
 const eventsOf = (sim, kind) => decodeEvents(sim.events()).filter((e) => e.kind === kind);
 const relativeResidual = (s) =>
   Math.abs(s[SNAP.LEDGER_RESIDUAL_J]) / (s[SNAP.LEDGER_BOUNDARY_ENERGY_MJ] * 1e6);
+
+// The numbers of an invented 2 000 kW unit; the exhaust temperature is not among them.
+test("a machine described by its caller: runs at its own balance, refusals are thrown", () => {
+  const machine = new KguMachine(2000);
+  machine.set("FUEL_KW", [50, 2560, 75, 3640, 100, 4700]);
+  machine.set("JACKET_HEAT_KW", [50, 590, 75, 830, 100, 1100]);
+  machine.set("OTHER_HEAT_KW", [50, 140, 75, 190, 100, 230]);
+  machine.set("EXHAUST_FLOW_KG_H", [50, 5750, 75, 8300, 100, 11000]);
+  assert.throws(() => machine.set("FUEL", [1]), /FUEL: unknown/);
+  assert.throws(() => new KguMachine(-1), /positive/);
+  assert.ok(KguMachine.parameter_names().split(",").includes("FUEL_KW"));
+  const sim = KguSim.for_machine(machine);
+  assert.equal(sim.limits()[LIMIT.RATED_ELECTRIC_KW], 2000);
+  sim.set_load_ramp_pct_per_min(300);
+  sim.set_load_setpoint_pct(75);
+  sim.cmd_start();
+  advance(sim, 400);
+  const s = sim.snapshot();
+  assert.ok(Math.abs(s[SNAP.ELECTRIC_POWER_KW] - 1500) < 2, `${s[SNAP.ELECTRIC_POWER_KW]} kW`);
+  assert.ok(Math.abs(s[SNAP.FUEL_POWER_KW] - 3640) < 5, `${s[SNAP.FUEL_POWER_KW]} kW of fuel`);
+  const exhaustKw = 3640 - 1500 - s[SNAP.GENERATOR_LOSS_KW] - 830 - 190;
+  const byHand = 20 + exhaustKw / ((8300 / 3600) * 1.15);
+  assert.ok(Math.abs(s[SNAP.EXHAUST_TEMPERATURE_C] - byHand) < 2, `${s[SNAP.EXHAUST_TEMPERATURE_C]} C, by hand ${byHand} C`);
+  machine.set("GENERATOR_RATED_KVA", [500]);
+  assert.throws(() => KguSim.for_machine(machine), /generator/);
+});
 
 test("snapshotLayout.mjs agrees with the engine's own layout", () => {
   const sim = new KguSim();
