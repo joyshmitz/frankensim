@@ -35,8 +35,9 @@
 //! nonnegative Hunt–Crossley factor are monotone in the end closure. With
 //! nonnegative relative compliance, `R - law(x(R))` is increasing and has one root in
 //! `[0, law(x(0))]`. That bracket is bisected exactly as fs-couple's modal
-//! impact owner bisects it (`bracket_reaction`): the root is accepted at the
-//! first evaluated reaction whose residual is within
+//! impact owner bisects it (`bracket_reaction`). A lossy contact may use
+//! one spare iteration to refine an accepted midpoint by interpolation.
+//! The returned reaction must have a residual within
 //! `force_absolute_tolerance_n + force_relative_tolerance max(|R|, |law|)`.
 //! The search refuses ([`DContactError::Reaction`]) when the iterations run
 //! out, when the bisection runs out of representable midpoints first, or
@@ -48,7 +49,11 @@
 //! publishes its ends), an end reads that flow on a signal input
 //! ([`ContactInterface::reading_ends`]). The contact's law needs only the
 //! mean closure rate, so the end flows are checked to be finite and are not
-//! otherwise used.
+//! otherwise used. For the same reason an interface that reads no end input
+//! reads mean flows only ([`LoadLine::reads_mean_flows_only`]): its ends are
+//! joined to neighbours whatever their flows do at the step's end, ones that
+//! keep the midpoint relation, tell their ends or do neither. One that reads
+//! an end input answers `false`, and is joined as before.
 //!
 //! # Not covered
 //!
@@ -159,6 +164,8 @@ pub struct ContactInterface {
     ports: Vec<PortSpec>,
     /// Per end (`a`, `b`): the port of its end input, if it reads one.
     ends: [Option<usize>; 2],
+    /// Port index of the optional `reaction_n` signal output, if published.
+    reaction_port: Option<usize>,
 }
 
 fn port_error(_: impl core::fmt::Debug) -> DContactError {
@@ -236,7 +243,30 @@ impl ContactInterface {
             solve,
             ports,
             ends: [None; 2],
+            reaction_port: None,
         })
+    }
+
+    /// Publish the settled step reaction [N] on a scalar signal output
+    /// `reaction_n`.
+    ///
+    /// The published value is `trial.reaction >= 0`, the exact force that the
+    /// contact's own discrete momentum update applies to ends `a` (`+R`) and
+    /// `b` (`-R`) over `dt_s`. Contacts built without this option keep their
+    /// original ports and identity words bit for bit.
+    ///
+    /// # Errors
+    /// [`DContactError::Parameter`] if `reaction_n` is already published.
+    pub fn publishing_reaction(mut self) -> Result<Self, DContactError> {
+        if self.reaction_port.is_some() {
+            return Err(DContactError::Parameter {
+                what: "contact interface reaction output: publish once",
+            });
+        }
+        let id = StableId::new("reaction_n").map_err(port_error)?;
+        self.reaction_port = Some(self.ports.len());
+        self.ports.push(PortSpec::signal_out(id, NonZeroUsize::MIN));
+        Ok(self)
     }
 
     /// The interface reading, at each end marked in `ends` (`a`, `b`), the
@@ -341,32 +371,51 @@ impl ContactInterface {
         if at_zero.residual == 0.0 {
             return Ok(at_zero);
         }
-        let mut lo = 0.0;
         // The secant and the nonnegative loss factor are monotone in the
         // closure, so the reaction at no reaction bounds the root.
-        let mut hi = (-at_zero.residual).min(self.solve.maximum_force_n);
-        let at_hi = evaluate(hi)?;
+        let at_hi = evaluate((-at_zero.residual).min(self.solve.maximum_force_n))?;
         if at_hi.residual.abs() <= at_hi.tolerance {
             return Ok(at_hi);
         }
         if at_hi.residual < 0.0 {
             return Err(DContactError::Reaction {
                 what: "the reaction passes maximum_force_n",
-                value: hi - at_hi.residual,
+                value: at_hi.reaction - at_hi.residual,
                 limit: self.solve.maximum_force_n,
             });
         }
+        let (mut lo, mut hi) = (at_zero, at_hi);
         let mut last = at_hi;
-        for _ in 1..=self.solve.max_iterations {
-            let mid = f64::midpoint(lo, hi);
+        for iteration in 1..=self.solve.max_iterations {
+            let mid = f64::midpoint(lo.reaction, hi.reaction);
             let trial = evaluate(mid)?;
             if trial.residual.abs() <= trial.tolerance {
+                // A bisection jump inside this tolerance can still stall a
+                // coupled solve. For lossy laws try the zero of the chord
+                // through the two bracketing residuals, then check the law
+                // again. Keep the conservative modal path bit-identical.
+                if self.law.internal_loss() > 0.0
+                    && trial.residual != 0.0
+                    && iteration < self.solve.max_iterations
+                {
+                    let other = if trial.residual < 0.0 { hi } else { lo };
+                    let t = trial.residual / (trial.residual - other.residual);
+                    let r = mid + t * (other.reaction - mid);
+                    if r > mid.min(other.reaction) && r < mid.max(other.reaction) {
+                        let refined = evaluate(r)?;
+                        if refined.residual.abs() < trial.residual.abs()
+                            && refined.residual.abs() <= refined.tolerance
+                        {
+                            return Ok(refined);
+                        }
+                    }
+                }
                 return Ok(trial);
             }
             // Exact on purpose, as in `bracket_reaction`: the midpoint has
             // rounded onto an end of the bracket.
             #[allow(clippy::float_cmp)]
-            let exhausted = mid == lo || mid == hi;
+            let exhausted = mid == lo.reaction || mid == hi.reaction;
             if exhausted {
                 return Err(DContactError::Reaction {
                     what: "the bisection ran out of representable midpoints",
@@ -375,9 +424,9 @@ impl ContactInterface {
                 });
             }
             if trial.residual < 0.0 {
-                lo = mid;
+                lo = trial;
             } else {
-                hi = mid;
+                hi = trial;
             }
             last = trial;
         }
@@ -453,13 +502,16 @@ impl Component for ContactInterface {
 
     /// The obstacle's own identity ([`Obstacle::identity_words`]), then
     /// every budget of the solve, then, per end, zero or one more than the
-    /// port of its end input. The ports are in a system's own description.
+    /// port of its end input, followed by one more than the `reaction_n` port
+    /// index only when [`Self::publishing_reaction`] is enabled. The ports are
+    /// in a system's own description.
     fn identity_words(&self, words: &mut Vec<u64>) {
         let Self {
             law,
             solve,
             ports: _,
             ends,
+            reaction_port,
         } = self;
         let ContactSolve {
             max_iterations,
@@ -480,6 +532,9 @@ impl Component for ContactInterface {
             .map(f64::to_bits),
         );
         words.extend(ends.map(|at| at.map_or(0, |port| port as u64 + 1)));
+        if let Some(port) = reaction_port {
+            words.push(*port as u64 + 1);
+        }
     }
 }
 
@@ -490,6 +545,10 @@ impl LoadLine for ContactInterface {
 
     fn line_ends(&self) -> &[Option<usize>] {
         &self.ends
+    }
+
+    fn reads_mean_flows_only(&self) -> bool {
+        self.told() == 0
     }
 
     fn propose_on_line(
@@ -510,13 +569,14 @@ impl LoadLine for ContactInterface {
             });
         };
         let lossy = self.law.internal_loss() > 0.0;
+        let publishes = self.reaction_port.is_some();
         if auxiliary.len() != self.told() + usize::from(lossy) || end_rows.len() != 2 * self.told()
         {
             return Err(DContactError::Shape {
                 what: "contact interface end inputs or their rows",
             });
         }
-        if outputs.len() != 2 + usize::from(lossy) {
+        if outputs.len() != 2 + usize::from(lossy) + usize::from(publishes) {
             return Err(DContactError::Shape {
                 what: "contact interface outputs",
             });
@@ -624,6 +684,9 @@ impl LoadLine for ContactInterface {
         outputs[1] = -trial.reaction;
         if lossy {
             outputs[2] = -trial.dissipated_power;
+        }
+        if publishes {
+            outputs[2 + usize::from(lossy)] = trial.reaction;
         }
         Ok(Proposal::Step(Receipt {
             stored_change_j,

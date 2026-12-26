@@ -32,21 +32,53 @@ pub mod beamcol;
 pub mod bridge;
 /// Directional crack-band geometry for the shared brittle constitutive law.
 pub mod brittle;
+/// Closed-cavity polytropic gas membrane law with exact PV work conservation and tangent stiffness.
+pub mod cavity_gas;
 /// Quasistatic cohesive interface failure and structural load redistribution.
 pub mod cohesive;
 #[cfg(feature = "contact")]
 pub mod contact;
+/// Resolved local continuum escalation and anti-double-indentation ownership
+/// for finite-patch normal contact (bead `frankensim-b8bxd.5.3`).
+pub mod contact_patch;
+/// Rest-state surface dual-area contact quadrature weights (`flexvert_weight0`)
+/// and deterministic pair-multiplicity stiffness divisors for 1D/2D/3D meshes.
+pub mod contact_weights;
 pub mod continuation;
+/// Component-mode synthesis (Craig--Bampton + Rubin residual flexibility),
+/// multi-rung solid fidelity policy, and energy-conserving rung handover.
+pub mod craig_bampton;
+/// Area-weighted dependent-normal Crouzeix–Raviart (CR1) curved-rest 2D shell
+/// bending and large-angle wrapped dihedral-angle crease plasticity.
+pub mod cr1_shell;
 pub mod cutfront;
+/// Atkins blade cutting, rotary slicing, grating/shredding, PSD comminution & topological splits.
+pub mod cutting;
 /// Thermoviscoelastic deposited strips with retained history and release geometry.
 pub mod deposition;
+/// 1D Discrete Elastic Rods (Bergou et al. 2008) with time-parallel Bishop
+/// reference frames, per-edge axial twist DOFs, and St. Venant torsion.
+#[cfg(feature = "der-rods")]
+pub mod der_rod;
 /// Transactional ductile-initiation gates on native plastic continuum steps.
 pub mod ductile;
 /// Complete-coordinate exact held/affine force dynamics on the original solid pencil.
 pub mod dynamics;
+/// Inversion-safe edge-length-squared hyperelasticity (Stable Neo-Hookean 3D tetrahedra
+/// and StVK 2D/3D) with Kharevych cancellation-free Rayleigh damping.
+pub mod edge_hyper;
 /// Signed stress-life histories driven by the original tetrahedral load solver.
 pub mod fatigue;
 pub mod fiber;
+/// Coupled implicit deformable–rigid contact stepping wiring K3 (`edge_hyper`),
+/// K5 (`flex_interp`), K6 (`fs_contact::flex_passive_contact`), and H2 (`HybridRigidBlockPrecond`).
+pub mod flex_contact_step;
+/// Coarse-cage interpolated deformables (`flex_interp`): Lagrange solid cages and Coons TFI shell cages.
+pub mod flex_interp;
+/// Reduced flat-plate flexible-base structural response projection.
+pub mod base_response;
+/// Analytic parabolic suspension-cable, beam-deck deflection, and Selberg flutter screening model.
+pub mod suspension_span;
 pub mod frame2d;
 pub mod hyper2d;
 /// Three-dimensional finite-strain hyperelasticity on linear tetrahedra.
@@ -79,6 +111,9 @@ pub mod shell_time;
 pub mod stability;
 /// Material-bound tensile assessments of native element and quadrature stresses.
 pub mod strength;
+/// Discrete-gradient 1-D thermo-elasto-plastic bar Component v1.
+#[cfg(feature = "component")]
+pub mod thermoelastic_bar;
 /// Typed vector histories bound to body-fitted plane elasticity.
 pub mod vector_boundary2;
 

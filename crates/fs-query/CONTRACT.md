@@ -258,19 +258,21 @@ answers to the MULTI-CHART AGREEMENT discipline (same abstract region
 - `extract_bore` -> `BoreExtraction`: the mesh->A(x) tube extractor
   (music ingest lane). Pipeline: `medial_poles` cloud -> deterministic
   thinning -> SPINAL filter (a pole survives only when its radius is
-  near-maximal within its own-radius neighborhood, which deletes the
-  disc-shaped medial sheets at flat tube ends) -> Euclidean MST ->
+  near-maximal within its own-radius neighborhood, which suppresses
+  off-axis poles at flat tube ends) -> Euclidean MST ->
   diameter-path spine with a reach-based BRANCH refusal -> radius^2-weighted
   pole centroids binned by segment-projection arc length along the
   smoothed, end-trimmed spine -> per-station polar plane-sections
   (bisected boundary rays; area is the exact polygonal polar quadrature)
   -> cross-checks against `pi*(pole radius)^2` and `thickness_at` -> axial
   `integral A ds` vs the certified `geometric_moments` volume enclosure.
-  Open tubes are extended to their physical end faces along averaged
-  interior tangents, with end stations INSET a tenth of the local radius
-  (a station on the face clips its own section plane) and face-slab
-  volumes added back; closed loops (a full torus) are detected by
-  spine-endpoint proximity and integrated around the wrap. `BoreStation`
+  At an open end, discard residual cap-sheet poles only within the
+  estimated funnel reach (at most 1.5 maximum pole radii and a third of
+  the spine). Extend along the local tangent, using section centroids
+  parallel to an aligned cap or a partial step around a bend. End stations
+  are inset a tenth of the local radius to avoid clipping the section
+  plane. Add the face-slab volumes back. Detect closed loops by
+  spine-endpoint proximity and integrate around the wrap. `BoreStation`
   carries per-station diagnostics (s, area, equivalent radius, pole
   radius, deviations, min/max ray); `BoreExtraction::debug_lines` renders
   them as JSON lines; `VolumeClosure` is `Certified` only for
@@ -638,9 +640,10 @@ at rel 0.016 (band 0.05).
   marcher has no no-tunneling theorem). v1 topology is single unbranched
   tubes (open or closed-loop); branched lumens refuse rather than guess,
   and the segment-wise-between-cut-planes workflow belongs to the caller.
-  Station sections within about two local radii of a cut face carry a
-  disclosed tangent-tilt inflation (measured 3.3% on the bend oracle);
-  the thickness cross-check can skip stations whose diametral chords end
+  Tilt and clipping can affect sections within two local radii of a cut
+  face. The 90-degree bend oracle checks a 6% area band there and 1%
+  in the interior. These are fixture tolerances. The thickness
+  cross-check can skip stations whose diametral chords end
   on a tight support box (`thickness_at` correctly refuses there), which
   is counted, not hidden. The certified volume closure exists only for
   exact-distance charts; imported meshes (`MeshChart`, `NoClaim`) record
@@ -701,3 +704,128 @@ The sweep module's native fixtures cover hidden pass-through, exact receding
 touch versus one-ULP penetration, endpoint-positive intermediate tet collapse,
 and work/cancellation refusal.
 
+
+## Analytic primitive shapes and pair kernels
+
+`primitives` (bead `frankensim-mujoco-robotics-k6d9k.15`) adds
+`ColliderShape::{Plane, Sphere, Capsule, Ellipsoid, Cylinder, Box}` in MuJoCo's
+local conventions: capsules and cylinders lie along local `z` with a half
+length, and a plane is the solid below its local `z = 0`. `ColliderPose` holds
+a position and a row-major rotation whose columns are the local axes. It
+admits only finite, orthonormal rotations (`|R^T R - I| <= 1e-9`, `det > 0`);
+the quaternion and axis-angle constructors normalize their input.
+`PosedPrimitive` pairs a validated shape and pose. Support points (ellipsoid:
+scale, normalize, scale), closest boundary points and signed distances are
+closed form. The ellipsoid is the exception: Eberly's robust bisection, capped
+at 1,100 halvings, handles points both inside and outside.
+
+Each pair kernel writes `ContactPoint`s into a caller buffer and returns the
+count. A contact holds the midway position, the normal from the first shape to
+the second, the signed distance (negative when penetrating) and a tangent
+frame. The kernels and their maximum contact counts:
+
+- plane against sphere 1, capsule 2, ellipsoid 1, cylinder 4 and box 4;
+- sphere against sphere, capsule, ellipsoid, cylinder and box: 1 each;
+- capsule-capsule 2, using Lagrange-stabilized segment closest points; both
+  closest pairs are kept when `sin^2` of the axis angle is below `1e-8`;
+- capsule-box 2, a MuJoCo port that includes the 4.1.0 single depth-shift
+  recursion for a centreline inside the box;
+- box-box 8, from a 15-axis separating-axis test and Sutherland-Hodgman
+  clipping. Contacts are never culled to 4.
+
+`make_contact_frame` normalizes the normal without overflow or underflow at
+any scale. It takes the tangent hint when one is given and the default axis
+otherwise, and switches to a fallback cross product when the hint is parallel
+to the normal. The first tangent depends only on the line of the normal, so a
+flipped contact keeps it. The kernels never allocate. A buffer that is too
+short is refused with `ContactBufferTooSmall` before anything is written.
+`PrimitiveSupportMap` gives `convex_separation` any bounded posed primitive,
+with a declared support slack.
+
+No claims: contacts are nominal `f64` values, neither outward-rounded nor
+certified. Box-box and capsule-box keep MuJoCo's empirical face-preference,
+edge-bias and parallel cutoffs, which are absolute constants. There are no
+analytic kernels for capsule-ellipsoid, capsule-cylinder, ellipsoid-ellipsoid,
+ellipsoid-cylinder, ellipsoid-box, cylinder-cylinder or cylinder-box; those
+pairs belong to a general convex route. `tests/primitives.rs` covers the frame
+law (10,000 normals and hints, extreme scales, parallel hints, tilted planes),
+roller hints, support maximality, exact closest points, ellipsoid Lagrange
+conditions, near-parallel segments, the certified support-map bridge and
+refusals.
+
+
+## Concavity-preserving convex decomposition, scale-normalized hulls, and cancellation-free mesh moments
+
+`convex_decomp` (`decompose_concave_mesh`, `decompose_concave_indexed`),
+`ConvexHull::from_points_scale_normalized`, and `MeshMoments` (bead
+`frankensim-physika-uplift-root-0vyf4.3`) provide pure-Rust L2 geometry
+primitives for concave rigid-body decomposition and unit-density geometric
+mass integration:
+
+- `MeshMoments` integrates signed tetrahedra shifted relative to a local
+  reference vertex `p0` (never the world origin) with `fs_math::dd::Dd`
+  compensated summation and optional exact power-of-two scale guards. Inertia
+  diagonals are formed strictly from transverse variances `I_ii = C_jj + C_kk`
+  (never `tr(C) - C_ii`) so shifted slender rods preserve axial inertia without
+  catastrophic cancellation. Moments remain material-free unit-density
+  geometric integrals (`unit_mass_inertia`, `unit_density_inertia`); downstream
+  owners supply cited `fs-matdb` densities.
+- `ConvexHull::from_points_scale_normalized` shifts input clouds by their AABB
+  midpoint `mid` and divides by `size = max_extent` into `[-0.5, 0.5]^3` before
+  constructing the hull, returning `(ConvexHull, mid, size)` and eliminating
+  large-offset subtraction cancellation (`1e8 m`) and `span^3` overflow or
+  underflow across extreme physical scales (`1e-110..1e110 m`).
+- `decompose_concave_mesh` unifies coincident UV-split vertices by exact
+  coordinates, pairs opposite directed half-edges via Union-Find to isolate
+  closed oriented 2-manifold shells, and pairs inward-oriented cavity shells
+  (`volume < 0`) with their smallest-volume enclosing positive outer shell via
+  AABB containment and Van Oosterom–Strackee normalized winding number
+  (`|W| > 0.5`, i.e. `|Omega| > 2*pi`) evaluated strictly with
+  `fs_math::det::atan2` and `Dd` summation. Standalone globally inverted shells
+  obey `OrientationPolicy` (`RefuseInverted` default; `FlipInverted` opt-in).
+- Concavity is measured by 7-point-per-triangle surface-normal ray-exit depth
+  in normalized hull coordinates against wall-thickness-aware tolerance
+  `tau = min(0.02 * max_extent, V / A)` (caller-overridable). Splitting prefers
+  balanced sharp reentrant creases (`(n_other x n_this) . (q - p) > 0.3 * ||q - p||`,
+  interior bisector `normalize(n_other - n_this)`), falls back to 5-iteration
+  deterministic power iteration snapped within `0.15 * (high - low)` on smooth
+  concavities, clips triangles and creases via canonical Sutherland–Hodgman
+  clipping, and cleanly discards zero-thickness sub-regions below `0.05 * tol`
+  (recorded in `discarded_sliver_count`).
+- Authority, determinism, and refusal semantics: `DecomposedSolid.authority` is
+  always `NumericalKind::Estimate` (surface-sampled concavity bound over 7
+  points per triangle, not a certified Hausdorff enclosure). Execution is
+  bitwise deterministic on the same ISA, enforces explicit
+  `DecompBudget { max_parts, max_depth, max_work_units, max_bytes }`, polls `Cx`
+  cancellation throughout, and fails closed with typed refusals on open
+  boundaries, duplicate/non-manifold edges, zero-volume shells,
+  triangle-triangle self-intersections (`DecompositionSurfaceFallback`),
+  standalone inverted shells (`InvertedShell`), budget exhaustion
+  (`BudgetExceeded`), and cancellation (`Cancelled`). `tests/convex_decomp.rs`
+  covers G0–G5 invariants, analytical moment oracles, canonical engineering
+  fixtures (12-tooth spur gear, hollow box, L-bracket, C-channel, escapement
+  wheel, hollow cylinder, concave impact crater) with recess probe clearance,
+  scale/translation metamorphics, budget/cancellation/non-solid refusals, and
+  bitwise replay determinism.
+
+### Outer Minkowski Margin Wrapper & Grazing EPA Verification (`frankensim-physika-uplift-root-0vyf4.4`)
+
+- `MinkowskiMarginShape<S: ConvexSupportMap>` wraps any compact convex core
+  (`ConvexBox`, `ConvexOrientedBox`, `ConvexHull`, `ConvexTriangle`,
+  `ConvexSegment`, or custom `ConvexSupportMap`) with an explicit **full** outer
+  Minkowski ball radius `r >= 0`: `S_outer(d) = S_core(d) + r * d / ||d||`.
+  Unlike `gjk_epa::PosedConvex::margin` (which strips `0.5 * margin` from each
+  side during shrunk-core GJK), `MinkowskiMarginShape` never bevels sharp box
+  corners inward, gives zero-thickness triangles and segments a certified
+  positive `contained_ball_radius` around `core.interior_point()`, shifts core
+  supporting faces outward via `offset_supporting_face` /
+  `offset_supporting_face_opposing` into caller-owned storage without heap
+  allocation, and adds zero fictitious mass to the core.
+- `zero_margin_box_rounding_cap(min_half_extent_m, slop_m)` caps internal GJK
+  rounding radii on zero-margin boxes at `min(slop_m, 0.5 * min_half_extent_m)`
+  so diagonal corner shortening `(sqrt(3) - 1) * r` remains strictly below
+  `slop_m`.
+- `tests/epa_grazing.rs` continuously guards 24 grazing-contact EPA cases
+  (box-on-box and hull-on-hull at origin and `(1e6, -1e6, 1e6)` m world offsets,
+  depths `1e-3`/`1e-6` m, tilts `0`/`1e-11`/`1e-9` rad) against `NoContact` or
+  depth drift beyond `2 * eps * R`.

@@ -181,7 +181,10 @@ is filled automatically.
 | `rebar-a615-grade60-zhao2016-m1` | 5 | Manufacturer 1 baseline Grade 60 rebar observations at three discrete bar sizes |
 | `rebar-a615-grade60-zhao2016-m4` | 5 | Manufacturer 4 baseline cohort, keeping yield, UTS and two elongation meanings distinct |
 
-Each manifest identifies the primary source and redistribution decision.
+Each manifest identifies the primary source and redistribution decision. Its
+word `permitted` is not a licence: [SOURCES.tsv](../SOURCES.tsv) says for every
+bundle whether the source is licensed, in the public domain, used with
+permission, or has no established licence, and who decided so.
 Celcon values distinguish a dry 10 °C declaration from three service-design
 conductivities; neither supplies a local temperature law. The silicone source's
 uncured density is excluded, cure temperature is not test temperature, and
@@ -1181,10 +1184,14 @@ cargo run -p xtask -- matdb-catalog --search ensinger \
   --property thermal-conductivity --property specific-heat-capacity
 cargo run -p xtask -- matdb-catalog --pack g10cr-nist-cryogenic
 cargo run -p xtask -- matdb-catalog --pack smartply-strongdeck-osb4-30mm-reference
+cargo run -p xtask -- matdb-catalog --search polyolefin --basis licensed
 ```
 
 The list is deterministic TSV with source ID, internal pack ID, family, claim
-count, canonical property names, manifest path, compilation status and diagnostic.
+count, canonical property names, manifest path, compilation status, diagnostic and
+the basis on which the numbers may be published. That last column comes from
+[`../SOURCES.tsv`](../SOURCES.tsv), which names the licence where there is one;
+`--basis` keeps the sources with a given basis.
 `--pack` selects the exact **source directory name**: internal pack IDs can be
 shared by independent sources, including argon species and thermochemical packs.
 Material/interface inspection includes coherent-SI values, curve knots, surface
@@ -1616,12 +1623,53 @@ material card or a qualified simulation.
 temperature-dependent **bulk electrical resistivity** in ohm metres, for
 standard annealed 100% IACS copper and EC-H19 aluminum respectively. Copper
 retains the handbook's rounded 20 °C reference and published volume-resistivity
-slope over a bounded 10–30 °C range. Aluminum retains five literal tabulated
-values over 0–30 °C with linear interpolation and the source's approximation
-neglecting volume expansion. Neither pack substitutes a wire-resistance
-temperature coefficient for a volume-resistivity coefficient, or infers a
-modern UNS/alloy specification from a historical conductivity designation.
-Both retain unknown pressure and unstated statistical uncertainty.
+slope over 10–100 °C, the interval of the NBS measurements behind the IEC
+coefficient, over which the handbook reports the curve linear; its tables'
+further assumption of linearity to 200 °C is not admitted. Aluminum retains
+the five literal Table 1 values over 0–30 °C and extends them over 40–100 °C
+with the exact values of the handbook's own volume-resistivity equation
+rho20 [1 + a20 (T − 20)], the relation from which HB109 computes its values
+over its stated 0–100 °C and prints its EC-H19 wire tables; the card
+reproduces those printed wire resistances. It keeps the source's
+approximation neglecting volume expansion. Neither pack substitutes a
+wire-resistance temperature coefficient for a volume-resistivity coefficient
+on its own authority (aluminum uses a20 only inside the handbook's stated
+equation), or infers a modern UNS/alloy specification from a historical
+conductivity designation. Both retain unknown pressure and unstated
+statistical uncertainty.
+
+`copper-annealed-iacs-conductor-hb100-tp3287` composes one copper card for
+consumers that need resistivity, specific heat capacity and density together,
+such as the `system` verb's card-backed resistor and enthalpy body. It carries
+the same HB100 resistivity; HB100's 8.89 g/cm³ standard density at 20 °C,
+carried over 10–100 °C with the handbook's own linear expansion coefficient
+0.000017 per °C; and the NASA TP-3287 crystal heat-capacity rows at 200–400 K
+(1 bar standard state). All three answer on 10–100 °C. The heat capacity is
+the pure crystal's, not a value measured on conductor copper, and the card says
+so.
+
+`aluminum-ec-h19-conductor-hb109-tp3287` is the matching EC-H19 aluminum card
+over 0–100 °C. It carries the same HB109 resistivity; HB109's 2.703 g/cm³
+density at 20 °C, held constant over the range as the handbook holds it (it
+states that volume expansion is insignificant there and gives no expansion
+coefficient); and the NASA TP-3287 aluminum crystal heat-capacity rows at
+200–400 K. The heat capacity is the pure crystal's, not EC-H19 conductor's,
+and the name keeps the handbook's EC-H19 designation rather than a modern 1350
+specification.
+
+Two trial cards carry conductor metals past those spans, for a cold-conductor
+corner and for heating toward a short-circuit temperature (FE bead
+B-W1-MPSRC-01). `copper-rrr100-conductor-nbsir84-3007` is NBSIR 84-3007's
+resistivity equation at a residual resistivity ratio of 100, over −40 to
+300 °C, with Bureau of Standards Scientific Paper 410's expansion and the
+TP-3287 heat capacity. `aluminum-kahlbaum-conductor-nbs-c346` is NBS Circular 346's
+printed resistivity table from −50 to 400 °C, with Scientific Paper 497's
+expansion from 20 °C up. Neither metal is a conductor of a stated grade: the
+cards show that the sources compile and drive the wire heater scene over the
+longer span, and each records how far it lies from the handbook card over their
+common range. NBSIR 84-3007 also prints an aluminum resistivity equation. It
+gives 22.2 nΩ·m at 273 K where the same report uses 24.8, so no card is built
+from it.
 
 The `fs-material::conductor` adapter resolves the selected claim and its receipt
 to uniform DC resistance using caller-supplied **actual geometry at the queried
@@ -3098,6 +3146,19 @@ conversions explicitly; the source does not name the roughness metric, repeat
 count, dispersion, humidity, oxide state, wear rate, or transferable friction
 law, and no such claim is inferred.
 
+`katsivardi-2025-pla-metal-dry-air-interface/` is an ordered CC BY 4.0 dry
+sliding-sled interface card from Katsivardi et al. (*Materials* 18(12), 2730,
+2025, DOI `10.3390/ma18122730`, `PMC12194527`), Section 2.5.1, Section 3.4.1,
+and Table 3 (circle geometric pattern, not Table 2): FDM-printed `30 x 30 mm^2`
+pure-PLA sled against a flat dry metallic plate under ASTM D1894 conditions
+(`5 N` stated for the `500 g` dead weight, `150 mm/min = 0.0025 m/s`, `n = 3`
+replicates). It records `static-friction-coefficient = 0.371` (first breakaway
+peak from rest) and `kinetic-friction-coefficient = 0.195` with `Unstated`
+uncertainty because the source prints `+/- 0.006` and `+/- 0.003` without
+defining SD, SE, or coverage factor; counterface metallic-plate grade/finish
+and Section 2.5.1 test temperature/humidity are unstated (Section 2.5.2's
+ball-on-disk conditions are not carried over).
+
 `nasa-52100-gxl320a-vacuum-interface/` is a separate ordered four-ball system
 card from NASA/TM-1999-209064. It binds one rotating and three stationary
 grade-25, 9.5-mm AISI 52100 balls to the reported cleaning sequence, named
@@ -3413,6 +3474,120 @@ Bare-joint references:
 - <https://ntrs.nasa.gov/citations/19660028516>
 - <https://ntrs.nasa.gov/api/citations/19660028516/downloads/19660028516.pdf>
 
+## Electrical contact resistance interfaces (Zhong 2024, Mi 2023, Fredebeul-Beverungen 2024)
+
+These are the first seed packs carrying `electrical_contact_resistance` (`Ohm*m^2`,
+`Dims([4, 1, -3, 0, -2, 0])`), resolving directly through
+`fs_material::electrical_interface::resolve_electrical_interface_state`. All five
+come from open-access CC BY 4.0 Wang/Jin sandwich-method measurements of metallic
+bipolar-plate interfaces against carbon-paper gas diffusion layers:
+
+| Pack | Ordered pair | Compaction pressure [MPa] | R'' [Ohm*m^2] | Uncertainty |
+|---|---|---|---|---|
+| `zhong-2024-ss304-carbon-paper-electrical-contact-interface/` | 304SS / carbon paper | 1.4 | `1.448e-5` | `+/- 5.4e-7` (1 sigma, `n=3`) |
+| `zhong-2024-hastelloy-x-carbon-paper-electrical-contact-interface/` | Hastelloy X / carbon paper | 1.4 | `7.4e-7` | `+/- 3.0e-8` (1 sigma, `n=3`) |
+| `mi-2023-ss316l-toray-tgp-h-060-electrical-contact-interface/` | Bare 316L SS / Toray TGP-H-060 | 1.4 | `1.328e-5` | unstated |
+| `mi-2023-ss316l-crti-ac-ti2-toray-tgp-h-060-electrical-contact-interface/` | Cr,Ti-doped a-C (Ti-2) on 316L / Toray TGP-H-060 | 1.4 | `3.1e-7` | unstated |
+| `fredebeul-beverungen-2024-ss316l-magcr-freudenberg-h14-electrical-contact-interface/` | MagCr-5-50 Cr on 316L / Freudenberg H14 | 1.5 | `1.81e-7` | unstated |
+
+- **Conversion.** Printed values in `mOhm*cm^2` convert identically via `1 mOhm*cm^2 = 1e-7 Ohm*m^2`.
+- **Validity and boundaries.** Each pack holds only the numerically printed pressure point (`normal_pressure` = `1.4 MPa` or `1.5 MPa`, plus `contact_area = 4 cm^2` for Fredebeul-Beverungen 2024 and explicit unstated ambient/room temperature flag). Pressure curves shown only as plots in the sources are not digitized or fitted. Post-corrosion ICR states are kept out of these fresh-surface claims.
+
+## Steel-on-brass and oil-lubricated steel-on-steel friction interfaces (Bougoffa 2024, Lineira del Rio 2025)
+
+Six ordered CC BY 4.0 interface packs expand friction coverage to `100Cr6` steel on `CuZn37Pb2` leaded brass (dry and Neutral-100 oil bath) and `100Cr6` bearing steel lubricated by four mineral base and formulated transmission oils:
+
+| Pack | Pair and third body | Conditions | `kinetic-friction-coefficient` | Uncertainty |
+|---|---|---|---|---|
+| `bougoffa-2024-100cr6-cuzn37pb2-dry-air-interface/` | `100Cr6` ball / `CuZn37Pb2` brass (dry) | `293.15 K`, `1800 s`, 6 mm track: `25 N`, `100 N` | `0.39`, `0.28` | unstated |
+| `bougoffa-2024-100cr6-cuzn37pb2-neutral100-oil-interface/` | `100Cr6` disc / `CuZn37Pb2` pin (Neutral 100 oil, `0.034 Pa*s`) | `50 N`, `0.40 m/s`, `1800 s`: `323.15 K`, `473.15 K` | `0.24`, `0.39` | unstated |
+| `lineira-del-rio-2025-100cr6-giii3-oil-interface/` | `100Cr6` ball / 3 pins (REPSOL G-III 3 mineral oil) | `393.15 K`, `9.4 N`, `1.1 GPa`, `3.55 s^-1`, `340 m` | `0.152` | `+/- 0.004` (1 sigma, `n=3`) |
+| `lineira-del-rio-2025-100cr6-giii4-oil-interface/` | `100Cr6` ball / 3 pins (REPSOL G-III 4 mineral oil) | `393.15 K`, `9.4 N`, `1.1 GPa`, `3.55 s^-1`, `340 m` | `0.144` | `+/- 0.003` (1 sigma, `n=3`) |
+| `lineira-del-rio-2025-100cr6-atf-cvt-oil-interface/` | `100Cr6` ball / 3 pins (REPSOL ATF CVT oil) | `393.15 K`, `9.4 N`, `1.1 GPa`, `3.55 s^-1`, `340 m` | `0.121` | `+/- 0.012` (1 sigma, `n=3`) |
+| `lineira-del-rio-2025-100cr6-atf-dct-oil-interface/` | `100Cr6` ball / 3 pins (REPSOL ATF DCT oil) | `393.15 K`, `9.4 N`, `1.1 GPa`, `3.55 s^-1`, `340 m` | `0.123` | `+/- 0.003` (1 sigma, `n=3`) |
+
+- **Bougoffa 2024 boundaries.** Only the numerically printed load endpoints (`25 N`, `100 N`) and temperature endpoints (`50 C`, `200 C`) are encoded as separate point claims with no interpolation across unprinted intermediate states. Unstated speed/roughness details in Section 3.2.3 are flagged explicitly.
+- **Lineira del Rio 2025 boundaries.** Only the four oils newly measured in Table 8 (`G-III 3`, `G-III 4`, `ATF CVT`, `ATF DCT`) are packed; `PAO6`, `PAO8`, `ATF VI` and `G-III 6` cite prior non-CC-BY papers and are excluded.
+
+## Normal restitution interfaces (Chen 2022, Sandeep 2020)
+
+Two ordered CC BY 4.0 interface packs provide the first `coefficient-of-restitution` curves in `seed-v1`:
+
+| Pack | Ordered impact pair | Velocity domain [m/s] | `coefficient-of-restitution` knots | Notes |
+|---|---|---|---|---|
+| `chen-2022-tp316h-316h-steel-dry-impact-interface/` | `TP316H` steel tube / `316H` steel rod (dry) | `0.0897..0.1179` | `0.78, 0.75, 0.73, 0.68, 0.65` | Constant `3.50 mJ` energy branch; `impact_mass` co-varies `0.9..0.5 kg` |
+| `sandeep-2020-glass-brass-n2-air-impact-interface/` | Smooth glass sphere (2, 3, 4 mm) / Brass (N2) block (air) | `1.74..2.43` | 2 mm: `0.80..0.76`; 3 mm: `0.79..0.76`; 4 mm: `0.77..0.75` | `n=10` trials/point; global smooth-glass SD range `0.004..0.013` noted in observation |
+
+## Metal joints in ambient air: contact resistance against pressure (Barzelay 1955, NACA TN 3295)
+
+Seven ordered public-domain interface packs complement the `atkins-1964-*` vacuum packs with
+pressure-dependent `area-specific-thermal-contact-resistance` measured in ambient laboratory
+air across `75S-T6` aluminum alloy (modern `AA7075-T6`), `AISI Type 416` stainless steel, a
+`0.001 in` (`25.4 um`) brass-foil shim interface, and a dissimilar `SS416 -> Al 75S-T6` joint.
+Each cylinder pair is `3 in` (`76.2 mm`) in diameter by `~1 in` (`25.4 mm`) thick, Blanchard
+surface ground to `0.0002 in` (`5.08 um`) flatness, tested at `5, 90, 240, 425 psi`
+(`34.47..2930.27 kPa`):
+
+| Pack | Source test and pair | Specimens (Table I) | Finish [um RMS] | Mean interface T [K] | R'' at 34.47..2930.27 kPa [m^2 K/W] (366.48 K) |
+|---|---|---|---|---|---|
+| `barzelay-1955-al75st6-ground-0p25um-air-interface/` | Test 6, Table II(f): `75S-T6 / 75S-T6` | 15 and 16 | 0.254 (10 microin) | `366.48, 422.04, 477.59` | `1.0359e-4`..`2.7094e-5` |
+| `barzelay-1955-al75st6-ground-1p65um-air-interface/` | Test 7, Table II(g): `75S-T6 / 75S-T6` | 9 and 10 | 1.65 (65 microin) | `366.48, 422.04` | `2.7954e-4`..`6.5226e-5` |
+| `barzelay-1955-al75st6-ground-3p05um-air-interface/` | Test 5, Table II(e): `75S-T6 / 75S-T6` | 1 and 2 | 3.05 (120 microin) | `366.48, 422.04, 477.59` | `4.1931e-4`..`8.8055e-5` |
+| `barzelay-1955-ss416-ground-0p76um-air-interface/` | Test 12, Table II(l): `SS416 / SS416` | 48 and 49 | 0.76 (30 microin) | `366.48, 422.04, 477.59` | `1.5314e-4`..`1.0673e-4` |
+| `barzelay-1955-ss416-ground-2p54um-air-interface/` | Test 1, Table II(a): `SS416 / SS416` | 50 and 51 | 2.54 (100 microin) | `366.48, 422.04, 477.59` | `2.6285e-4`..`2.5159e-4` |
+| `barzelay-1955-ss416-brass-shim-25um-air-interface/` | Test 10, Table II(j): `SS416 / 25.4 um brass shim / SS416` | 50 and 51 | 2.54 (100 microin) | `366.48, 422.04, 477.59` | `4.6345e-4`..`1.8156e-4` |
+| `barzelay-1955-ss416-al75st6-air-interface/` | Test 21, Table II(u): `SS416 (hot) -> 75S-T6 (cold)` | 49 and 9 | 0.76 / 1.65 | `366.48, 422.04, 477.59` | `3.3228e-4`..`2.1218e-4` |
+
+- **Source and reading.** Tables I and II of Barzelay, Tong, and Holloway (May 1955), NACA TN
+  3295 (`NTRS 19930084169`, `GOV_PUBLIC_USE_PERMITTED`, `containsThirdPartyMaterial: false`).
+  All digits were read visually from 240 dpi upright renders of the scanned tables and
+  cross-checked against the printed `Q / dt` columns within 3% (matching NACA rounding); the
+  NTRS OCR text layer is not used.
+- **Units and curves.** Pressures convert via exact NIST SP 811 factors
+  (`1 psi = 6894.757293 Pa`), conductances via `1 Btu_IT/(hr ft^2 F) = 5.678263341 W/(m^2 K)`,
+  and nominal mean interface temperatures `200, 300, 400 F` via `T[K] = (t_m'[F] + 459.67)*5/9`
+  rounded to `0.01 K` (`366.48, 422.04, 477.59 K`). Each resistance knot `1/h_SI` is rounded to
+  the fewest significant figures (`>= 5`) that reproduce the printed integer `h` in
+  `Btu/(hr ft^2 F)`. Linear interpolation in `normal_pressure` is the pack's choice.
+- **Validity and boundaries.** Separate curves per nominal `t_m'` hold point validity on `T`
+  (no unverified temperature interpolation between `200 F`, `300 F`, and `400 F`). Test 10 adds
+  point validity `thickness = 25.4e-6 m` for the `0.001 in` brass shim. Where Table II prints
+  multiple sequential pressure sweeps (Tests 1, 5, 10, 12, 21), only the first low-cooling
+  ascending pressure cycle at each temperature is encoded. Test 21 encodes only heat flow from
+  `SS416` (hot) to `75S-T6` (cold); the source documents pronounced directional thermal
+  rectification when inverted (Test 24).
+- **Uncertainty.** Recorded as `unstated`. NACA TN 3295 p. 7 reports worst-case radial heat
+  loss `<= 5%`, `2S-0` heat-meter conductivity accuracy `+/- 2%`, and estimated total extreme
+  error `+/- 10%`, without per-run statistical intervals.
+
+Ambient-air contact-resistance references:
+
+- <https://ntrs.nasa.gov/citations/19930084169>
+- <https://ntrs.nasa.gov/api/citations/19930084169/downloads/19930084169.pdf>
+
+## Alumina-on-tool-steel dry sliding friction interfaces (Liu 2025)
+
+Two ordered CC BY 4.0 interface packs provide the first `Al2O3`-alumina-on-steel
+`kinetic-friction-coefficient` records with stated `+/-` dispersion in `seed-v1` (Liu et al.,
+*Materials* 18(17), 4125 (2025), DOI `10.3390/ma18174125`, Table 3):
+
+| Pack | Ordered sliding pair | ASTM G133-05 conditions | `kinetic-friction-coefficient` | Dispersion (`HalfWidth`, `p=0.68`) |
+|---|---|---|---|---|
+| `liu-2025-al2o3-m2-qt-steel-dry-air-interface/` | `9.5 mm Al2O3` ball / quenched-and-tempered `AISI M2` flat (`779 +/- 10 HV0.2`) | `298.15 K`, `200 N`, `10 mm` stroke, `5 Hz`, `200 s` | `0.42` | `+/- 0.03` |
+| `liu-2025-al2o3-m2-ar-steel-dry-air-interface/` | `9.5 mm Al2O3` ball / as-received annealed `AISI M2` flat (`360 +/- 3 HV0.2`) | `298.15 K`, `200 N`, `10 mm` stroke, `5 Hz`, `200 s` | `0.55` | `+/- 0.01` |
+
+- **Uncertainty and boundaries.** Section 2.5 does not state the exact replicate count or
+  whether the printed `+/-` dispersion in Table 3 is one standard deviation or a coverage
+  interval; each pack encodes the printed half-width at `confidence = 0.68` by convention
+  rather than as a traceable coverage interval. Only the conventional `QT M2` and as-received
+  `AR M2` states are packed (friction-stir-processed pass variants are omitted). Polycrystalline
+  `Al2O3` dry high-load (`200 N`) sliding carries no authority for lubricated watch-oil steel on
+  single-crystal ruby/sapphire or static friction.
+
+Alumina-on-steel friction reference:
+
+- <https://doi.org/10.3390/ma18174125>
+
 To compile the sources into canonical runtime packs:
 
 ```bash
@@ -3529,6 +3704,10 @@ cargo run -p xtask -- matdb-pack \
   --out /path/to/nasa-52100-dry-air-interface.fsintpk
 
 cargo run -p xtask -- matdb-pack \
+  --manifest data/matdb/seed-v1/katsivardi-2025-pla-metal-dry-air-interface/manifest.tsv \
+  --out /path/to/katsivardi-2025-pla-metal-dry-air-interface.fsintpk
+
+cargo run -p xtask -- matdb-pack \
   --manifest data/matdb/seed-v1/nasa-52100-gxl320a-vacuum-interface/manifest.tsv \
   --out /path/to/nasa-52100-gxl320a-vacuum-interface.fsintpk
 
@@ -3555,6 +3734,14 @@ cargo run -p xtask -- matdb-pack \
 cargo run -p xtask -- matdb-pack \
   --manifest data/matdb/seed-v1/atkins-1964-al6061t6-lathe-0p30um-vacuum-interface/manifest.tsv \
   --out /path/to/atkins-1964-al6061t6-lathe-0p30um-vacuum-interface.fsintpk
+
+cargo run -p xtask -- matdb-pack \
+  --manifest data/matdb/seed-v1/barzelay-1955-al75st6-ground-0p25um-air-interface/manifest.tsv \
+  --out /path/to/barzelay-1955-al75st6-ground-0p25um-air-interface.fsintpk
+
+cargo run -p xtask -- matdb-pack \
+  --manifest data/matdb/seed-v1/liu-2025-al2o3-m2-qt-steel-dry-air-interface/manifest.tsv \
+  --out /path/to/liu-2025-al2o3-m2-qt-steel-dry-air-interface.fsintpk
 ```
 
 ## No-claim boundary
@@ -4677,3 +4864,638 @@ and run `grinding_sump`. All 47 population-balance tests pass, including seven
 new independent sump regressions. The common drain law is explicitly
 source-bound or authored; no settling, pump/level model or plant calibration
 is inferred.
+
+## Multi-pressure electrical contact, NASA vacuum thermal joints, and elastomer/granite impact interfaces (Liu 2025, Smuda 1968, Sandeep 2020)
+
+Ten ordered primary-source interface packs expand `seed-v1` across three
+interface physics families:
+
+1. **Pressure-dependent electrical contact resistance (`Liu et al., Molecules 2025`, CC BY 4.0, `PMC12196416`, Table 2)** — the first multi-pressure `electrical_contact_resistance` curves (`0.15..1.65 MPa`, 11 knots, `1 cm x 1 cm` coupon, `1 mOhm*cm^2 = 1e-7 Ohm*m^2`, resolving directly through `resolve_electrical_interface_state`):
+
+| Pack | Ordered pair (`surface_a` / `surface_b`) | Pressure [MPa] | R'' endpoints [Ohm*m^2] | Uncertainty |
+|---|---|---|---|---|
+| `liu-2025-ss316-unpretreated-carbon-paper-electrical-contact-interface/` | Unpretreated 316SS / carbon paper | `0.15..1.65` | `2.748e-4..5.054e-5` | unstated (`n=3` selected) |
+| `liu-2025-ss316-hcl-pretreated-carbon-paper-electrical-contact-interface/` | HCl-pretreated 316SS / carbon paper | `0.15..1.65` | `3.28e-5..5.4e-7` | unstated (`n=3` selected) |
+| `liu-2025-ss316-graphite-coated-carbon-paper-electrical-contact-interface/` | Graphite-PS-Tween60 coated 316SS / carbon paper | `0.15..1.65` | `1.948e-4..8.54e-6` | unstated (`n=3` selected) |
+| `liu-2025-ss316-ito-mixed-coated-carbon-paper-electrical-contact-interface/` | ITO + graphite/ITO double-layer coated 316SS / carbon paper | `0.15..1.65` | `1.508e-4..1.4e-7` | unstated (`n=3` selected) |
+
+2. **NASA vacuum bare Al 2024 and interstitial thermal joints (`Smuda, Fletcher & Gyorog 1968`, NASA-CR-73122 / NTRS `19680013665`, and `Smuda & Gyorog 1968`, NASA-CR-73244 / NTRS `19680022199`, `GOV_PUBLIC_USE_PERMITTED`)** — digits read directly from 240 dpi renders of the scanned tables (`1 psi = 6894.757293168361 Pa`, `1 Btu/(hr ft^2 F) = 5.678263341113487 W/(m^2 K)`):
+
+| Pack | Joint & third body | Pressure [kPa] | T [K] | R'' endpoints [m^2 K/W] |
+|---|---|---|---|---|
+| `smuda-1968-al2024-lapped-vacuum-series2-loading-interface/` | Bare Al 2024 lapped (3-5 microin RMS), Series 2 ascending load (`5e-6 Torr`) | `813.6..6956.8` | `374.82..388.71` | `2.2236e-4..1.2402e-5` |
+| `smuda-1968-al2024-annealed-lapped-vacuum-series3-interface/` | Bare Al 2024 lapped (hot AN / cold UN), Series 3 (`5e-6 Torr`) | `786.0..7156.8` | `410.93..419.82` | `1.3867e-4..2.0289e-5` |
+| `smuda-1968-ss304-mica-vacuum-interface/` | SS304 / clear mica sheet (`86.36 um` warm, `71.12 um` cold) (`1e-5..1e-6 Torr`) | `172.4..2130.5` (warm); `193.1..2075.3` (cold) | `395.37..404.26`; `250.09..251.87` | `8.0416e-3..2.6887e-3`; `9.2204e-3..2.5123e-3` |
+| `smuda-1968-al2024-ss10-screen-vacuum-interface/` | Al 2024 (AN/AN) / 10-mesh SS wire screen (`0.635 mm` wire dia) (`1e-5..1e-6 Torr`) | `910.1..1923.6` (warm); `717.1..2061.5` (cold) | `360.93..362.04`; `196.48..197.59` | `1.0180e-2..7.3686e-3`; `2.3799e-2..1.3867e-2` |
+
+3. **Elastomer and granite normal impact restitution (`Sandeep, Luo & Senetakis, Materials 2020`, CC BY 4.0, `PMC7079616`, Table 2)** — primary-only 3 mm and 4 mm smooth-glass curves (strictly excluding `*`-marked 2 mm cells cited from prior work `[22]`):
+
+| Pack | Ordered impact pair | Velocity [m/s] | `coefficient-of-restitution` knots | Notes |
+|---|---|---|---|---|
+| `sandeep-2020-glass-rubber-air-impact-interface/` | Smooth glass sphere (3, 4 mm) / Rubber block (air) | `1.74..2.43` | 3 mm: `0.43, 0.43, 0.43`; 4 mm: `0.46, 0.45, 0.45` | `n=10` trials/point; 2 mm `*`-cited rows excluded |
+| `sandeep-2020-glass-granite-air-impact-interface/` | Smooth glass sphere (3, 4 mm) / Granite block (air) | `1.74..2.43` | 3 mm: `0.95, 0.95, 0.95`; 4 mm: `0.97, 0.97, 0.97` | `n=10` trials/point; 2 mm `*`-cited rows excluded |
+
+## Norway spruce stiffness and moisture
+
+[Merhar et al. (2025)](spruce-norway-stiffness-moisture-merhar2025/manifest.tsv)
+give density and dynamic moduli for untreated spruce at 22 °C and four equilibrium
+moisture contents (7.2, 9.9, 13.3 and 19.1 percent). Match those points to the
+[bar damping measurements](spruce-norway-loss-frequency-moisture-merhar2025/manifest.tsv)
+by moisture and bending plane. Each plane has its own estimate of longitudinal
+stiffness and its own shear modulus from the first three modes together. The
+groups contain different specimens, so interpolation between moisture levels
+and changes with temperature are outside the data.
+
+## White spruce flexure at three temperatures
+
+[Beuthe et al. (2025)](https://doi.org/10.1007/s00107-025-02228-w) tested two
+groups of white spruce before [hydrolytic aging](spruce-white-dma-hydro-baseline-beuthe2025/manifest.tsv)
+and [freeze-thaw cycling](spruce-white-dma-freeze-baseline-beuthe2025/manifest.tsv).
+Choose the group and query the storage modulus, loss modulus and loss tangent
+together at 1 Hz and 283.15, 298.15 or 308.15 K. The loss tangent is the mean
+of individual ratios. Each observation records the sample standard deviations.
+The data leave the bending plane and moisture at test time unspecified. The
+temperature ramp gives no audio-band law or shift for other spruce species.
+
+## Renner No. 14 hammer measurements
+
+[Stulov’s three strikes](hammer-renner-14-felt-loops-stulov2005/manifest.tsv)
+give force against hammer compression at launch speeds of 0.74, 1.00 and
+1.31 m/s. Query measured loading and unloading points separately. The
+[extraction record](hammer-renner-14-felt-loops-stulov2005/digitization.tsv)
+links each point to the force and compression time histories. The points
+omit the reversal and cover the assembled hammer on its test rig. They
+cannot determine the total energy lost or the stress in a felt coupon.
+
+## African ebony fretboard stock
+
+[Sproßmann et al. (2017)](https://doi.org/10.1016/j.rinp.2017.05.006)
+tested [African ebony](ebony-african-sprossmann2017/manifest.tsv) at
+293.15 K and 65% relative humidity. At the mean moisture content of
+10.5%, use `mode_number = 1` for longitudinal dynamic stiffness, LR
+shear stiffness and flexural loss. The first two come from bending
+and torsion respectively. The article gives no mean frequency in Hz.
+The 20 dynamic specimens averaged 20.8 GPa in bending. The static
+bending mean of 19.5 GPa comes from a group of 30.
+
+## Brass bell materials and finishes
+
+The [Deutsches Kupferinstitut CuZn30 sheet](https://kupfer.de/wp-content/uploads/2019/11/CuZn30-1.pdf#page=4)
+lists two conditions of CW505L, 69–71% copper by mass. Both use the
+grade density of 8550 kg/m³ at 293.15 K. The sheet gives no Poisson ratio
+or damping for either condition.
+
+| Material state | Query at `T` | What the data support |
+| --- | --- | --- |
+| [Annealed](brass-cuzn30-annealed-dki/manifest.tsv) | 293.15–373.15 K | `young_modulus` follows the first straight segment in §3.9, from 115 to 112 GPa. At 308.15 K the interpolated estimate is 114.44 GPa. |
+| [Cold formed](brass-cuzn30-cold-formed-dki/manifest.tsv) | 293.15 K only | `young_modulus_printed_range_low` and `young_modulus_printed_range_high` are 99 and 115 GPa. The amount of cold work is unknown. |
+
+The instrument descriptions do not establish CW505L or a temper for any
+recorded bell. The current maker specifications identify the following parts.
+
+* [Bach 180S37](https://connselmer.com/instruments/trumpets/bach-stradivarius-trumpet-in-bb-180s37) has a hand-hammered
+  yellow brass No. 37 bell and silver plating. Its No. 25 mouthpipe has no
+  specified alloy on that page. [Iowa's trumpet](https://theremin.music.uiowa.edu/MISBbtrumpet.html)
+  dates to 1987. The plating thickness is unknown.
+* [Conn 88H](https://connselmer.com/instruments/trombones/conn-symphony-tenor-trombone-in-bb-88h-with-f-attachment) has a rose brass bell and
+  outer slide, with clear lacquer. The 88H supplied the example bore.
+  [Iowa's trombone](https://theremin.music.uiowa.edu/MIStenortrombone.html) has no stated model.
+* [Miraphone 86 CC](https://www.miraphone.de/musd/cc-tuba-86-bell-45-cm-5-valves-1-6.html) has a lacquered yellow
+  brass body and a nickel silver leadpipe and bell wreath. Its bore and
+  bell diameters agree with the authored tuba. [Iowa names a Mirafone
+  1865U](https://theremin.music.uiowa.edu/MIStuba.html), whose construction is unconfirmed.
+* The horn uses a Schmid bore and a profile from [a Kruspe double
+  horn](https://www.metmuseum.org/art/collection/search/503607).
+  The museum lists brass and nickel silver for the instrument without
+  assigning either to the bell. [Iowa's horn](https://theremin.music.uiowa.edu/MISFrenchhorn.html)
+  has no stated model.
+
+Treat the finish as a separate layer. None of these sources gives the
+thickness and properties needed to add its mass and stiffness to the wall.
+
+## Honduran rosewood for tuned bars
+
+[Brémaud et al., Fig. 3(b)](https://hal.science/hal-00808403) plot a
+diamond for each stock of *Dalbergia stevensonii*. The [three selected
+points](rosewood-honduran-stocks-bremaud2010/manifest.tsv) pair the storage modulus
+along the grain divided by specific gravity with the corresponding loss
+tangent. Use the dimensionless `stock_marker` to select one pair.
+
+| Marker in the pack | Position in the figure | E′ / specific gravity | tan δ |
+| ---: | --- | ---: | ---: |
+| 1 | Upper left diamond | 17.54 GPa | 0.00475 |
+| 2 | Diamond below it | 17.64 GPa | 0.00414 |
+| 3 | Lower right diamond | 24.28 GPa | 0.00312 |
+
+The first two stiffness readings overlap within the ±0.12 GPa reading
+allowance. Their loss tangents differ by more than the combined reading
+allowance of 0.00012. Experimental uncertainties are unknown. Neither
+plot identifies stocks across panels. The pack supplies no density,
+absolute modulus, frequency, temperature or moisture content for a stock.
+
+## Mahogany bar damping
+
+[Laudares et al. (2023)](https://doi.org/10.1590/1517-7076-RMAT-2023-0035)
+measured separate groups of African mahogany (*Khaya ivorensis*) at 293.15 K.
+Query `logarithmic_decrement_longitudinal` at the moisture content and first flexural
+frequency of the same group.
+
+| Preparation | Moisture | Frequency | Logarithmic decrement per cycle |
+| --- | ---: | ---: | ---: |
+| [Untreated](mahogany-african-untreated-laudares2023/manifest.tsv) | 11.0% | 426.7 Hz | 0.0312 |
+| [Steam at 123 °C](mahogany-african-steam123-laudares2023/manifest.tsv) | 10.3% | 457.8 Hz | 0.0275 |
+
+For weak damping, a consumer can estimate the loss factor by dividing
+the decrement by π. Neither pack reports a measured loss tangent.
+The two observations do not establish a frequency curve. With the nominal dimensions and the
+untreated mean frequency, Equation 4 gives a specific dynamic modulus
+of 7.24 × 10⁶ m²/s². The scale of the 11.2 in Table 5 is unclear, so
+neither pack supplies a modulus.
+
+For [bigleaf mahogany](mahogany-honduras-brancheriau2010/manifest.tsv)
+(*Swietenia macrophylla*), [Brancheriau et al. (2010)](https://doi.org/10.1007/s10086-010-1111-8)
+report a first-mode flexural loss of 0.0064 for specimen 14440. Use
+`T = 293.15 K`, `relative_humidity = 65 %` and `mode_number = 1`.
+The paper gives frequency and moisture averages across 54 species.
+The specimen's own frequency and moisture content remain unknown.
+
+## Chokla wool felt under stepped pressure
+
+The [CH00 sheet](felt-wool-chokla-shakyawar2007/manifest.tsv) is handmade
+from pure Chokla wool. [Patni et al. (2006), Fig. 4](https://nopr.niscpr.res.in/handle/123456789/24590)
+gives the mass per area in g/m². The g/cm² heading in the follow-up paper
+is inconsistent with that figure. At 828 g/m² and 4.58 mm nominal thickness,
+the implied bulk density is 180.8 kg/m³. The `density` claim instead records
+the first bar of Fig. 4, about 186 kg/m³ with a reading allowance of
+±3 kg/m³. The difference exceeds that allowance. Neither paper gives an
+experimental uncertainty that would explain the difference.
+
+[Shakyawar et al. (2007), §2.2 and Table 2](https://nopr.niscpr.res.in/handle/123456789/335)
+report a 20.1% reduction from the preloaded thickness and a 46% ratio of
+recovery area to loading area. Query these two fractions at
+`preload_pressure = 1725.9704 Pa`, `peak_pressure = 82768.126 Pa` and
+`hold_time = 30 s` per loading step. The article gives neither the
+intermediate thickness readings nor a force law for impact.
+
+## Natural rubber in compression
+
+The [NR50](natural-rubber-nr50-compression-kayaci2025/manifest.tsv) and
+[NR60](natural-rubber-nr60-compression-kayaci2025/manifest.tsv) cylinders
+in [Kayacı and Kaya (2025)](https://doi.org/10.3390/polym17233091)
+were compressed between lightly oiled platens. Figures 4–7 show the
+fourth cycle at nominal rates of 0.0221 and 0.0553 s⁻¹. Use positive
+magnitudes for logarithmic strain, true stress and rate. The points cover
+0.05 to 0.60 strain at intervals of 0.05. Each branch and rate has its
+own readings. For NR50 in particular, the faster curve need not be above
+the slower one at a given strain.
+
+For a cross-check, convert the left panels’ displacement to logarithmic
+strain and divide load by the current area using constant volume and
+the dimensions in Table 2. The resulting stresses agree with the right
+panels within 0.01 MPa. The partial curves omit the reversal. They do not
+establish the total cycle loss, a dynamic loss tangent, or the compound
+inside a recorded mallet.
+
+For a fixed logarithmic compression of 0.2 or 0.3, query
+`normalized_compressive_load` by `true_compression_strain` and `hold_time`
+in seconds. Each ratio uses the initial load of that hold. The left panels
+of Figures 12 and 13 give the readings from 250 to 3500 s. The one-hour
+values use the 1000 s reading plus 2600 s times the rate in Table 7, as
+defined in Equation 2. Neither the first 250 s nor intermediate strains
+are resolved.
+
+## Silicone rubber under cyclic strain
+
+The [silicone strip](silicone-rubber-strip-dma-liu2023/manifest.tsv) from
+[Liu et al. (2023)](https://doi.org/10.3390/polym15143005) supplies
+`dma_storage_modulus`, `dma_loss_modulus` and `dma_loss_tangent` at
+23 frequencies and four temperatures. Query `T` in kelvin and `frequency`
+in Hz. At 293.15 K and 1 Hz the readings are 8.65 MPa, 1.221 MPa and 0.1411.
+The three figures give independent readings, so their ratio agrees to
+plot precision. Only the measured points are available. The 0.2% oscillation
+about 0.8% prestrain gives no impact law or damping for the NR50 and NR60
+cylinders.
+
+## Silicon for chips and heat spreaders
+
+The [silicon card](silicon-high-purity-thermal-reference/manifest.tsv) supplies what a cooling model needs of a die:
+`thermal-conductivity` from 250 to 1685 K, `specific-heat-capacity` from 200 to 1685 K, and `density`. At 300 K they are
+148 W/(m K), 707 J/(kg K) and 2329 kg/m3. The conductivity falls to 98.9 W/(m K) at 400 K, a third less.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search silicon-high-purity \
+  --property thermal-conductivity --at temperature=350 --at source-high-purity=1
+```
+
+The temperature is in kelvin. `source-high-purity=1` is a statement about the part: the source measured
+high-purity crystals, and heavily doped or thin silicon conducts less. The source calls its rows from 300 to 1000 K accurate
+to within 5 percent and the rows below 300 K typical. It gives no confidence level, so the card's uncertainty is unstated
+and a cooling project has to declare its own tolerance. The card has no expansion, stiffness or electrical data; the
+separate `silicon-cubic-25c-nasa-rp1057` and `silicon-nist-thermal-expansion-reference` bundles hold the first two.
+
+## Printed circuit boards
+
+The [board card](printed-wiring-board-graebner-1995/manifest.tsv) holds nine values of `thermal-conductivity`: the bare
+glass-epoxy with 0.81 W/(m K) along the board and 0.59 through it (worked out from two of the boards), and seven measured
+boards with one to four copper planes, such as 15.9 W/(m K) along a 1.47 mm board with two 34 um planes.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search printed-wiring-board --property thermal-conductivity \
+  --at temperature=293.15 --at source-test-temperature-known=0 --at conductivity-direction=2 \
+  --at continuous-copper-planes=2 --at copper-plane-thickness-total=6.8e-5 --at board-thickness=0.00147 --at surface-parts=0
+```
+
+Lengths are in metres. Direction 1 is through the board, 2 along it. The source names no temperature, and
+`source-test-temperature-known=0` says that the user knows. NIST's G-10 CR (`g10cr-nist-cryogenic`), a related laminate, is within
+5 percent of both bare values at 293 K, and has a heat capacity as well.
+
+A copper plane conducts less than its nominal thickness promises. Bulk copper times that thickness, plus the glass-epoxy, gives
+3 to 35 percent more than was measured along the five boards; the author's own fit counts copper with 350 W/(m K). The card has no
+heat capacity, density, expansion or stiffness, so it serves steady heat flow only.
+
+## Alumina for substrates and packages
+
+The [sintered alumina card](alumina-sintered-995-nist-munro-1997/manifest.tsv) holds NIST's evaluated values for one material:
+at least 99.5 percent alumina, at least 98 percent dense, grains of about 5 um. It has density, moduli, Poisson ratio,
+conductivity, heat capacity and expansion from 20 to 1500 C, where the two CoorsTek cards have one value each.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search alumina-sintered-995 --property thermal-conductivity \
+  --at temperature=373.15 --at source-sintered-alumina-995=1
+```
+
+The conductivity is 33 W/(m K) at 20 C, with a standard uncertainty of 2, and 26.0 at 100 C. NIST's table goes from 20 C
+straight to 500 C (11.4). Between its rows the card follows a curve of the author's form whose four numbers were fitted for
+this card; one straight line would be up to 27 percent too high there. The heat capacity has no value between 20 and 500 C
+for the same reason: use `alumina-alpha-nist-shomate-caloric` there. At 293.15 K exactly the card gives the uncertainty, above
+it none, because the source prints one for 20 C only.
+
+## Aluminum 6061-T6 from 200 to 589 K
+
+The [handbook card](aluminum-6061-t6-mil-hdbk-5j/manifest.tsv) covers the
+temperatures that heatsinks and brackets work at: `thermal-conductivity`,
+`specific-heat-capacity` and the mean expansion from 70 F, read from the vector
+drawing of MIL-HDBK-5J Figure 3.6.2.0, and density, moduli, Poisson ratio and
+A-basis strengths of sheet from its Table 3.6.2.0(b1).
+
+```bash
+cargo run -p xtask -- matdb-catalog --search aluminum-6061-t6-mil-hdbk-5j --property thermal-conductivity --at temperature=348.15
+```
+
+It gives 152.4 W/(m K) at 300 K and 158.7 at 75 C. An equation that Argonne
+fitted to the 1998 edition of the handbook agrees within 0.4 percent from 293 to
+589 K; the NIST curve of `aluminum-6061-t6-cryogenic` is 2 percent higher at 293
+K. Many data sheets state 167 W/(m K), which the handbook's curve reaches at 415
+K only. The handbook states no uncertainty. The curve does not say what a part
+conducts after so long a time at heat that it lost the T6 temper.
+
+## Mild steel and stainless 304 at the temperatures of ordinary parts
+
+[Structural steel](steel-mild-carbon-structural-a36-nist-ncstar-1-3/manifest.tsv) is for a part
+of which nobody knows more than "mild steel" or "A36". The conductivity comes
+from the equation of NIST NCSTAR 1-3E, with the mean composition that NIST
+measured on three A 36 gusset plates: 50.2 W/(m K) at 300 K, 30.3 at 973 K. NIST
+says that A 36 has no single value and cannot be given to better than 20
+percent, and the card carries that as its uncertainty. By the same equation the
+eleven kinds of A 36 piece in that report reach from 42 to 58 at 300 K. Heat
+capacity and expansion are those of iron, as NIST recommends, to 3 percent.
+Young's modulus and Poisson's ratio come from NCSTAR 1-3D. The card has no
+density and no strength.
+
+[Stainless 304](stainless-304-nist-nasa-mil-hdbk-5j/manifest.tsv) joins two
+bundles of this folder that end where parts are used: NIST's curve up to 300 K
+and NASA's table from 400 K. Between them the card draws a straight line, 16.2
+W/(m K) at 350 K, and says so. ANL-75-55 recommends values for 304L that are 15
+percent lower at 300 K and 14 percent at 400 K. Moduli and density are the
+handbook's for annealed 301 sheet, which it extends to 304.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search steel-mild-carbon-structural-a36-nist-ncstar-1-3 --property thermal-conductivity --at temperature=323.15
+cargo run -p xtask -- matdb-catalog --search stainless-304-nist-nasa-mil-hdbk-5j --property thermal-conductivity --at temperature=323.15
+```
+
+## Aluminum 2024-T3 and 7075-T6, magnesium AZ31B and titanium Ti-6Al-4V
+
+Four more cards read from the vector drawings of MIL-HDBK-5J, with
+`thermal-conductivity`, `specific-heat-capacity` and the mean expansion from 70
+F, and with density, moduli and Poisson ratio from the table for sheet. The
+handbook states no uncertainty for any of them.
+
+| Card | At 300 K | Range | Beside other sources |
+| --- | --- | --- | --- |
+| [2024-T3](aluminum-2024-t3-mil-hdbk-5j-thermal/manifest.tsv) | 123.3 W/(m K) | 200 to 450 K | the handbook's own table gives 122.9 at 77 F; a measurement during first heating, 1.5 to 2.5 percent less |
+| [7075-T6](aluminum-7075-t6-mil-hdbk-5j/manifest.tsv) | 132.0 W/(m K) | 296 to 430 K | NASA-CR-71699, 1 to 2 percent less at 350 and 400 K |
+| [AZ31B](magnesium-az31b-mil-hdbk-5j/manifest.tsv) | 76.0 W/(m K) | 250 to 600 K | the producer Luxfer states 76.9; several suppliers state 96 |
+| [Ti-6Al-4V](titanium-ti6al4v-mil-hdbk-5j/manifest.tsv) | 7.30 W/(m K) | 280 to 800 K | NIST's reference curve, 3.6 percent more |
+
+The 7075 curve starts at 72 F, so that card refuses a part at 20 C. The strengths
+of these sheets depend on their thickness and are not in the cards.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search aluminum-7075-t6-mil-hdbk-5j --property thermal-conductivity --at temperature=323.15
+```
+
+## Brass at the temperatures of ordinary parts
+
+Two cards with the conductivities that Ho and others recommend in J. Phys. Chem.
+Ref. Data 7, 959 (1978), Table 17, and with density, moduli and Poisson ratio
+from MIL-HDBK-698A, Table XV.
+
+| Card | At 300 K | Range | At 20 C, beside MIL-HDBK-698A |
+| --- | --- | --- | --- |
+| [70/30, cartridge brass C26000](brass-70-30-c26000-ho-1978/manifest.tsv) | 122 W/(m K) | 200 to 700 K | 120.7; the handbook 121.2 |
+| [85/15, red brass C23000](brass-85-15-c23000-ho-1978/manifest.tsv) | 162 W/(m K) | 200 to 500 K | 160.5; the handbook 159.2 |
+
+Both conductivities carry the 10 percent that the authors state. They are for
+alloys that were neither severely cold worked nor quenched, and that hold no
+lead: free-cutting brass C36000 is another alloy (`brass-c36000-cda-reference`,
+one value at 20 C). The report goes down to 4 K, the cards only to 200 K. Far
+below that, sources differ: at 77 K the report gives 62 W/(m K) for 70/30, the
+NIST curve in `brass-c26000-nist-cryogenic` 39.8.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search brass-70-30-c26000-ho-1978 --property thermal-conductivity --at temperature=323.15
+```
+
+## Stainless 316 and 316L
+
+[`stainless-316-316l-nasa-cr-54151`](stainless-316-316l-nasa-cr-54151/manifest.tsv)
+holds the conductivity that Battelle measured for NASA on two heats of annealed
+316 from 256 to 1255 K, within 5 percent: 13.8 W/(m K) at 300 K, 15.6 at 400 K.
+Heat capacity and density come from Argonne's evaluation ANL-75-55, from 293 to
+1170 K, without a stated uncertainty.
+
+Argonne gives one set of values for 316 and 316L. A measurement on 316L itself,
+NIST's certified steel SRM 1155a, starts at 500 K: 3 to 5 percent less
+conductivity up to 800 K, 10 percent less at 1250 K. Use the card for hot 316L
+with that in mind. For 316 below 300 K, NIST's cryogenic curve
+(`stainless-316-nist-cryogenic`) lies 10 to 11 percent above this card, 15.3
+W/(m K) at 300 K, where NASA/TP-2010-216435 has 13.5.
+
+The card holds no stiffness (the cryogenic one has Young's modulus up to 294 K)
+and no expansion: Argonne's equation gives 18.6e-6 per K at 300 K, NIST's curve
+15.4e-6 at 20 C.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search stainless-316-316l-nasa-cr-54151 --property thermal-conductivity --at temperature=323.15
+```
+
+## Boards, cork, mineral wool and rubber as NIST measured them
+
+Seven cards of `thermal-conductivity` alone, over temperatures at which buildings
+and packing are used. Six are straight lines through measurements in NIST's
+database SRD 81, taken with one guarded hot plate between 1933 and 1982; each
+manifest names its rows. The last is the certificate of a glass-fibre board that
+NIST sells as a reference.
+
+| Bundle | Range | W/(m K) at 20 C | Measurements | Scatter about the line |
+| --- | --- | ---: | ---: | --- |
+| [`plywood-dry-nist-srd81`](plywood-dry-nist-srd81/manifest.tsv) | 278 to 320 K | 0.109 | 9 | -3.1 to +3.7 % |
+| [`plywood-10-percent-water-nist-srd81`](plywood-10-percent-water-nist-srd81/manifest.tsv) | 278 to 294 K | 0.131 | 3 | -0.2 to +0.3 % |
+| [`corkboard-nist-srd81`](corkboard-nist-srd81/manifest.tsv) | 267 to 327 K | 0.040 | 107 | -4.5 to +4.3 % |
+| [`mineral-wool-nist-srd81`](mineral-wool-nist-srd81/manifest.tsv) | 293 to 309 K | 0.037 | 25 | -9.8 to +7.9 % |
+| [`wood-fiberboard-nist-srd81`](wood-fiberboard-nist-srd81/manifest.tsv) | 278 to 322 K | 0.051 | 110 | -11.5 to +14.7 % |
+| [`natural-rubber-gum-nist-srd81`](natural-rubber-gum-nist-srd81/manifest.tsv) | 256 to 328 K | 0.154 | 47 | -5.0 to +5.8 % |
+| [`glass-fiber-board-nist-srm1450e`](glass-fiber-board-nist-srm1450e/manifest.tsv) | 280 to 360 K, 110 to 154 kg/m3 | 0.032 at 130 kg/m3 | certified | 1 % (k = 2) |
+
+The scatter is not an uncertainty. The table states none for these rows (four of
+the rubber rows carry a 1, for 1 percent), so the six cards say `unstated`; for
+such rows the database's field notes give 2 to 3 percent for heat insulators and
+10 percent for other materials. The cards describe the products that were tested,
+most of them sold before 1960. The three measurements
+of moist plywood are one sample, which is why they agree so well. In wool, cork
+and fibre the number holds all heat that crossed the board, through its air too.
+
+Compared, not used: a plywood that the laboratory of FSRI dried conducts 9 to 12
+percent less than the dry card, one tested as delivered 13 percent less than the
+moist card, and the maker of `wisa-spruce-plywood-18mm-upm001-2026` declares 0.13.
+
+Left out of SRD 81 on purpose: glass, acrylic and polyethylene, because two
+samples of one glass (Pyrex 7740) read 0.73 W/(m K) at 6 mm and 1.1 at 25 mm. The
+table does not say why; poor contact between a hard sheet and the plates would do
+it. PTFE and epoxy were measured between rubber sheets and have cards below.
+Gypsum board and gravel concrete were measured at one temperature only.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search nist-srd81 --property thermal-conductivity --at temperature=293.15
+cargo run -p xtask -- matdb-catalog --search srm1450e --property thermal-conductivity --at temperature=300 --at bulk-density=130 --at source-lot-srm1450e=1
+```
+
+## Glass, fused quartz, glass-ceramic and beryllia
+
+Four cards of `thermal-conductivity` alone, each a recommended curve of the
+National Bureau of Standards (NSRDS-NBS 8, 1966, Table 14) with the accuracy its
+authors state.
+
+| Bundle | Range | W/(m K) at 300 K | Stated |
+| --- | --- | ---: | --- |
+| [`glass-borosilicate-7740-nsrds-nbs-8`](glass-borosilicate-7740-nsrds-nbs-8/manifest.tsv) | 200 to 700 K | 1.10 | 5 % |
+| [`fused-quartz-clear-nsrds-nbs-8`](fused-quartz-clear-nsrds-nbs-8/manifest.tsv) | 200 to 500 K | 1.38 | 4 % |
+| [`glass-ceramic-9606-nsrds-nbs-8`](glass-ceramic-9606-nsrds-nbs-8/manifest.tsv) | 200 to 1000 K | 3.99 | 5 % |
+| [`beryllia-995-nsrds-nbs-8`](beryllia-995-nsrds-nbs-8/manifest.tsv) | 250 to 1000 K | 272 | 8 % from 500 K, 15 % below 300 K; the card says 15 % |
+
+The borosilicate glass is Corning code 7740, sold as Pyrex. In NIST SRD 81, 18
+measurements of 1959 to 1963 on pieces 25 mm thick lie 2 percent below to 8
+percent above the curve, 3 of 1980 lie 12 to 13 percent below it.
+
+Window glass is another glass. Use
+[`glass-float-soda-lime-geotti-bianchini-1993`](glass-float-soda-lime-geotti-bianchini-1993/manifest.tsv)
+for it: 1.022 W/(m K) at 10 C, 1.069 at 50 C and 1.108 at 90 C, the average of
+eleven float glasses from eleven European furnaces, clear and coloured, with 2.7
+percent for one glass of unknown make. The `pilkington-float-glass-reference`
+bundle holds a producer's single value at 25 C, 0.937, which is 10 percent lower.
+
+The beryllia is 99.5 percent pure and 98 percent dense; a less dense ceramic
+conducts less.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search nsrds-nbs-8 --property thermal-conductivity --at temperature=300
+```
+
+## Pure metals
+
+Twelve cards of `thermal-conductivity` alone, each the recommended curve of Ho,
+Powell and Liley (1972) for the well-annealed metal of high purity. Where the
+authors state more than one accuracy the card carries the larger one that touches
+its range; its note has all of them.
+
+| Bundle | Range | W/(m K) at 300 K | Carried |
+| --- | --- | ---: | ---: |
+| [`silver-pure-ho-1972`](silver-pure-ho-1972/manifest.tsv) | 200 to 1000 K | 429 | 5 % |
+| [`gold-pure-ho-1972`](gold-pure-ho-1972/manifest.tsv) | 200 to 1200 K | 317 | 5 % |
+| [`tungsten-pure-ho-1972`](tungsten-pure-ho-1972/manifest.tsv) | 200 to 1500 K | 174 | 5 % |
+| [`molybdenum-pure-ho-1972`](molybdenum-pure-ho-1972/manifest.tsv) | 273 to 1500 K | 138 | 10 % |
+| [`zinc-pure-ho-1972`](zinc-pure-ho-1972/manifest.tsv) | 200 to 693 K | 116 | 5 % |
+| [`tin-pure-ho-1972`](tin-pure-ho-1972/manifest.tsv) | 250 to 505 K | 66.6 | 5 % |
+| [`lead-pure-ho-1972`](lead-pure-ho-1972/manifest.tsv) | 250 to 601 K | 35.3 | 5 % |
+| [`chromium-pure-ho-1972`](chromium-pure-ho-1972/manifest.tsv) | 200 to 1600 K | 93.7 | 10 % |
+| [`magnesium-pure-ho-1972`](magnesium-pure-ho-1972/manifest.tsv) | 250 to 700 K | 156 | 10 % |
+| [`tantalum-pure-ho-1972`](tantalum-pure-ho-1972/manifest.tsv) | 273 to 1500 K | 57.5 | 10 % |
+| [`platinum-pure-ho-1972`](platinum-pure-ho-1972/manifest.tsv) | 200 to 1200 K | 71.6 | 6 % |
+| [`niobium-pure-ho-1972`](niobium-pure-ho-1972/manifest.tsv) | 250 to 1500 K | 53.7 | 15 % |
+
+Plate, wire and castings are rarely that pure: an alloy conducts less, often far
+less. A maker's single number can differ too: `chromium-espi-reference` has 67
+where the evaluation has 93.7.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search pure-ho-1972 --property thermal-conductivity --at temperature=300
+```
+
+## Stainless steels 303, 304, 321, 347, 410 and 430
+
+Six cards of `thermal-conductivity` and `electrical-resistivity`, each the
+recommended curves of Ho and Chu, CINDAS Report 45 (1977), with the accuracy
+they state for both.
+
+| Bundle | Condition | Range | W/(m K) at 300 K | Stated |
+| --- | --- | --- | ---: | ---: |
+| [`stainless-303-ho-chu-1977`](stainless-303-ho-chu-1977/manifest.tsv) | quench-annealed | 250 to 1500 K | 14.89 | 5 % |
+| [`stainless-304-304l-ho-chu-1977`](stainless-304-304l-ho-chu-1977/manifest.tsv) | quench-annealed | 250 to 1500 K | 14.89 | 5 % |
+| [`stainless-321-ho-chu-1977`](stainless-321-ho-chu-1977/manifest.tsv) | quench-annealed | 250 to 1500 K | 14.16 | 5 % |
+| [`stainless-347-ho-chu-1977`](stainless-347-ho-chu-1977/manifest.tsv) | quench-annealed | 250 to 1500 K | 14.16 | 5 % |
+| [`stainless-410-ho-chu-1977`](stainless-410-ho-chu-1977/manifest.tsv) | oil-quenched | 250 to 1000 K | 26.33 | 12 % |
+| [`stainless-430-ho-chu-1977`](stainless-430-ho-chu-1977/manifest.tsv) | air-cooled, annealed | 250 to 1100 K | 21.86 | 7 % |
+
+Only part of this was measured on the grade itself. 303 has the values of 304,
+and 347 those of 321; the conductivity of 321 and 410 was measured only in the
+cold, and their curves from room temperature up come from steels of similar
+composition. The report's 317 rests on no measurement at all and has no card.
+
+The curve for 304 also holds for 304L. The card `stainless-304-nist-nasa-mil-hdbk-5j`,
+which states no accuracy, lies within 3 percent of it from 250 to 900 K.
+
+For 430 there is an independent check: a bar measured by the National Bureau of
+Standards in 1956 ([Report 4751](https://nvlpubs.nist.gov/nistpubs/Legacy/RPT/nbsreport4751.pdf)),
+which the evaluation does not cite, conducts up to 5 percent more than the card
+between 0 and 700 °C. The producer's 25 W/(m K) in
+`stainless-14016-thyssenkrupp-reference` is 15 percent more at 20 °C.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search ho-chu-1977 --property thermal-conductivity --at temperature=323.15
+```
+
+## Solid plastics and silicone rubber
+
+Eleven cards of `thermal-conductivity` alone. Before them, PEEK was the only solid
+plastic here with a conductivity all the way from 20 to 60 C; the curve of
+`pvc-cable-insulation-nist-sp1013-1` starts at 23 C.
+
+| Bundle | Range | W/(m K) at 25 C | Stated uncertainty |
+| --- | --- | ---: | --- |
+| [`acrylic-pmma-npl-mat7`](acrylic-pmma-npl-mat7/manifest.tsv) | -10 to 60 C | 0.188 | 3 % |
+| [`pvc-rigid-sheldon-lane-1965`](pvc-rigid-sheldon-lane-1965/manifest.tsv) | 20 to 100 C | 0.160 | none |
+| [`polypropylene-isotactic-eiermann-1965`](polypropylene-isotactic-eiermann-1965/manifest.tsv) | -20 to 80 C | 0.237 | none |
+| [`polyethylene-low-density-eiermann-1962`](polyethylene-low-density-eiermann-1962/manifest.tsv) | -20 to 80 C | 0.346 | none |
+| [`ptfe-teflon-nist-srd81`](ptfe-teflon-nist-srd81/manifest.tsv) | 17 to 54 C | 0.256 | 1 % |
+| [`epoxy-828-unfilled-nist-srd81`](epoxy-828-unfilled-nist-srd81/manifest.tsv) | 24 to 55 C | 0.218 | 10 %, NIST's rule |
+| [`silicone-rubber-silastic-nist-srd81`](silicone-rubber-silastic-nist-srd81/manifest.tsv) | -2 to 54 C | 0.241 | 10 %, NIST's rule |
+| [`nylon-6-hattori-1962`](nylon-6-hattori-1962/manifest.tsv) | 20 to 110 C | 0.308 | none |
+| [`polyoxymethylene-acetal-eiermann-1965`](polyoxymethylene-acetal-eiermann-1965/manifest.tsv) | -20 to 80 C | 0.419 | none |
+| [`pet-crystalline-eiermann-hellwege-1962`](pet-crystalline-eiermann-hellwege-1962/manifest.tsv) | 2 to 75 C | 0.282 | none |
+| [`pet-amorphous-eiermann-hellwege-1962`](pet-amorphous-eiermann-hellwege-1962/manifest.tsv) | 2 to 57 C | 0.218 | none |
+
+Acrylic is the reference specimen of the National Physical Laboratory
+([MAT 7](https://eprintspublications.npl.co.uk/4116/1/MAT7.pdf)).
+PVC, polypropylene, polyethylene, nylon 6, acetal and PET were read from six
+scanned figures of a
+[review of 1970](https://archive.org/details/nasa_techdoc_19710064722), which
+gives no uncertainty; the marks scatter by up to 1 percent about the curves on the
+cards, for nylon by up to 4.
+PTFE, epoxy and silicone rubber are single samples from NIST's database
+SRD 81.
+
+A plastic's number depends on its grade. Other sources differ from these cards by
+18 percent for polypropylene, 14 for PVC pipe and about 20 for PTFE; the note in
+each `properties.tsv` names them. Polyethylene goes by density: the card is for
+923 kg/m3, and one of 962 kg/m3 conducts 30 percent more at 20 C.
+
+Looked at and left out: polyethylene of 962 kg/m3, whose curve ends at 24 C, and
+neoprene, from 0.15 to 0.41 in SRD 81.
+
+**Hard sheets in the `fsri-*` cards read low.** FSRI's heat flow meter beside the
+cards above, at 15 C:
+
+| Plastic | FSRI sheet | FSRI, W/(m K) | Cards above | Low by |
+| --- | ---: | ---: | ---: | ---: |
+| Acrylic | 8.7 mm | 0.150 | 0.187 | 20 % |
+| Rigid PVC | 3.2 mm | 0.130 | 0.159 | 18 % |
+| Polypropylene | 3.3 mm | 0.137 | 0.237 | 42 % |
+| LDPE | 3.3 mm | 0.199 | 0.354 | 44 % |
+| Nylon | 3.4 mm | 0.142 | 0.316 | 55 % |
+| PET, crystalline | 6.9 mm | 0.181 | 0.282 | 36 % |
+
+The curves of nylon and PVC start at 20 C and are carried 5 degrees further here.
+The thermal resistance that is missing is of one order in all six, 45 to 137
+cm2 K/W, as much as 0.1 to 0.35 mm of air, and in all six it is smaller at 45 C.
+That points to poor contact between the hard sheets and the plates. It is not
+proven: [FSRI's description of the method](https://materials.fsri.org/experimentalmethodology)
+names neither contact pads nor sensors on the specimen. The densities do not
+explain it: 1401 kg/m3 for FSRI's PET, 1409 here; 927 for its LDPE, 923 here.
+
+For plates of a few millimetres take the cards above. The other hard sheets read
+low as well: polycarbonate 0.167 at 23 C against the maker's 0.20
+(`covestro-makrolon-2405`), PETG 0.148 against 0.290 for a printed plate
+(`formfutura-petg-a1-plate`), high-density polyethylene 0.266 at 20 C against 0.457
+in the review. Foams and loose fills insulate so well that the same resistance
+hardly counts.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search eiermann --property thermal-conductivity --at temperature=323.15
+```
+
+## Wood across the grain
+
+Seven cards of `thermal-conductivity` alone, for heat through a board of wood at 12
+percent moisture content (water by mass of the dry wood). The older `*-fpl-gtr282` cards hold the same quantity as
+`thermal-conductivity-transverse` at 24 C only, which a slab cannot use.
+
+| Bundle | Wood | 0 to 50 C, W/(m K) | At 24 C |
+| --- | --- | ---: | ---: |
+| [`cedar-western-red-12-percent-water-fpl-gtr282`](cedar-western-red-12-percent-water-fpl-gtr282/manifest.tsv) | Western red cedar | 0.093 to 0.105 | 0.099 |
+| [`douglas-fir-12-percent-water-fpl-gtr282`](douglas-fir-12-percent-water-fpl-gtr282/manifest.tsv) | Douglas fir, coast | 0.134 to 0.152 | 0.143 |
+| [`maple-sugar-12-percent-water-fpl-gtr282`](maple-sugar-12-percent-water-fpl-gtr282/manifest.tsv) | Sugar maple | 0.168 to 0.191 | 0.179 |
+| [`oak-northern-red-12-percent-water-fpl-gtr282`](oak-northern-red-12-percent-water-fpl-gtr282/manifest.tsv) | Northern red oak | 0.166 to 0.188 | 0.177 |
+| [`pine-eastern-white-12-percent-water-fpl-gtr282`](pine-eastern-white-12-percent-water-fpl-gtr282/manifest.tsv) | Eastern white pine | 0.102 to 0.116 | 0.109 |
+| [`pine-loblolly-southern-12-percent-water-fpl-gtr282`](pine-loblolly-southern-12-percent-water-fpl-gtr282/manifest.tsv) | Loblolly pine, a southern pine | 0.141 to 0.160 | 0.150 |
+| [`spruce-white-12-percent-water-fpl-gtr282`](spruce-white-12-percent-water-fpl-gtr282/manifest.tsv) | White spruce | 0.102 to 0.116 | 0.109 |
+
+They come from Table 4-7 and equation 4-17 of the
+[Wood Handbook of 2021](https://research.fs.usda.gov/download/treesearch/62243.pdf), which
+says that actual wood may differ by as much as 20 percent; the cards state that
+uncertainty. The handbook gives 2 to 3 percent more per 10 C; the cards take 2.5.
+Ovendry wood conducts 16 to 18 percent less, and along the grain wood conducts 1.5 to
+2.8 times as much. Two woods that NIST measured (SRD 81, white pine of 346 kg/m3 and
+mahogany of 499) lie within 2 percent of the same equation for dry wood; they rise by
+1.6 percent per 10 C.
+
+The older cards take their specific gravity from chapter 5, not from this table, so
+their numbers lie 2 to 5 percent below these.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search 12-percent-water --property thermal-conductivity --at temperature=293.15
+```
+
+## Glass wool
+
+[`glass-wool-fiberglass-batt-nbs-srm1451`](glass-wool-fiberglass-batt-nbs-srm1451/manifest.tsv) is the light blanket that
+the National Bureau of Standards certified as SRM 1451
+([SP 260-103, 1985](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nbsspecialpublication260-103.pdf)),
+from -23 to 57 C and from 10 to 16 kg/m3. NBS expects its own lot within 3 percent of
+the equation. In W/(m K):
+
+| | 10 kg/m3 | 12 | 14 | 16 |
+| --- | ---: | ---: | ---: | ---: |
+| 250 K | 0.0344 | 0.0324 | 0.0311 | 0.0302 |
+| 300 K | 0.0474 | 0.0439 | 0.0414 | 0.0396 |
+| 330 K | 0.0572 | 0.0524 | 0.0491 | 0.0466 |
+
+At this density the lighter wool conducts more. Eight measurements of 1974 on other
+blankets (NIST SRD 81) lie within 5 percent of it; six on products of 1950 to
+1955 lie 8 to 14 percent below. The equation belongs to a layer of 25 mm; a thicker
+one can conduct more, because heat also passes by radiation. For the stiff board of
+110 to 154 kg/m3 take `glass-fiber-board-nist-srm1450e`.
+
+```bash
+cargo run -p xtask -- matdb-catalog --search glass-wool --property thermal-conductivity --at temperature=297 --at bulk-density=12 --at source-lot-srm1451=1
+```

@@ -182,6 +182,7 @@ impl CancelGate {
 
     /// Cheap synchronous poll (the tile-boundary check).
     #[must_use]
+    #[inline]
     pub fn is_requested(&self) -> bool {
         self.requested.load(Ordering::Acquire)
     }
@@ -664,6 +665,7 @@ impl<'s> Cx<'s> {
     ///
     /// # Errors
     /// [`Cancelled`] when cancellation has been requested.
+    #[inline]
     pub fn checkpoint(&self) -> Result<(), Cancelled> {
         if self.gate.is_requested() {
             Err(Cancelled)
@@ -676,6 +678,7 @@ impl<'s> Cx<'s> {
     ///
     /// Nested native solvers must share this gate so cancellation and publication
     /// remain bound to the same invocation. No replacement gate is created.
+    #[inline]
     #[must_use]
     pub const fn cancel_gate(&self) -> &'s CancelGate {
         self.gate
@@ -683,9 +686,19 @@ impl<'s> Cx<'s> {
 
     /// Non-consuming form of the poll for `while !cx.is_cancel_requested()`
     /// loop shapes.
+    #[inline]
     #[must_use]
     pub fn is_cancel_requested(&self) -> bool {
         self.gate.is_requested()
+    }
+
+    /// Adapt this context to an unmigrated closure-based cancellation hook
+    /// (`&mut dyn FnMut() -> bool`).
+    ///
+    /// Kernel code and migrated Components must pass `&Cx` directly; use this
+    /// adapter only at the boundary of unmigrated solvers or legacy callers.
+    pub fn cancel_predicate(&self) -> impl FnMut() -> bool + '_ {
+        move || self.is_cancel_requested()
     }
 
     /// Record a typed tile refusal, request sibling drain, and return the

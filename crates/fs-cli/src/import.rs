@@ -34,7 +34,7 @@ use fs_project::{
     geometry_source_identity, resolve_geometry_assignments,
 };
 
-const IMPORT_IR_SCHEMA: &str = "frankensim.cli.geometry-import.v1";
+pub(crate) const IMPORT_IR_SCHEMA: &str = "frankensim.cli.geometry-import.v1";
 const IMPORT_SUMMARY_SCHEMA: &str = "frankensim.cli.geometry-import-receipt.v1";
 const IMPORT_REFUSAL_SCHEMA: &str = "frankensim.cli.geometry-import-refusal.v1";
 const STEP_IMPORT_RECEIPT_SCHEMA: &str = "frankensim.cli.faceted-step-import-receipt.v1";
@@ -270,6 +270,7 @@ struct PreparedImport {
     raw_bytes: Vec<u8>,
     receipt_json: String,
     promoted_mesh_bytes: Vec<u8>,
+    named_groups: Vec<NamedFaceGroup>,
 }
 
 struct RefusalEvidence<'a> {
@@ -364,7 +365,7 @@ pub fn import_project_geometry(
     let project_json = fs_project::print_json(project).map_err(project_codec_refusal)?;
     let canonical = fs_project::print_sexpr(project).map_err(project_codec_refusal)?;
     let project_hash = fs_project::canonical_hash(canonical.as_bytes());
-    let import_request_ir = import_ir(&project_json, geometry, raw, limits)?;
+    let import_request_ir = import_ir(&project_json, geometry, raw, limits, None)?;
     let mut total_bytes = 0usize;
     let mut mesh_library = ImportedMeshLibrary::new();
     let mut prepared = Vec::with_capacity(geometry.len());
@@ -398,6 +399,7 @@ pub fn import_project_geometry(
                 length_unit,
                 *max_hole_edges,
                 named_groups,
+                limits.assignment,
                 &mut mesh_library,
                 cx,
             )?,
@@ -424,6 +426,18 @@ pub fn import_project_geometry(
         };
         prepared.push(input);
     }
+
+    let effective_groups: Vec<&[NamedFaceGroup]> = prepared
+        .iter()
+        .map(|item| item.named_groups.as_slice())
+        .collect();
+    let import_request_ir = import_ir(
+        &project_json,
+        geometry,
+        raw,
+        limits,
+        Some(&effective_groups),
+    )?;
 
     let resolution = resolve_geometry_assignments(project, &mesh_library, limits.assignment, cx);
     if !resolution.admissible() {
@@ -496,6 +510,7 @@ fn prepare_mesh_source(
     length_unit: &str,
     max_hole_edges: usize,
     named_groups: &[NamedFaceGroup],
+    assignment_limits: AssignmentLimits,
     mesh_library: &mut ImportedMeshLibrary,
     cx: &Cx<'_>,
 ) -> Result<PreparedImport, GeometryImportRefusal> {
@@ -597,7 +612,7 @@ fn prepare_mesh_source(
             .any(|defect| matches!(defect.class, "duplicate-face" | "degenerate-face"));
 
     checkpoint(cx, "cli-import-cancelled", "geometry-import-promotion")?;
-    let (promoted, receipt_json) = match fs_io::promote(quarantined, max_hole_edges) {
+    let promoted = match fs_io::promote_bodies(quarantined, max_hole_edges) {
         Ok(promoted) => promoted,
         Err(promotion) => {
             let error = refusal(
@@ -619,12 +634,14 @@ fn prepare_mesh_source(
         }
     };
     checkpoint(cx, "cli-import-cancelled", "geometry-import-post-promotion")?;
-    if face_ordinals_will_move {
+    let receipt_json = promoted.receipt_json;
+    let is_multi_body = promoted.bodies.len() > 1;
+    if face_ordinals_will_move || (is_multi_body && !named_groups.is_empty()) {
         let error = refusal(
             "cli-import-group-remap-unavailable",
             Some(&artifact.role),
-            "promotion removed duplicate or degenerate faces, so pre-repair named-group ordinals no longer identify the promoted soup",
-            "re-export stable named groups against the promoted mesh, omit the groups and use geometric selectors, or supply an adapter with an explicit repair remap",
+            "promotion removed duplicate or degenerate faces or decomposed multiple closed shells, so pre-repair named-group ordinals no longer identify the promoted soup",
+            "re-export stable named groups against the promoted mesh, omit the groups and use geometric or `body:N` selectors, or supply an adapter with an explicit repair remap",
         );
         return Err(record_or_ledger_refusal(
             ledger,
@@ -638,13 +655,104 @@ fn prepare_mesh_source(
         ));
     }
 
-    let soup = promoted.value;
+    let (soup, effective_named_groups) = if promoted.bodies.len() == 1 {
+        // Single-shell path: exact bit-for-bit parity with legacy `fs_io::promote`.
+        let single = promoted.bodies.into_iter().next().expect("single body");
+        (single.value, named_groups.to_vec())
+    } else {
+        // Multi-solid / touching-shell decomposition (`frankensim-a1etx`):
+        // keep every closed body's vertex indices disjoint so each shell stays
+        // an independent watertight manifold, and expose canonical `body:0`,
+        // `body:1`, ... named face groups when they fit the assignment caps.
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        let mut body_groups = Vec::with_capacity(promoted.bodies.len());
+        for (body_index, body) in promoted.bodies.into_iter().enumerate() {
+            let Ok(v_offset) = u32::try_from(positions.len()) else {
+                let error = refusal(
+                    "cli-import-resource-bound",
+                    Some(&artifact.role),
+                    "decomposed multi-body mesh exceeds u32 vertex index space",
+                    "split the source mesh before import",
+                );
+                return Err(record_or_ledger_refusal(
+                    ledger,
+                    project,
+                    import_request_ir,
+                    project_hash,
+                    artifact,
+                    source,
+                    Some(&receipt_json),
+                    error,
+                ));
+            };
+            let Ok(f_start) = u32::try_from(triangles.len()) else {
+                let error = refusal(
+                    "cli-import-resource-bound",
+                    Some(&artifact.role),
+                    "decomposed multi-body mesh exceeds u32 face index space",
+                    "split the source mesh before import",
+                );
+                return Err(record_or_ledger_refusal(
+                    ledger,
+                    project,
+                    import_request_ir,
+                    project_hash,
+                    artifact,
+                    source,
+                    Some(&receipt_json),
+                    error,
+                ));
+            };
+            positions.extend(body.value.positions);
+            for [a, b, c] in body.value.triangles {
+                triangles.push([a + v_offset, b + v_offset, c + v_offset]);
+            }
+            let Ok(f_end) = u32::try_from(triangles.len()) else {
+                let error = refusal(
+                    "cli-import-resource-bound",
+                    Some(&artifact.role),
+                    "decomposed multi-body mesh exceeds u32 face index space",
+                    "split the source mesh before import",
+                );
+                return Err(record_or_ledger_refusal(
+                    ledger,
+                    project,
+                    import_request_ir,
+                    project_hash,
+                    artifact,
+                    source,
+                    Some(&receipt_json),
+                    error,
+                ));
+            };
+            body_groups.push(NamedFaceGroup {
+                name: format!("body:{body_index}"),
+                faces: (f_start..f_end).collect(),
+            });
+        }
+        let groups = if body_groups.len() <= assignment_limits.max_named_groups
+            && triangles.len() <= assignment_limits.max_group_faces
+        {
+            body_groups
+        } else {
+            Vec::new()
+        };
+        (
+            fs_rep_mesh::Soup {
+                positions,
+                triangles,
+            },
+            groups,
+        )
+    };
+
     let promoted_mesh_bytes = fs_io::ply::write_ply(&soup).into_bytes();
     mesh_library.insert(
         artifact,
         soup,
         length_unit.to_string(),
-        named_groups.to_vec(),
+        effective_named_groups.clone(),
     );
     Ok(PreparedImport {
         role: artifact.role.clone(),
@@ -653,6 +761,7 @@ fn prepare_mesh_source(
         raw_bytes: source.bytes.clone(),
         receipt_json,
         promoted_mesh_bytes,
+        named_groups: effective_named_groups,
     })
 }
 
@@ -912,6 +1021,7 @@ fn prepare_faceted_step_source(
         raw_bytes: source.bytes.clone(),
         receipt_json,
         promoted_mesh_bytes,
+        named_groups: named_groups.to_vec(),
     })
 }
 
@@ -1046,6 +1156,191 @@ fn persist_success(
             artifacts: retained,
             assignment_table,
         })
+    })();
+    finish_owned_transaction(ledger, result)
+}
+
+/// Metadata required to bind already-verified geometry import artifacts onto a
+/// forked/modified project whose geometry, assignments, units, and seeds match.
+#[derive(Debug, Clone)]
+pub(crate) struct ReusedImportBinding {
+    pub(crate) role: String,
+    pub(crate) source_label: String,
+    pub(crate) source_identity: String,
+    pub(crate) raw_source: ContentHash,
+    pub(crate) promotion_receipt: ContentHash,
+    pub(crate) promoted_mesh: ContentHash,
+    pub(crate) assignment_report: ContentHash,
+    pub(crate) length_unit: String,
+    pub(crate) named_groups: Vec<NamedFaceGroup>,
+    pub(crate) max_hole_edges: Option<usize>,
+    pub(crate) step_policy: Option<(u64, f64)>,
+}
+
+/// Bind an already-verified set of geometry import artifacts onto a new
+/// `project_hash` by content hash — zero STL re-parsing, zero re-promotion,
+/// and zero duplicated mesh bytes — while preserving the exact canonical import
+/// op shape verified by `load_completed_run`, `report`, `package`, and `compare`.
+pub(crate) fn link_reused_import_for_project(
+    ledger: &Ledger,
+    project: &ProjectSpec,
+    project_hash: ContentHash,
+    limits: GeometryImportLimits,
+    bindings: &[ReusedImportBinding],
+    assignment_table: &str,
+) -> Result<(i64, ContentHash), GeometryImportRefusal> {
+    let project_json = fs_project::print_json(project).map_err(|error| {
+        refusal(
+            "cli-import-project-invalid",
+            None,
+            format!("cannot render canonical project JSON for reused import: {error}"),
+            "validate the project before linking reused geometry artifacts",
+        )
+    })?;
+    let geometry = project.geometry.as_deref().unwrap_or(&[]);
+    if geometry.len() != bindings.len() {
+        return Err(refusal(
+            "cli-import-reuse-cardinality",
+            None,
+            format!(
+                "reused import binding count ({}) differs from project geometry count ({})",
+                bindings.len(),
+                geometry.len()
+            ),
+            "re-run geometry import for the updated geometry declaration",
+        ));
+    }
+    let assignment = limits.assignment;
+    let mut ir = format!(
+        "{{\"schema\":{},\"project\":{project_json},\"limits\":{{\
+         \"max_sources\":{},\"max_source_bytes\":{},\"max_total_source_bytes\":{},\
+         \"assignment\":{{\"max_mesh_vertices\":{},\"max_mesh_faces\":{},\
+         \"max_requests\":{},\"max_named_groups\":{},\"max_group_faces\":{},\
+         \"max_selected_faces\":{},\"max_predicate_tests\":{},\"max_label_bytes\":{}}}}},\
+         \"sources\":[",
+        json_string(IMPORT_IR_SCHEMA),
+        limits.max_sources,
+        limits.max_source_bytes,
+        limits.max_total_source_bytes,
+        assignment.max_mesh_vertices,
+        assignment.max_mesh_faces,
+        assignment.max_requests,
+        assignment.max_named_groups,
+        assignment.max_group_faces,
+        assignment.max_selected_faces,
+        assignment.max_predicate_tests,
+        assignment.max_label_bytes,
+    );
+    for (index, (artifact, binding)) in geometry.iter().zip(bindings).enumerate() {
+        if index > 0 {
+            ir.push(',');
+        }
+        let source_identity = geometry_source_identity(artifact);
+        let _ = write!(
+            ir,
+            "{{\"source_identity\":{},\"policy\":",
+            json_string(&source_identity)
+        );
+        if let Some((root_id, target_h)) = binding.step_policy {
+            let _ = write!(
+                ir,
+                "{{\"kind\":\"faceted-step\",\"root_id\":{root_id},\"length_unit\":{},\"target_h_bits\":{},\"named_groups\":",
+                json_string(&binding.length_unit),
+                json_string(&format!("{:016x}", target_h.to_bits())),
+            );
+            push_named_groups_json(&mut ir, &binding.named_groups);
+            ir.push('}');
+        } else {
+            let _ = write!(
+                ir,
+                "{{\"kind\":\"mesh\",\"length_unit\":{},\"max_hole_edges\":{},\"named_groups\":",
+                json_string(&binding.length_unit),
+                binding.max_hole_edges.unwrap_or(0),
+            );
+            push_named_groups_json(&mut ir, &binding.named_groups);
+            ir.push('}');
+        }
+        ir.push('}');
+    }
+    ir.push_str("]}");
+
+    let (versions, budget, capability, seed) = explicits(project)?;
+    // Verify every promotion receipt can be read intact before opening the txn.
+    let mut receipt_texts = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        for hash in [
+            binding.raw_source,
+            binding.promotion_receipt,
+            binding.promoted_mesh,
+            binding.assignment_report,
+        ] {
+            let bytes = ledger
+                .get_artifact(&hash)
+                .map_err(ledger_refusal)?
+                .ok_or_else(|| {
+                    refusal(
+                        "cli-import-reuse-missing",
+                        Some(&binding.role),
+                        format!("retained import artifact {} is missing", hash.to_hex()),
+                        "re-run `frankensim import` to restore the missing artifact",
+                    )
+                })?;
+            if hash == binding.promotion_receipt {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    refusal(
+                        "cli-import-reuse-corrupt",
+                        Some(&binding.role),
+                        "retained promotion receipt is not valid UTF-8",
+                        "re-run `frankensim import`",
+                    )
+                })?;
+                receipt_texts.push(text);
+            }
+        }
+    }
+
+    ledger.begin().map_err(ledger_refusal)?;
+    let result = (|| -> Result<(i64, ContentHash), LedgerError> {
+        let op = ledger.begin_op(
+            None,
+            &ir,
+            &FiveExplicits {
+                seed: &seed,
+                versions: &versions,
+                budget: &budget,
+                capability: &capability,
+            },
+            0,
+        )?;
+        let mut retained = Vec::with_capacity(bindings.len());
+        for (binding, receipt_json) in bindings.iter().zip(&receipt_texts) {
+            ledger.link(op, &binding.raw_source, EdgeRole::In)?;
+            for hash in [
+                binding.promotion_receipt,
+                binding.promoted_mesh,
+                binding.assignment_report,
+            ] {
+                ledger.link(op, &hash, EdgeRole::Out)?;
+            }
+            let import_record = import_record_name(&project_hash, &binding.source_identity);
+            ledger.put_extension(ExtensionTable::Imports, &import_record, receipt_json)?;
+            retained.push(RetainedGeometryImport {
+                role: binding.role.clone(),
+                source_label: binding.source_label.clone(),
+                source_identity: binding.source_identity.clone(),
+                raw_source: binding.raw_source,
+                promotion_receipt: binding.promotion_receipt,
+                promoted_mesh: binding.promoted_mesh,
+                assignment_report: binding.assignment_report,
+                import_record,
+            });
+        }
+        let summary = summary_json(project_hash, &retained, assignment_table);
+        let summary_artifact =
+            ledger.put_artifact("geometry-import-run-receipt", summary.as_bytes(), None)?;
+        ledger.link(op, &summary_artifact.hash, EdgeRole::Out)?;
+        ledger.finish_op(op, OpOutcome::Ok, None, 1)?;
+        Ok((op, summary_artifact.hash))
     })();
     finish_owned_transaction(ledger, result)
 }
@@ -1309,6 +1604,7 @@ fn import_ir(
     geometry: &[GeometryArtifact],
     raw: &RawGeometryLibrary,
     limits: GeometryImportLimits,
+    effective_groups: Option<&[&[NamedFaceGroup]]>,
 ) -> Result<String, GeometryImportRefusal> {
     let assignment = limits.assignment;
     let mut out = format!(
@@ -1355,13 +1651,16 @@ fn import_ir(
                 max_hole_edges,
                 named_groups,
             } => {
+                let groups = effective_groups
+                    .and_then(|all| all.get(index).copied())
+                    .unwrap_or(named_groups.as_slice());
                 let _ = write!(
                     out,
                     "{{\"kind\":\"mesh\",\"length_unit\":{},\"max_hole_edges\":{},\"named_groups\":",
                     json_string(length_unit),
                     max_hole_edges,
                 );
-                push_named_groups_json(&mut out, named_groups);
+                push_named_groups_json(&mut out, groups);
                 out.push('}');
             }
             RawGeometryPolicy::FacetedStep {
@@ -1370,6 +1669,9 @@ fn import_ir(
                 target_h,
                 named_groups,
             } => {
+                let groups = effective_groups
+                    .and_then(|all| all.get(index).copied())
+                    .unwrap_or(named_groups.as_slice());
                 let _ = write!(
                     out,
                     "{{\"kind\":\"faceted-step\",\"root_id\":{},\"length_unit\":{},\"target_h_bits\":{},\"named_groups\":",
@@ -1377,7 +1679,7 @@ fn import_ir(
                     json_string(length_unit),
                     json_string(&format!("{:016x}", target_h.to_bits())),
                 );
-                push_named_groups_json(&mut out, named_groups);
+                push_named_groups_json(&mut out, groups);
                 out.push('}');
             }
         }

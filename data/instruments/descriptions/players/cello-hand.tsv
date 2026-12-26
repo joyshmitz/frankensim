@@ -1,0 +1,9 @@
+# This player's posture on the adult hand in data/anatomy/human/press.json.
+# Left MCP centres in the palm frame (m). Right contact fraction along
+# the middle phalanx and its pad thickness relative to digit radius.
+# All five are assumed playing choices. The thumbs oppose the net loads.
+# digit   across_m  along_m  height_m  contact_fraction  pad_fraction
+index	0.043	-0.0325	0.047	0.50	0.89
+middle	0.049	-0.0105	0.054	0.44	0.89
+ring	0.046	0.0105	0.047	0.47	0.89
+little	0.038	0.0325	0.040	0.57	0.89

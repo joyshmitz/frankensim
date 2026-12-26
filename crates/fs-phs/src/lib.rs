@@ -49,6 +49,9 @@ use fs_la::factor::lu;
 /// Original consistent-mass mechanics with nonproportional and Maxwell loss.
 pub mod mechanical;
 
+/// Sparse port-Hamiltonian operators for blocks too large for dense storage.
+pub mod sparse;
+
 /// Opt-in exact linear evolution and frequency-matched discrete gradients.
 pub mod linear_exact;
 /// Continuous AC response of complete linear ODE and constrained DAE systems.
@@ -557,22 +560,117 @@ impl ConstitutiveDiscreteGradient for SumStorage {
 }
 
 // A direct sum retains each declared rule. An unchanged, exactly symmetric
-// quadratic sibling has its original midpoint action. Other Gonzalez laws
-// retain finite-difference execution instead of inventing an analytic tangent.
+// quadratic sibling has its original midpoint action. A Gonzalez sibling that
+// exposes its continuous storage tangent differentiates the exact Gonzalez
+// discrete gradient in place; unlabeled Gonzalez laws retain finite-difference
+// execution instead of inventing an analytic tangent.
 fn component_end_jacobian_action(
     storage: &dyn Storage, a: &[f64], b: &[f64], direction: &[f64], out: &mut [f64],
 ) -> bool {
     if let Some(rule) = storage.discrete_gradient_rule() {
         return rule.end_jacobian_action(a, b, direction, out);
     }
-    let Some(q) = storage.exact_quadratic_matrix() else { return false; };
-    let n = a.len();
-    if q.len() != n * n { return false; }
-    for i in 0..n {
-        for j in 0..n {
-            if q[i*n+j] != q[j*n+i] { return false; }
+    if let Some(q) = storage.exact_quadratic_matrix() {
+        let n = a.len();
+        if q.len() != n * n {
+            return false;
         }
-        out[i] = (0..n).map(|j| 0.5 * q[i*n+j] * direction[j]).sum();
+        for i in 0..n {
+            for j in 0..n {
+                if q[i * n + j] != q[j * n + i] {
+                    return false;
+                }
+            }
+            out[i] = (0..n).map(|j| 0.5 * q[i * n + j] * direction[j]).sum();
+        }
+        return out.iter().all(|value| value.is_finite());
+    }
+    let Some(tangent) = storage.continuous_tangent() else {
+        return false;
+    };
+    let n = a.len();
+    if b.len() != n
+        || direction.len() != n
+        || out.len() != n
+        || a.iter()
+            .chain(b)
+            .chain(direction)
+            .any(|value| !value.is_finite())
+    {
+        return false;
+    }
+    let mut mid_stack = [0.0; 64];
+    let mut gm_stack = [0.0; 64];
+    let mut gb_stack = [0.0; 64];
+    let mut mid_heap;
+    let mut gm_heap;
+    let mut gb_heap;
+    let (mid, gm, gb): (&mut [f64], &mut [f64], &mut [f64]) = if n <= 64 {
+        (&mut mid_stack[..n], &mut gm_stack[..n], &mut gb_stack[..n])
+    } else {
+        mid_heap = vec![0.0; n];
+        gm_heap = vec![0.0; n];
+        gb_heap = vec![0.0; n];
+        (&mut mid_heap, &mut gm_heap, &mut gb_heap)
+    };
+    let mut length2 = 0.0;
+    let mut state_scale = f64::MIN_POSITIVE;
+    for i in 0..n {
+        mid[i] = f64::midpoint(a[i], b[i]);
+        let dx = b[i] - a[i];
+        length2 += dx * dx;
+        state_scale = state_scale.max(a[i].abs()).max(b[i].abs());
+    }
+    out.fill(0.0);
+    if !tangent.apply(mid, direction, out) || out.iter().any(|value| !value.is_finite()) {
+        return false;
+    }
+    let represented = length2 > 0.0 && length2.is_finite();
+    let remainder = if represented {
+        storage.midpoint_energy_remainder(a, b, mid)
+    } else {
+        None
+    };
+    let floor = 1.0e-14 * state_scale;
+    let corrected = represented && (remainder.is_some() || length2 > floor * floor);
+    if !corrected {
+        for value in out.iter_mut() {
+            *value *= 0.5;
+        }
+        return out.iter().all(|value| value.is_finite());
+    }
+    storage.gradient(mid, gm);
+    storage.gradient(b, gb);
+    if gm.iter().chain(gb.iter()).any(|value| !value.is_finite()) {
+        return false;
+    }
+    let mid_dot: f64 = gm
+        .iter()
+        .zip(a)
+        .zip(b)
+        .map(|((&g, &ai), &bi)| g * (bi - ai))
+        .sum();
+    let rem =
+        remainder.unwrap_or_else(|| storage.hamiltonian(b) - storage.hamiltonian(a) - mid_dot);
+    let alpha = rem / length2;
+    if !alpha.is_finite() {
+        return false;
+    }
+    let mut h_dot = 0.0;
+    let mut dg_dot_v = 0.0;
+    let mut dx_dot_v = 0.0;
+    for i in 0..n {
+        let dx = b[i] - a[i];
+        h_dot += out[i] * dx;
+        dg_dot_v += (gb[i] - gm[i]) * direction[i];
+        dx_dot_v += dx * direction[i];
+    }
+    let derivative = (dg_dot_v - 0.5 * h_dot - 2.0 * alpha * dx_dot_v) / length2;
+    if !derivative.is_finite() {
+        return false;
+    }
+    for i in 0..n {
+        out[i] = 0.5 * out[i] + (b[i] - a[i]) * derivative + alpha * direction[i];
     }
     out.iter().all(|value| value.is_finite())
 }
@@ -734,11 +832,64 @@ fn require_psd(r: &[f64], n: usize, what: &'static str) -> Result<(), PhsError> 
 pub struct PortHamiltonian {
     n: usize,
     m: usize,
-    j: Vec<f64>,
-    r: Vec<f64>,
+    j: FlowMatrix,
+    r: FlowMatrix,
     g: Vec<f64>,
     storage: Box<dyn Storage>,
     resistance_witness: Option<ResistanceWitness>,
+}
+
+use flow_matrix::{FlowMatrix, FlowRevision};
+
+mod flow_matrix {
+    use core::ops::{Deref, DerefMut};
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct FlowRevision {
+        identity: u64,
+        edits: u64,
+    }
+
+    // Preserve the original coefficients. Mutable access invalidates their
+    // traversal plan. Exhausting either counter disables reuse.
+    pub(super) struct FlowMatrix {
+        entries: Vec<f64>,
+        revision: Option<FlowRevision>,
+    }
+
+    impl FlowMatrix {
+        pub(super) fn revision(&self) -> Option<FlowRevision> { self.revision }
+
+        pub(super) fn into_entries(self) -> Vec<f64> { self.entries }
+    }
+
+    impl From<Vec<f64>> for FlowMatrix {
+        fn from(entries: Vec<f64>) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let revision = NEXT_ID
+                .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+                .ok()
+                .map(|identity| FlowRevision { identity, edits: 0 });
+            Self { entries, revision }
+        }
+    }
+
+    impl Deref for FlowMatrix {
+        type Target = Vec<f64>;
+
+        fn deref(&self) -> &Self::Target { &self.entries }
+    }
+
+    impl DerefMut for FlowMatrix {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.revision = self.revision.and_then(|mut revision| {
+                revision.edits = revision.edits.checked_add(1)?;
+                Some(revision)
+            });
+            &mut self.entries
+        }
+    }
 }
 
 /// Positive resistor squares retained by their physical source before summing
@@ -839,7 +990,7 @@ fn compose_resistance_witness(
     let mut offset = 0;
     for system in systems {
         let factor = match &system.resistance_witness {
-            Some(witness) if witness.matrix == system.r => witness.root.clone(),
+            Some(witness) if witness.matrix == system.r.as_slice() => witness.root.clone(),
             _ => linear_exact::positive_heat::factor_resistance(&system.r, system.n)?,
         };
         for i in 0..system.n {
@@ -1158,8 +1309,8 @@ impl PortHamiltonian {
         Ok(PortHamiltonian {
             n,
             m,
-            j,
-            r,
+            j: j.into(),
+            r: r.into(),
             g,
             storage,
             resistance_witness: None,
@@ -1173,7 +1324,7 @@ impl PortHamiltonian {
     /// # Errors
     /// Refuses a witness whose represented matrix differs from this system's R.
     pub fn with_resistance_witness(mut self, witness: ResistanceWitness) -> Result<Self, PhsError> {
-        if witness.matrix != self.r || witness.root.len() != self.n * self.n {
+        if witness.matrix != self.r.as_slice() || witness.root.len() != self.n * self.n {
             return Err(PhsError::LinearSplitBudget {
                 what: "source witness must match the original system resistance",
             });
@@ -1197,8 +1348,8 @@ impl PortHamiltonian {
         PortHamiltonian {
             n,
             m,
-            j,
-            r,
+            j: j.into(),
+            r: r.into(),
             g,
             storage,
             resistance_witness: None,
@@ -1357,7 +1508,7 @@ impl PortHamiltonian {
     /// or arbitrary-precision/overflow-cancellation guarantee. A raw-parts
     /// system with active resistance retains its signed power.
     pub fn resistance_power_from_effort(&self, effort: &[f64]) -> Result<f64, PhsError> {
-        resistance_power_sum(self.n, &self.r, effort)?.value()
+        resistance_power_sum(self.n, &self.r, effort, None)?.value()
             .ok_or(PhsError::Unadmitted { what: "unrepresentable physical resistance power" })
     }
 
@@ -1739,6 +1890,7 @@ fn port_work_from_effort(
 // the final signed effort sum may cancel its leading terms as well.
 fn resistance_power_sum(
     n: usize, resistance: &[f64], effort: &[f64],
+    support: Option<(&[usize], &[usize])>,
 ) -> Result<interconnection::accumulation::Sum, PhsError> {
     use interconnection::accumulation::Sum;
     if effort.len() != n || n.checked_mul(n) != Some(resistance.len()) {
@@ -1749,8 +1901,23 @@ fn resistance_power_sum(
     }
     let mut power = Sum::default();
     for (row, &e) in effort.iter().enumerate() {
-        let flow = Sum::dot(&resistance[row*n..(row+1)*n], effort)
-            .ok_or(PhsError::Unadmitted { what: "unrepresentable physical resistance flow" })?;
+        let entries = &resistance[row*n..(row+1)*n];
+        let failed_flow = || PhsError::Unadmitted { what: "unrepresentable physical resistance flow" };
+        let flow = if let Some((starts, columns)) = support {
+            // Prepared flow indices cover every nonzero resistance entry.
+            // The ordinary compensated dot already elides exact zero products.
+            let mut sum = Sum::default();
+            for &col in &columns[starts[row]..starts[row + 1]] {
+                let a = entries[col];
+                let b = effort[col];
+                if a != 0.0 && (b != 0.0 || !a.is_finite()) {
+                    sum.product(a, b).ok_or_else(failed_flow)?;
+                }
+            }
+            sum
+        } else {
+            Sum::dot(entries, effort).ok_or_else(failed_flow)?
+        };
         // Normalize first: only the leading word is a physical term whose
         // underflow must refuse. A compensation tail may round below range.
         let (high, low) = flow.components()
@@ -1765,6 +1932,7 @@ fn resistance_power_sum(
 // their physical duration before final rounding. No energy-balance correction.
 fn resistance_work_from_effort(
     n: usize, resistance: &[f64], effort: &[f64], duration: f64, other_power: f64,
+    support: Option<(&[usize], &[usize])>,
 ) -> Result<f64, PhsError> {
     if !duration.is_finite() || duration < 0.0 || !other_power.is_finite() {
         return Err(PhsError::Unadmitted { what: "invalid physical resistance duration or power" });
@@ -1778,7 +1946,7 @@ fn resistance_work_from_effort(
         }
         return Ok(0.0);
     }
-    let mut power = resistance_power_sum(n, resistance, effort)?;
+    let mut power = resistance_power_sum(n, resistance, effort, support)?;
     let result = (|| {
         power.product(1.0, other_power)?;
         let (high, low) = power.components()?;
@@ -2001,6 +2169,20 @@ pub fn common_effort_star(
     })
 }
 
+fn exact_quadratic_dim(q: &[f64], n: usize, n_diff: usize) -> Option<usize> {
+    let q_dim = if q.len() == n.checked_mul(n)? {
+        n
+    } else if q.len() == n_diff.checked_mul(n_diff)? {
+        n_diff
+    } else {
+        return None;
+    };
+    if q_dim < n_diff || q_dim == 0 || q.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some(q_dim)
+}
+
 // For exact quadratic storage the effort derivative is Q/2 on differential
 // coordinates and I/2 on algebraic multipliers. With A=J-R the residual
 // Jacobian is I-dt*A*[Q/2, I/2] on differential rows and A*[Q/2, I/2]
@@ -2013,16 +2195,14 @@ fn descriptor_quadratic_jacobian(sys: &DescriptorPortHamiltonian, dt: f64) -> Op
     let n = sys.n;
     let nd = sys.n_diff;
     let q = sys.storage.exact_quadratic_matrix()?;
-    if q.len() != n.checked_mul(n)? || q.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
+    let q_dim = exact_quadratic_dim(q, n, nd)?;
     // A tolerated asymmetric Q has a nonzero Gonzalez correction even in exact
     // arithmetic. Keep that law on the original probing path, as well as any
     // noncanonical exact declaration that assigns energy to multipliers.
-    for row in 0..n {
-        for col in 0..n {
-            if q[row * n + col] != q[col * n + row]
-                || ((row >= nd || col >= nd) && q[row * n + col] != 0.0)
+    for row in 0..q_dim {
+        for col in 0..q_dim {
+            if q[row * q_dim + col] != q[col * q_dim + row]
+                || ((row >= nd || col >= nd) && q[row * q_dim + col] != 0.0)
             {
                 return None;
             }
@@ -2037,8 +2217,8 @@ fn descriptor_quadratic_jacobian(sys: &DescriptorPortHamiltonian, dt: f64) -> Op
                 if col < nd {
                     for k in 0..nd {
                         let coefficient = sys.j[row * n + k] - sys.r[row * n + k];
-                        if coefficient != 0.0 && q[k * n + col] != 0.0 {
-                            value += (weight * coefficient) * q[k * n + col];
+                        if coefficient != 0.0 && q[k * q_dim + col] != 0.0 {
+                            value += (weight * coefficient) * q[k * q_dim + col];
                         }
                     }
                 } else {
@@ -2223,6 +2403,15 @@ pub fn step_descriptor(
     let mut storage_endpoint = x0.to_vec();
     let mut storage_midpoint = x0.to_vec();
     let constitutive_rule = sys.storage.discrete_gradient_rule().is_some();
+    let exact_quadratic = sys
+        .storage
+        .exact_quadratic_matrix()
+        .and_then(|q| exact_quadratic_dim(q, n, n_d).map(|q_dim| (q, q_dim)));
+    let mut cached_grad_x0: Option<Vec<f64>> = None;
+    let mut grad_x1_scratch = vec![0.0; n];
+    let mut endpoint_envelopes = vec![0.0; n_d];
+    let mut row_magnitudes = vec![0.0; n];
+    let mut row_rounding_magnitudes = vec![0.0; n];
     let mut continuity = |x: &[f64], dg: &[f64], res: &[f64], iterations, stagnant_iterations|
         -> Option<(f64, f64, SolveCertificate)> {
         storage_endpoint[..n_d].copy_from_slice(&x[..n_d]);
@@ -2238,14 +2427,56 @@ pub fn step_descriptor(
         let analytic_remainder = sys.storage
             .midpoint_energy_remainder(x0, &storage_endpoint, &storage_midpoint)
             .filter(|value| value.is_finite());
+        let componentwise_rule =
+            constitutive_rule || (analytic_remainder.is_some() && exact_quadratic.is_some());
         let mut correction = 0.0;
         if let Some(remainder) = analytic_remainder {
+            // Opposite dynamic endpoints (e.g. a flow reversal) or cancelling
+            // off-diagonal Q terms can cancel near zero at the midpoint while
+            // retaining their operand rounding scale. Exact quadratic storages
+            // derive that envelope from Q once per continuity check with zero
+            // extra gradient callbacks; nonlinear storages probe endpoints only
+            // when a dynamic coordinate actually cancels at the midpoint.
+            if let Some((q, q_dim)) = exact_quadratic {
+                for (col, slot) in endpoint_envelopes.iter_mut().enumerate() {
+                    let mut env = 0.0;
+                    for j in 0..n_d {
+                        let q_entry = q[col * q_dim + j].abs();
+                        if q_entry != 0.0 {
+                            env += q_entry * (0.5 * x0[j].abs() + 0.5 * x[j].abs());
+                        }
+                    }
+                    *slot = env;
+                }
+            } else if (0..n_d).any(|i| {
+                storage_midpoint[i].abs() < 0.25 * (0.5 * x0[i].abs() + 0.5 * x[i].abs())
+            }) {
+                let grad_x0 = cached_grad_x0.get_or_insert_with(|| {
+                    let mut out = vec![0.0; n];
+                    sys.storage.gradient(x0, &mut out);
+                    out
+                });
+                grad_x1_scratch.fill(0.0);
+                sys.storage.gradient(&storage_endpoint, &mut grad_x1_scratch);
+                if grad_x0
+                    .iter()
+                    .chain(&grad_x1_scratch)
+                    .any(|value| !value.is_finite())
+                {
+                    return None;
+                }
+                for (col, slot) in endpoint_envelopes.iter_mut().enumerate() {
+                    *slot = 0.5 * grad_x0[col].abs() + 0.5 * grad_x1_scratch[col].abs();
+                }
+            } else {
+                endpoint_envelopes.fill(0.0);
+            }
             // The endpoint scratch is free after evaluating the remainder.
             // Keep both original DG operands in the arithmetic envelope: a
             // nearly cancelled final effort alone loses their roundoff scale.
             storage_endpoint.fill(0.0);
             sys.storage.gradient(&storage_midpoint, &mut storage_endpoint);
-            if !constitutive_rule {
+            if !componentwise_rule {
                 let mut length2 = 0.0;
                 for i in 0..n_d {
                     let change = x[i] - x0[i];
@@ -2258,13 +2489,11 @@ pub fn step_descriptor(
             if !correction.is_finite()
                 || storage_endpoint.iter().any(|value| !value.is_finite()) { return None; }
         }
-        let mut relative = 0.0_f64;
-        let mut worst_score = 0.0_f64;
-        let mut worst_certificate = SolveBudget::default().certificate(
-            NewtonSite::Descriptor, 0.0, 1.0, 0.0, iterations, stagnant_iterations)
-            .with_rounding_allowance();
+        row_magnitudes.fill(0.0);
+        row_rounding_magnitudes.fill(0.0);
         for row in 0..n {
-            if !direct_rows[row] && analytic_remainder.is_none() { continue; }
+            let audited = direct_rows[row] || analytic_remainder.is_some();
+            if !audited && row < n_d { continue; }
             let factor = if row < n_d { dt } else { 1.0 };
             let mut magnitude = factor * gu[row].abs()
                 + if row < n_d { x0[row].abs() + x[row].abs() } else { 0.0 };
@@ -2274,18 +2503,102 @@ pub fn step_descriptor(
                     * (sys.j[row * n + col].abs() + sys.r[row * n + col].abs());
                 if coefficient == 0.0 { continue; }
                 magnitude += coefficient * dg[col].abs();
-                // Opposite multiplier endpoints can have an almost-zero
-                // midpoint. Its attainable resolution still depends on those
-                // SAME coupled endpoints, not on unrelated voltages/currents.
+                // Opposite endpoints can have an almost-zero midpoint. Its
+                // attainable resolution still depends on those SAME coupled
+                // endpoints, not on unrelated voltages/currents.
                 rounding_magnitude += coefficient * if col < n_d {
-                    storage_endpoint[col].abs() + if constitutive_rule {
-                        // Bound the operands of the actual source-owned effort,
-                        // not a global correction this storage never used.
-                        (dg[col] - storage_endpoint[col]).abs()
-                    } else { (correction * (x[col] - x0[col])).abs() }
+                    if analytic_remainder.is_some() {
+                        storage_endpoint[col].abs().max(endpoint_envelopes[col]) + if componentwise_rule {
+                            // Bound the operands of the actual source-owned or
+                            // componentwise quadratic effort, not a global quotient
+                            // this storage never used.
+                            (dg[col] - storage_endpoint[col]).abs()
+                        } else { (correction * (x[col] - x0[col])).abs() }
+                    } else {
+                        dg[col].abs()
+                    }
                 } else {
                     0.5 * x0[col].abs() + 0.5 * x[col].abs()
                 };
+            }
+            if !magnitude.is_finite() || !rounding_magnitude.is_finite() {
+                if audited {
+                    return None;
+                }
+                continue;
+            }
+            row_magnitudes[row] = magnitude;
+            row_rounding_magnitudes[row] = rounding_magnitude;
+        }
+        let mut relative = 0.0_f64;
+        let mut worst_score = 0.0_f64;
+        let mut worst_certificate = SolveBudget::default().certificate(
+            NewtonSite::Descriptor, 0.0, 1.0, 0.0, iterations, stagnant_iterations)
+            .with_rounding_allowance();
+        for row in 0..n {
+            if !direct_rows[row] && analytic_remainder.is_none() { continue; }
+            let mut magnitude = row_magnitudes[row];
+            let mut rounding_magnitude = row_rounding_magnitudes[row];
+            // A homogeneous algebraic constraint (such as a 0 V voltage clamp
+            // v_1 = 0 or a zero-bias ideal-transformer row v_1 - N v_2 = 0) has
+            // gu[row] == 0 and vanishing terms at the exact root. Evaluating
+            // |res[row]| / |row terms| then gives ~1.0 for ANY nonzero LU
+            // roundoff down to subnormal underflow, rejecting the converged
+            // root as worse than an unmoved iterate. Recover a dimensionally
+            // consistent effort scale for each coupled algebraic column from
+            // its own dissipative balance row (row_scale[col] / R[col, col]),
+            // or from lossless peer algebraic rows when R[col, col] == 0.
+            // Forced rows (gu[row] != 0) and differential rows are untouched.
+            if row >= n_d && gu[row] == 0.0 {
+                for col in n_d..n {
+                    let c_rc = sys.j[row * n + col].abs() + sys.r[row * n + col].abs();
+                    if c_rc == 0.0 { continue; }
+                    let r_diag = sys.r[col * n + col];
+                    let (coupled_mag, coupled_round) = if col != row && r_diag > 0.0 {
+                        (
+                            row_magnitudes[col] / r_diag,
+                            row_rounding_magnitudes[col] / r_diag,
+                        )
+                    } else if r_diag == 0.0 {
+                        let mut best_mag = f64::INFINITY;
+                        let mut best_round = f64::INFINITY;
+                        for other in n_d..n {
+                            if other == row { continue; }
+                            let c_oc = sys.j[other * n + col].abs() + sys.r[other * n + col].abs();
+                            if c_oc == 0.0 { continue; }
+                            if row_magnitudes[other] > 0.0 {
+                                let cm = row_magnitudes[other] / c_oc;
+                                if cm.is_finite() && cm < best_mag {
+                                    best_mag = cm;
+                                }
+                            }
+                            if row_rounding_magnitudes[other] > 0.0 {
+                                let cr = row_rounding_magnitudes[other] / c_oc;
+                                if cr.is_finite() && cr < best_round {
+                                    best_round = cr;
+                                }
+                            }
+                        }
+                        (
+                            if best_mag.is_finite() { best_mag } else { 0.0 },
+                            if best_round.is_finite() { best_round } else { 0.0 },
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    if coupled_mag.is_finite() && coupled_mag > 0.0 {
+                        let scaled = c_rc * coupled_mag;
+                        if scaled.is_finite() {
+                            magnitude = magnitude.max(scaled);
+                        }
+                    }
+                    if coupled_round.is_finite() && coupled_round > 0.0 {
+                        let scaled = c_rc * coupled_round;
+                        if scaled.is_finite() {
+                            rounding_magnitude = rounding_magnitude.max(scaled);
+                        }
+                    }
+                }
             }
             if !magnitude.is_finite() || !rounding_magnitude.is_finite() { return None; }
             if magnitude > 0.0 {
@@ -2476,7 +2789,7 @@ pub fn step_descriptor(
     let h1 = sys.storage.hamiltonian(&x1);
     let delta_h = storage_energy_change(sys.storage.as_ref(), x0, &x1,
         &mut vec![0.0; n], &mut vec![0.0; n]);
-    let dissipated = resistance_work_from_effort(n, &sys.r, &dg, dt, 0.0)
+    let dissipated = resistance_work_from_effort(n, &sys.r, &dg, dt, 0.0, None)
         .map_err(|_| PhsError::DescriptorDomain {
             what: "accepted resistance work is unrepresentable",
         })?;
@@ -2562,12 +2875,14 @@ fn discrete_gradient_into_unchecked(
     mid: &mut [f64],
     dg: &mut [f64],
 ) {
-    discrete_gradient_into_prefix_unchecked(storage, a, b, mid, dg, a.len());
+    let _ = discrete_gradient_into_prefix_unchecked(storage, a, b, mid, dg, a.len());
 }
 
 // Descriptor calls freeze the algebraic tail and restrict the correction and
 // its cancellation guard to the differential prefix. ODE/prepared calls use
-// the complete state and retain exactly the same formula.
+// the complete state and retain exactly the same formula. Return the discrete-
+// gradient path actually evaluated so callers can reuse any analytic remainder
+// and match the rounding floor without invoking storage callbacks twice.
 fn discrete_gradient_into_prefix_unchecked(
     storage: &dyn Storage,
     a: &[f64],
@@ -2575,12 +2890,12 @@ fn discrete_gradient_into_prefix_unchecked(
     mid: &mut [f64],
     dg: &mut [f64],
     n_diff: usize,
-) {
+) -> newton::EvaluatedDiscreteGradient {
     let n = a.len();
     for i in 0..n {
         mid[i] = f64::midpoint(a[i], b[i]);
     }
-    discrete_gradient_from_midpoint_unchecked(storage, a, b, mid, dg, n_diff);
+    discrete_gradient_from_midpoint_unchecked(storage, a, b, mid, dg, n_diff)
 }
 
 // Also lets direct-sum wrappers reuse the canonical rule on each original
@@ -2592,13 +2907,38 @@ fn discrete_gradient_from_midpoint_unchecked(
     mid: &[f64],
     dg: &mut [f64],
     n_diff: usize,
-) {
+) -> newton::EvaluatedDiscreteGradient {
     dg.fill(0.0);
     if let Some(rule) = storage.discrete_gradient_rule() {
         rule.evaluate(a, b, mid, dg);
-        return;
+        return newton::EvaluatedDiscreteGradient::Pointwise;
     }
     storage.gradient(mid, dg);
+    // For an exact quadratic storage H(x) = 1/2 x^T Q x, apply the componentwise
+    // quadratic mean-gradient correction instead of projecting one coordinate's
+    // 1-ULP midpoint rounding remainder across uncoupled small-amplitude
+    // coordinates via the global Gonzalez quotient (remainder / ||dx||^2) * dx.
+    if let Some(q) = storage.exact_quadratic_matrix()
+        && let Some(q_dim) = exact_quadratic_dim(q, a.len(), n_diff)
+        && storage.midpoint_energy_remainder(a, b, mid).is_some()
+    {
+        for (i, value) in dg.iter_mut().enumerate().take(n_diff) {
+            let mut correction = 0.0;
+            for j in 0..n_diff {
+                let qij = q[i * q_dim + j];
+                let qji = q[j * q_dim + i];
+                if qij != 0.0 || qji != 0.0 {
+                    let offset = (a[j] - mid[j]) + (b[j] - mid[j]);
+                    if offset != 0.0 || qij != qji {
+                        correction +=
+                            (0.25 * qij + 0.25 * qji) * offset + (0.5 * qji - 0.5 * qij) * mid[j];
+                    }
+                }
+            }
+            *value += correction;
+        }
+        return newton::EvaluatedDiscreteGradient::Pointwise;
+    }
     let mut dx_norm_sq = 0.0;
     let mut mid_dot = 0.0;
     for i in 0..n_diff {
@@ -2607,7 +2947,8 @@ fn discrete_gradient_from_midpoint_unchecked(
         mid_dot += dg[i] * dx;
     }
     if dx_norm_sq > 0.0 && dx_norm_sq.is_finite() {
-        let remainder = if let Some(remainder) = storage.midpoint_energy_remainder(a, b, mid) {
+        let exact_remainder = storage.midpoint_energy_remainder(a, b, mid);
+        let remainder = if let Some(remainder) = exact_remainder {
             // An analytic constitutive remainder has no large endpoint-energy
             // subtraction. A stationary biased branch must not suppress the
             // correction for another branch's resolved small charge change.
@@ -2621,7 +2962,7 @@ fn discrete_gradient_from_midpoint_unchecked(
                 .fold(f64::MIN_POSITIVE, |acc, &v| acc.max(v.abs()));
             let dx_floor = 1.0e-14 * state_scale;
             if dx_norm_sq <= dx_floor * dx_floor {
-                return;
+                return newton::EvaluatedDiscreteGradient::RawGonzalez;
             }
             storage.hamiltonian(b) - storage.hamiltonian(a) - mid_dot
         };
@@ -2629,6 +2970,12 @@ fn discrete_gradient_from_midpoint_unchecked(
         for i in 0..n_diff {
             dg[i] += corr * (b[i] - a[i]);
         }
+        exact_remainder.map_or(
+            newton::EvaluatedDiscreteGradient::RawGonzalez,
+            newton::EvaluatedDiscreteGradient::AnalyticRemainder,
+        )
+    } else {
+        newton::EvaluatedDiscreteGradient::RawGonzalez
     }
 }
 
@@ -2770,6 +3117,8 @@ pub fn step(sys: &PortHamiltonian, x0: &[f64], u: &[f64], dt: f64) -> Result<Ste
         .chain(gu.iter().map(|v| (dt * v).abs()))
         .fold(1.0e-30f64, f64::max);
     let mut x1 = x0.to_vec();
+    let mut mid = vec![0.0; n];
+    let mut dg = vec![0.0; n];
     let mut iters = 0usize;
     let mut stagnant = 0usize;
     let mut previous_norm = f64::INFINITY;
@@ -2778,10 +3127,10 @@ pub fn step(sys: &PortHamiltonian, x0: &[f64], u: &[f64], dt: f64) -> Result<Ste
         if constitutive && !sys.storage.hamiltonian(&x1).is_finite() {
             return Err(PhsError::Dimension { what: "constitutive Newton trial is outside finite support" });
         }
-        let dg = discrete_gradient(sys.storage.as_ref(), x0, &x1);
+        discrete_gradient_into_unchecked(sys.storage.as_ref(), x0, &x1, &mut mid, &mut dg);
         let res = residual(&x1, &dg);
         let rnorm = res.iter().fold(0.0f64, |a, &v| a.max(v.abs()));
-        let rows = newton::constitutive_row_certificate(sys.storage.as_ref(), x0, &x1,
+        let rows = newton::constitutive_row_certificate(sys.storage.as_ref(), x0, &x1, &mid,
             &dg, &sys.j, &sys.r, &gu, dt, &[], &res, SolveBudget::default(),
             NewtonSite::Step, iters, stagnant, true)?;
         let progress = rows.as_ref().map_or(rnorm, |rows| {
@@ -2808,7 +3157,7 @@ pub fn step(sys: &PortHamiltonian, x0: &[f64], u: &[f64], dt: f64) -> Result<Ste
         previous_norm = progress;
         if stagnant >= 3 || iters >= NEWTON_MAX {
             let (bx, _) = best.expect("at least one iterate");
-            let dg = discrete_gradient(sys.storage.as_ref(), x0, &bx);
+            discrete_gradient_into_unchecked(sys.storage.as_ref(), x0, &bx, &mut mid, &mut dg);
             let res = residual(&bx, &dg);
             let brnorm = res.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
             let floor = newton::residual_rounding_floor(sys.storage.as_ref(), x0, &bx,
@@ -2816,7 +3165,7 @@ pub fn step(sys: &PortHamiltonian, x0: &[f64], u: &[f64], dt: f64) -> Result<Ste
             admit_default_newton_iterate(SolveBudget::default().certificate(
                 NewtonSite::Step, brnorm, scale, floor, iters, stagnant).with_rounding_allowance())?;
             if let Some(rows) = newton::constitutive_row_certificate(sys.storage.as_ref(), x0, &bx,
-                &dg, &sys.j, &sys.r, &gu, dt, &[], &res, SolveBudget::default(),
+                &mid, &dg, &sys.j, &sys.r, &gu, dt, &[], &res, SolveBudget::default(),
                 NewtonSite::Step, iters, stagnant, true)?
                 && let Some(certificate) = rows.certificate
             { admit_default_newton_iterate(certificate)?; }
@@ -2838,10 +3187,10 @@ pub fn step(sys: &PortHamiltonian, x0: &[f64], u: &[f64], dt: f64) -> Result<Ste
     }
     // Ledger at the converged discrete gradient.
     let solver_residual = {
-        let dg = discrete_gradient(sys.storage.as_ref(), x0, &x1);
+        discrete_gradient_into_unchecked(sys.storage.as_ref(), x0, &x1, &mut mid, &mut dg);
         let res = residual(&x1, &dg);
         if let Some(rows) = newton::constitutive_row_certificate(sys.storage.as_ref(), x0, &x1,
-            &dg, &sys.j, &sys.r, &gu, dt, &[], &res, SolveBudget::default(),
+            &mid, &dg, &sys.j, &sys.r, &gu, dt, &[], &res, SolveBudget::default(),
             NewtonSite::Step, iters, stagnant, true)?
             && let Some(certificate) = rows.certificate
         { admit_default_newton_iterate(certificate)?; }
@@ -2898,7 +3247,7 @@ fn ledger(
 ) -> Result<StepRecord, PhsError> {
     let n = sys.n;
     let mut dg = discrete_gradient(sys.storage.as_ref(), x0, &x1);
-    let dissipated = resistance_work_from_effort(n, &sys.r, &dg, dt, 0.0)?;
+    let dissipated = resistance_work_from_effort(n, &sys.r, &dg, dt, 0.0, None)?;
     let mut y = vec![0.0; sys.m];
     sys.output_from_effort_into(&dg, &mut y)?;
     let supplied = port_work_from_effort(n, sys.m, &sys.g, &dg, u, dt, 0.0)?;
@@ -3218,6 +3567,67 @@ pub fn mass_spring_damper(m: f64, k: f64, c: f64) -> Result<PortHamiltonian, Phs
     let r = vec![0.0, 0.0, 0.0, c];
     let g = vec![0.0, 1.0];
     PortHamiltonian::new(2, 1, j, r, g, storage)
+}
+
+/// Two mass-spring-dampers coupled by a spring. The state is interleaved
+/// `[q1, p1, q2, p2]` (metres, kg m/s), each force input [N] acts on its
+/// own momentum, and the outputs are the two velocities [m/s]. The spring
+/// adds `kc * (q1 - q2)^2 / 2` joules to the two independent stores.
+///
+/// # Errors
+/// Reject nonpositive masses [kg], negative stiffnesses [N/m] or damping
+/// coefficients [N s/m], and nonfinite parameters or matrix entries.
+pub fn coupled_mass_spring_damper(
+    m1: f64,
+    k1: f64,
+    c1: f64,
+    m2: f64,
+    k2: f64,
+    c2: f64,
+    kc: f64,
+) -> Result<PortHamiltonian, PhsError> {
+    if [m1, m2].iter().any(|&m| !m.is_finite() || m <= 0.0)
+        || [k1, c1, k2, c2, kc]
+            .iter()
+            .any(|&x| !x.is_finite() || x < 0.0)
+        || [k1 + kc, k2 + kc, 1.0 / m1, 1.0 / m2]
+            .iter()
+            .any(|x| !x.is_finite())
+    {
+        return Err(PhsError::Unadmitted {
+            what: "coupled msd parameters",
+        });
+    }
+    #[rustfmt::skip]
+    let q = vec![
+        k1 + kc, 0.0,      -kc,     0.0,
+        0.0,     1.0 / m1, 0.0,     0.0,
+        -kc,     0.0,      k2 + kc, 0.0,
+        0.0,     0.0,      0.0,     1.0 / m2,
+    ];
+    let storage = Box::new(QuadraticStorage::new(q, 4)?);
+    #[rustfmt::skip]
+    let j = vec![
+        0.0, 1.0, 0.0, 0.0,
+       -1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        0.0, 0.0,-1.0, 0.0,
+    ];
+    #[rustfmt::skip]
+    let r = vec![
+        0.0, 0.0, 0.0, 0.0,
+        0.0, c1,  0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, c2,
+    ];
+    #[rustfmt::skip]
+    let g = vec![
+        0.0, 0.0,
+        1.0, 0.0,
+        0.0, 0.0,
+        0.0, 1.0,
+    ];
+    PortHamiltonian::new(4, 2, j, r, g, storage)
 }
 
 /// Declared terminations of a Helmholtz neck (DEF-09). The inner end opens
@@ -4068,7 +4478,7 @@ pub fn lc_ladder_terminated(
     let n = sys.n;
     let last_p = n - 1;
     sys.r[last_p * n + last_p] = r_load;
-    PortHamiltonian::new(n, sys.m, sys.j, sys.r, sys.g, sys.storage)
+    PortHamiltonian::new(n, sys.m, sys.j.into_entries(), sys.r.into_entries(), sys.g, sys.storage)
 }
 
 /// Inviscid acoustic cylinder as an LC ladder.
@@ -6226,6 +6636,57 @@ mod valve_ports {
     use super::{bernoulli_volume_flow, quasistatic_aperture_opening};
 
     #[test]
+    fn g0_coupled_msd_refuses_invalid_parameters_and_overflow() {
+        use super::coupled_mass_spring_damper;
+
+        for (m, k, c, kc) in [
+            (0.0, 1.0, 0.0, 0.0),
+            (f64::INFINITY, 1.0, 0.0, 0.0),
+            (f64::from_bits(1), 1.0, 0.0, 0.0),
+            (1.0, -1.0, 0.0, 0.0),
+            (1.0, 1.0, f64::NAN, 0.0),
+            (1.0, 1.0, 0.0, -1.0),
+            (1.0, f64::MAX, 0.0, f64::MAX),
+        ] {
+            assert!(coupled_mass_spring_damper(m, k, c, 1.0, 2.0, 0.1, kc).is_err());
+            assert!(coupled_mass_spring_damper(1.0, 2.0, 0.1, m, k, c, kc).is_err());
+        }
+    }
+
+    #[test]
+    fn g0_coupled_msd_accounts_for_relative_displacement_and_both_ports() {
+        use super::{coupled_mass_spring_damper, step};
+
+        let pair = coupled_mass_spring_damper(0.125e-3, 80.0, 0.02, 0.025e-3, 8.0, 0.003, 25.0)
+            .expect("two-mass valve");
+        let mut x = vec![1.0e-4, 0.0, -0.5e-4, 0.0];
+        let expected = 0.5 * (80.0 * 1.0e-8 + 8.0 * 0.25e-8 + 25.0 * 2.25e-8);
+        assert!((pair.hamiltonian(&x) - expected).abs() < 1.0e-20);
+        for _ in 0..32 {
+            let rec = step(&pair, &x, &[0.05, -0.02], 1.0e-4).expect("coupled step");
+            assert!(rec.balance_residual().abs() < 1.0e-14);
+            assert!(rec.supply_defect() <= 1.0e-14);
+            x = rec.x;
+        }
+    }
+
+    #[test]
+    fn g3_zero_coupling_matches_two_independent_oscillators() {
+        use super::{coupled_mass_spring_damper, mass_spring_damper, step};
+
+        let pair = coupled_mass_spring_damper(0.5, 40.0, 0.2, 0.25, 15.0, 0.1, 0.0).expect("kc=0");
+        let first = mass_spring_damper(0.5, 40.0, 0.2).expect("first");
+        let second = mass_spring_damper(0.25, 15.0, 0.1).expect("second");
+        let x = [0.01, 0.02, -0.005, 0.01];
+        let both = step(&pair, &x, &[0.3, -0.1], 1.0e-3).expect("pair step");
+        let a = step(&first, &x[..2], &[0.3], 1.0e-3).expect("first step");
+        let b = step(&second, &x[2..], &[-0.1], 1.0e-3).expect("second step");
+        for (actual, expected) in both.x.iter().zip(a.x.iter().chain(&b.x)) {
+            assert!((actual - expected).abs() < 1.0e-15);
+        }
+    }
+
+    #[test]
     fn bernoulli_jet_is_odd_dissipative_and_scales_as_sqrt_dp() {
         let u = bernoulli_volume_flow(0.01, 4.0e-4, 100.0, 1.2);
         let back = bernoulli_volume_flow(0.01, 4.0e-4, -100.0, 1.2);
@@ -6556,6 +7017,96 @@ mod refusal_labels {
             );
         }
         assert!(super::modal_bank(&[1.0], &[0.0], &[1.0]).is_ok());
+    }
+
+    #[test]
+    fn descriptor_exact_quadratic_componentwise_dg_does_not_bleed_roundoff_into_idle_branch() {
+        // Branch 0 carries a large steady impulse (x0[0] = 10.0) while branch 1 starts
+        // idle (x0[1] = 0.0) with a tiny perturbation (1e-10). A global Gonzalez quotient
+        // projects branch 0's 1-ULP midpoint rounding remainder onto branch 1 at O(1/||dx||),
+        // inflating branch 1's residual score by >1e5 and stalling Newton.
+        let n = 3;
+        let n_diff = 2;
+        let m = 2;
+        // 2 independent inertial branches + 1 algebraic node coupling branch 1 via J
+        let mut j = vec![0.0; n * n];
+        j[1 * n + 2] = 1.0;
+        j[2 * n + 1] = -1.0;
+        let mut r = vec![0.0; n * n];
+        r[0 * n + 0] = 1.0;
+        r[1 * n + 1] = 1.0;
+        r[2 * n + 2] = 1.0;
+        let mut g = vec![0.0; n * m];
+        g[0 * m + 0] = 1.0;
+        g[1 * m + 1] = 1.0;
+        let q = vec![1.0, 0.0, 0.0, 1.0];
+        let sys = super::DescriptorPortHamiltonian::new(
+            n,
+            n_diff,
+            m,
+            j,
+            r,
+            g,
+            Box::new(super::QuadraticStorage::new(q, n_diff).unwrap()),
+        )
+        .unwrap();
+        let x0 = [10.0, 0.0, 0.0];
+        // Tiny perturbation on both branches around steady branch 0 (u0 = 10.0 + 1e-10, u1 = 1e-10)
+        let u = [10.0 + 1.0e-10, 1.0e-10];
+        let record = super::step_descriptor(&sys, &x0, &u, 1.0).unwrap();
+        assert!(record.newton_iters <= 2, "expected direct linear convergence, got {}", record.newton_iters);
+        assert!(record.balance_residual().abs() < 1.0e-12);
+        // Exact solution for branch 1 with J[1,2]=1, R[2,2]=1 => lambda = -dg1, so
+        // x1 = 1 * (u1 - 2 * x1 / 2) => x1 = u1 / 2 = 5e-11 (decoupled from branch 0!).
+        assert!((record.x[1] - 0.5e-10).abs() < 1.0e-22, "branch 1 polluted: {}", record.x[1]);
+    }
+
+    #[test]
+    fn descriptor_exact_quadratic_flow_reversal_keeps_endpoint_rounding_envelope() {
+        // Two inertial branches connected in series across a free node (algebraic multiplier):
+        // initial flow +1e-4 reverses cleanly to -1e-4 so the midpoint effort cancels near 0
+        // while the endpoints retain their O(1e-4) scale.
+        let n = 3;
+        let n_diff = 2;
+        let m = 2;
+        let mut j = vec![0.0; n * n];
+        // Node 0: branch 0 enters (+1), branch 1 leaves (-1)
+        j[0 * n + 2] = 1.0;
+        j[2 * n + 0] = -1.0;
+        j[1 * n + 2] = -1.0;
+        j[2 * n + 1] = 1.0;
+        let mut r = vec![0.0; n * n];
+        r[0 * n + 0] = 10.0;
+        r[1 * n + 1] = 12.0;
+        let mut g = vec![0.0; n * m];
+        g[0 * m + 0] = 1.0;
+        g[1 * m + 1] = 1.0;
+        let l0 = 1.0e-2;
+        let l1 = 1.3e-2;
+        let q = vec![1.0 / l0, 0.0, 0.0, 1.0 / l1];
+        let sys = super::DescriptorPortHamiltonian::new(
+            n,
+            n_diff,
+            m,
+            j,
+            r,
+            g,
+            Box::new(super::QuadraticStorage::new(q, n_diff).unwrap()),
+        )
+        .unwrap();
+        // Start with both series branches at flow +1e-4; apply a negative pressure
+        // difference across the pair so flow reverses across 0 with ~12 digits of
+        // midpoint cancellation between unequal inertances l0 and l1.
+        let dt = 1.0e-3;
+        let flow0 = 1.0e-4;
+        let x0 = [l0 * flow0, l1 * flow0, 0.0];
+        let drive = -2.0 * (l0 + l1) * flow0 / dt + 1.0e-12;
+        let record = super::step_descriptor(&sys, &x0, &[drive, 0.0], dt).unwrap();
+        let final_flow0 = record.x[0] / l0;
+        let final_flow1 = record.x[1] / l1;
+        assert!((final_flow0 + flow0).abs() < 1.0e-12);
+        assert!((final_flow1 - final_flow0).abs() < 1.0e-16);
+        assert!(record.balance_residual().abs() < 1.0e-15);
     }
 }
 

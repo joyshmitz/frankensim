@@ -33,6 +33,11 @@ behavior or whole-system passivity claims.
   StageResidual, PortSpec, DualityMetric, PortLayout, Class, Receipt, Proposal,
   MassStepAudit, EntropyStepAudit, audit_step, audit_mass_step,
   audit_entropy_step}` and `component::conformance`.
+- Open audio-rate voice contract (IRP M5.4-W1, `pexfp.173`): `voice::{Voice,
+  Control, ControlDimension, ControlSpec, ControlTarget, GestureValue,
+  VoiceEnergyLedger}`. Voices erase once at composition (`Box<dyn Voice<E>>`),
+  declare accepted ports with `fs-qty` physical dimensions, and step per block
+  without per-sample boxing or allocation.
 
 The sections after the ten required ones give the semantics of each group.
 
@@ -131,7 +136,8 @@ crate is `fs_mbd::component::RigidBody`.
 **Tiers.** `Component` is mandatory: ports, class, `stored_energy_j`,
 `limit_dt_s`, `next_event_s`, `propose`, `admit`. `PortTangent` adds the JVP and
 VJP of the port map. `StageResidual` adds a residual in the component's own
-unknowns. `LoadLine` is for a relation at power ports that is not a function of
+unknowns; its `accept` receives the step's `Cx`, as `propose` does, for any
+work the receipt needs. `LoadLine` is for a relation at power ports that is not a function of
 the flow (dry friction holds any force up to its limit at zero slip). The
 optional tiers require `Component`; three `compile_fail` doctests pin that.
 
@@ -167,8 +173,11 @@ port that returns a flow:
 
 `LoadLine::line_ends` names, per port of the line, the signal input that
 receives that port's flow at the step's end, or none (the default: none). A
-port with none takes its flow to end the step by the midpoint relation. A port
-with an end input is handed, after the line's square matrix, one more row of
+port with none takes its flow to end the step by the midpoint relation, unless
+`LoadLine::reads_mean_flows_only` (default `false`) says the line reads its
+flows only through their means over the step: then the end is not read at such
+a port, and nothing is promised of it. A port with an end input is handed,
+after the line's square matrix, one more row of
 `compliance` per coefficient of the input: `end[k] = released_end[k] -
 sum(compliance[n + k][j] * effort[j])`, with the released end flows in
 `inputs` there. A component that names none is handed the square matrix alone,
@@ -181,6 +190,22 @@ cx)` reads the accepted state and writes a candidate slot whose content on entry
 is unspecified. It is pure: equal arguments give bitwise-equal results and
 nothing else changes. `admit` is the last refusal, after every partner proposed.
 A component may answer `Proposal::Shorten { dt_s }` instead of stepping.
+
+**Port-level output sparsity and linearity.** `Component::output_input_mask(output_port)`
+returns a 64-bit mask of input port indices that may affect `output_port`'s
+values (default `u64::MAX`), and `Component::output_nonlinear_mask(output_port)`
+returns the subset of input port indices on which `output_port` depends
+*nonlinearly* (default `0` when `class() == Class::ExactLinear`, otherwise
+`output_input_mask(output_port)`). Components with `<= 64` ports whose outputs
+do not depend on an input port — or whose mechanical/electrical outputs depend
+only linearly on their inputs while their thermal output is quadratic (such as a
+constant-viscosity damper or constant-conductance admittance) — may clear those
+bits so the driver omits zero-effect Jacobian columns and caches linear
+Schur-complement LU factors across iterations and constant-`dt_s` steps.
+`check_component` verifies both: perturbing any cleared `output_input_mask` bit
+must leave `output_port` bitwise unchanged, and any active bit cleared in
+`output_nonlinear_mask` must have a constant directional slope across perturbed
+operating points (including cross-term shifts of other inputs).
 
 **Snapshot codec.** A component may declare a codec of its state (bead
 `frankensim-rc-1109-root-3gc12.5.4`):
@@ -225,6 +250,26 @@ Connections must preserve the declared metric; matching carrier and width
 alone is insufficient. Six G0/G3 tests cover off-diagonal work in both roles,
 identity pairing, independent multiplication and solve, admission and arithmetic
 refusals, and a field component whose Euclidean energy account is rejected.
+
+Ports also carry `fs-qty` SI dimensions, checked at construction and compared
+at admission; stepping still moves plain `f64` coefficients.
+`PowerDimensions::new(effort, flow, metric)` admits only a triple whose
+product `effort * metric * flow` is power [W] and otherwise refuses as
+`ContractViolation::PortDimensions`. `PortSpec::field_power_with_dims`
+declares such a triple on a field port (traction [Pa], velocity [m/s] and a
+surface trace metric [m^2]); a triple equal to the kind's canonical units is
+stored as no declaration, so that port equals the plain `field_power` port.
+`signal_in_with_dims` and `signal_out_with_dims` type a signal port.
+`effort_dims`, `flow_dims` and `metric_dims` give a power port's declared or
+canonical units (a heat port is temperature [K] and heat rate [W] with no
+metric); `signal_dims` is `None` for an untyped signal, and `None` is not a
+wildcard: `dimensions_compatible` requires all four to agree.
+`transformer_ratio_dims` and `power_map_dims` give the units a scalar ratio
+or every power-map entry needs for its two equations to agree, or `None`
+when they cannot (a metric mismatch for a ratio, a heat or signal port).
+Five tests in `tests/port_dimensions.rs` cover the watt check, the canonical
+defaults, typed against untyped signals, declared field dimensions, and the
+ratio and map units, including the `None` cases.
 
 `Carrier::Stream` (`PortSpec::stream(id, role, carried)`, width `2 + carried`)
 carries material between a storage and a transport element. The storage
@@ -557,7 +602,8 @@ unrepresentable transfers, and compensated cancellation at extreme scales.
 
 `component::conformance::check_stage_residual` checks the optional
 `StageResidual` tier at one operating point and converged stage unknowns
-`z_solution`: layout/vector lengths (`unknowns() > 0`), finite `initial_guess`,
+`z_solution`: layout/vector lengths (including zero internal unknowns for
+algebraic owners), finite `initial_guess`,
 cancellation polling on `residual`, vanishing residual and output agreement
 with `propose` at `z_solution`, `accept` state equality with `propose` plus
 `audit_step` and `admit`, central-difference `jvp_z` verification of both
@@ -567,3 +613,84 @@ perturbed probe point, and exact `vjp_z` transpose verification
 `tests/component_reference.rs` cover a clean `StageResidual` reference
 implementation plus three planted faults (non-root `z`, inverted `vjp_z` sign,
 and `residual` ignoring cancellation).
+
+## Event guards, atomic resets, and heat impulses
+
+`Component` exposes five optional default-no-op methods for hybrid events:
+`guard_count`, `guard_direction`, `eval_guards`, `apply_reset`, and
+`receive_heat_impulse`. Guards are pure continuous functions of accepted state
+only (`GuardDirection::Either | Rising | Falling`). An instantaneous (`dt = 0`)
+mode switch or impact returns a `ResetReceipt`, audited without allocation by
+`audit_reset` against finiteness, non-negative dissipation and entropy
+production, scalar `Carrier::Heat` (`PortRole::EffortIn`) port validity when
+`heat_port` is declared, passivity (stored energy never increases beyond
+roundoff, `ContractViolation::ResetEnergyIncrease`), endpoint energy agreement,
+and first-law closure (`stored_change_j + emitted_heat_j == 0`). Thermal
+receivers accepting instantaneous impact heat implement `receive_heat_impulse`,
+returning a `HeatImpulseReceipt` audited by `audit_heat_impulse`. `StateSignals`
+forwards all five hooks, and `conformance::check_reset` checks guard purity,
+reset purity, cancellation polling, and `audit_reset`. No claim: finite-duration
+impacts, non-scalar field heat impulses, or stream mass impulses.
+
+## Component contract v1 (frozen)
+
+`component::COMPONENT_CONTRACT_VERSION` is frozen at `1` following the
+completion of kernel Slices A–E (`frankensim-rc-1109-root-3gc12.6.1`–`.6.5`,
+decision record and migration guide in `docs/COMPONENT_CONTRACT_V1.md`, bead
+`frankensim-rc-1109-root-3gc12.6.7`). The frozen v1 contract comprises the
+four-tier trait hierarchy (`Component`, `PortTangent`, `LoadLine`,
+`StageResidual`), immutable-owner state storage with atomic two-phase
+publication, positive-into-owner step-average wire energy (`Carrier::{Power,
+Heat, Signal, Stream}`, `PortRole`, `DualityMetric`, `StreamBasis`,
+`EndOfStep`), structural sparsity masks (`output_input_mask`,
+`output_nonlinear_mask`), durable snapshot charters (`STATE_CHARTER`,
+`encode_state`, `decode_state`, `identity_words`), hybrid guards/resets,
+zero-allocation audit functions (`audit_step`, `audit_mass_step`,
+`audit_entropy_step`, `audit_carried_step*`, `audit_carried_reactions`,
+`audit_reset`, `audit_heat_impulse`), and the conformance kit in
+`component::conformance`.
+
+**Stability rule:** Any breaking or semantic change to v1 requires a written
+decision record updating or superseding `docs/COMPONENT_CONTRACT_V1.md`, a
+migration note, a bump of `COMPONENT_CONTRACT_VERSION`, and matching
+conformance-kit tests. No slice or migration may introduce pairing-specific
+branches in `fs-ports` or `fs-system`.
+
+## Unit-invariant Filtered IQN-ILS, Discrete Energy-Tank Passivity Barrier, and Dirac E-Graph Contraction
+
+Purely additive domain-neutral coupling accelerators and conservative graph
+simplification (Component v1 stays frozen at version `1`):
+
+- `FilteredIqnIls` (`relaxation`): bounded-window (`<= 12` secant columns),
+  running-peak scale-invariant multi-port IQN-ILS with twice-orthogonalized MGS
+  QR rank filtering (`drop_tolerance`), diagonal condition cap, step-norm cap,
+  and monotonic fallback to `BoundedAitkenRelaxation` or damped Picard.
+- `EnergyTankPassivityGuard` (`relaxation`): tracks a finite nonnegative
+  discrete energy tank `E_tank in [0, E_max]` and rejects any extrapolated
+  coupling proposal whose unexplained discrete energy creation
+  `Delta E_stored + D - W_in > E_tank + tol`, falling back safely without
+  draining the tank below zero.
+- `dirac_egraph`: bounded-budget equality saturation (`max_enodes <= 4096`,
+  `max_iters <= 32`) over lossless transformers, gyrators, identities, and
+  0/1-junctions with 2x2 transmission-matrix / power-conservation isomorphism
+  verification (`verify_two_port_equivalence`) and Tarjan SCC + minimal
+  feedback-vertex algebraic-loop tear-set extraction (`find_minimal_tear_set`).
+- No-claim: IQN-ILS convergence does not establish constitutive or physical
+  passivity (which remains audited by `EnergyTankPassivityGuard` and Component
+  v1 energy receipts); exact minimum tear sets apply to cyclic SCCs with at most
+  16 nodes (larger SCCs fall back deterministically to degree-ordered tearing).
+
+
+## Compositional Max-Plus Co-Simulation Schedule Bounds (`schedule_bounds`)
+
+- Additive L3 -> L1 bridge wiring `fs-tropical` onto `fs-ports` multi-rate
+  co-simulation graphs and `dirac_egraph::find_minimal_tear_set` (Component v1
+  contract `COMPONENT_ABI_VERSION == 1` remains untouched).
+- `analyze_cosim_schedule` and `analyze_cosim_schedule_auto_tear` emit
+  `CoSimLatencyCertificate` containing exact acyclic macro-step makespan,
+  per-component slack, honest tied-path detection (`unique_bottleneck = None`
+  whenever parallel critical paths tie), and cyclic Karp `max_cycle_mean` +
+  `critical_circuit` cross-checked against brute-force enumeration for `n <= 10`.
+- Enforces `fs_tropical`'s explicit node/edge/matrix caps (`4096 / 65536 / 256`)
+  and degrades honestly (`CycleAnalysisStatus::ExceedsMatrixCap`) above 256
+  components rather than truncating or failing acyclic makespan analysis.

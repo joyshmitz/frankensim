@@ -262,6 +262,36 @@ fn cancellation_during_a_backtracked_proposal_is_not_recovered() {
 }
 
 #[test]
+fn cancellation_during_a_picard_recovery_is_not_masked() {
+    let mut law = Logarithm::new();
+    law.cancel_on_recovery = true;
+    let mut builder = SystemBuilder::new();
+    let node = builder.add_with_tangent("law", law, [0.0, 0.5]).unwrap();
+    let lim = builder
+        .add_with_tangent(
+            "lim",
+            fs_system::elements::SignalLimiter::new(vec![0.01], vec![10.0]).unwrap(),
+            (),
+        )
+        .unwrap();
+    let law_in = builder.port(node, "input").unwrap();
+    let law_out = builder.port(node, "output").unwrap();
+    let lim_in = builder.port(lim, "input").unwrap();
+    let lim_out = builder.port(lim, "output").unwrap();
+    builder.signal(law_out, lim_in).unwrap();
+    builder.signal(lim_out, law_in).unwrap();
+    let mut system = builder.seal().unwrap();
+    assert!(system.guess(law_in, &[0.5]));
+    assert!(system.guess(lim_in, &[0.08]));
+    let ledger = system.ledger().clone();
+    let error = with_cx(|cx| system.step(0.125, cx)).expect_err("cancelled during Picard recovery");
+    assert!(matches!(error, SystemError::Cancelled), "{error}");
+    assert_eq!(*system.state::<[f64; 2]>(node).unwrap(), [0.0, 0.5]);
+    assert_eq!(system.ledger(), &ledger);
+    assert_eq!((system.steps(), system.time_s()), (0, 0.0));
+}
+
+#[test]
 fn shortening_at_a_newton_iterate_still_restarts_the_physical_step() {
     let mut law = Logarithm::new();
     law.shorten_above_s = Some(0.25);
@@ -472,6 +502,111 @@ fn nonlinear_coupling_can_open_a_wire_with_no_preceding_scale() {
     }
 }
 
+/// A stiff coordinate and a curved follower sharing one signal unit. The
+/// follower has a large offset; its scale must not conceal the stiff wire's
+/// propagated residual, or make a converged Newton trial require zero error.
+struct CurvedFollower {
+    ports: [PortSpec; 2],
+}
+
+impl Component for CurvedFollower {
+    type State = [f64; 2];
+    type Error = OutsideSupport;
+
+    fn ports(&self) -> &[PortSpec] {
+        &self.ports
+    }
+
+    fn class(&self) -> Class {
+        Class::Smooth
+    }
+
+    fn stored_energy_j(&self, _: &Self::State) -> Result<f64, Self::Error> {
+        Ok(0.0)
+    }
+
+    fn propose(
+        &self,
+        _: &Self::State,
+        _: f64,
+        inputs: &[f64],
+        new: &mut Self::State,
+        outputs: &mut [f64],
+        _: &Cx<'_>,
+    ) -> Result<Proposal, Self::Error> {
+        new.copy_from_slice(inputs);
+        outputs[0] = 1.0e6 * inputs[0] + 1.0e-9;
+        outputs[1] = 1.0e6 + 1.0e23 * inputs[0] * inputs[0];
+        Ok(Proposal::Step(Receipt::lossless(0.0, 0.0)))
+    }
+}
+
+impl PortTangent for CurvedFollower {
+    fn jvp(
+        &self,
+        _: &Self::State,
+        _: f64,
+        inputs: &[f64],
+        direction: &[f64],
+        outputs: &mut [f64],
+        _: &Cx<'_>,
+    ) -> Result<(), Self::Error> {
+        outputs[0] = 1.0e6 * direction[0];
+        outputs[1] = 2.0e23 * inputs[0] * direction[0];
+        Ok(())
+    }
+
+    fn vjp(
+        &self,
+        _: &Self::State,
+        _: f64,
+        inputs: &[f64],
+        output_bar: &[f64],
+        input_bar: &mut [f64],
+        _: &Cx<'_>,
+    ) -> Result<(), Self::Error> {
+        input_bar[0] = 1.0e6 * output_bar[0] + 2.0e23 * inputs[0] * output_bar[1];
+        input_bar[1] = 0.0;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_converged_trial_can_finish_when_the_frozen_merit_starts_at_roundoff() {
+    let mut builder = SystemBuilder::new();
+    let width = NonZeroUsize::new(2).unwrap();
+    let law = CurvedFollower {
+        ports: [
+            PortSpec::signal_in(StableId::new("input").unwrap(), width),
+            PortSpec::signal_out(StableId::new("output").unwrap(), width),
+        ],
+    };
+    let node = builder.add_with_tangent("law", law, [0.0, 1.0e6]).unwrap();
+    let input = builder.port(node, "input").unwrap();
+    let output = builder.port(node, "output").unwrap();
+    builder.signal(output, input).unwrap();
+    let mut system = builder.seal().unwrap();
+    assert!(system.guess(input, &[0.0, 1.0e6]));
+    system.set_config(SolveConfig {
+        max_iterations: 1,
+        ..SolveConfig::default()
+    });
+
+    // The initial x residual is only 1e-9, but its propagated image is 1e-3,
+    // so the ordinary convergence test correctly requires an update. The
+    // full Newton step closes x; y's curvature leaves about 1e-7, inside
+    // the unchanged 1e-12 relative tolerance. A frozen merit of zero must
+    // not backtrack that valid solution until its budget is exhausted.
+    let report = with_cx(|cx| system.step(0.125, cx)).expect("converged Newton trial");
+    let actual = system.last_input(input);
+    let x = 1.0e-9 / (1.0 - 1.0e6);
+    assert!((actual[0] - x).abs() < 1.0e-27, "{actual:?}");
+    assert!((actual[1] - (1.0e6 + 1.0e23 * x * x)).abs() < 1.0e-6);
+    assert_eq!(report.iterations, 1);
+    assert_eq!(system.state::<[f64; 2]>(node).unwrap(), actual);
+    assert_eq!((system.steps(), system.time_s()), (1, 0.125));
+}
+
 #[test]
 fn an_exact_smooth_fixed_point_needs_no_iteration_budget() {
     let (mut system, node, input, output) = exponential_feedback(true, false, 1.0);
@@ -484,4 +619,130 @@ fn an_exact_smooth_fixed_point_needs_no_iteration_budget() {
     assert_eq!(*system.state::<[f64; 2]>(node).unwrap(), [1.0, 0.0]);
     assert_eq!(system.last_input(input), &[0.0]);
     assert_eq!(system.last_output(output), &[0.0]);
+}
+
+/// A C^0 donor-switch coupling resembling mass/enthalpy reversal across zero
+/// flow: coordinate 0 crosses from +0.02 to -0.10, switching coordinate 1's
+/// branch target from 0.0 to 5.0. Strict monotone L_inf merit backtracking
+/// stalls in Zeno halvings at x = 0; the bounded watchdog crosses the kink in
+/// one step and converges to (-0.1, 5.0) while preserving replay determinism.
+struct DonorSwitch {
+    ports: [PortSpec; 2],
+}
+
+impl DonorSwitch {
+    fn new() -> Self {
+        let width = NonZeroUsize::new(2).unwrap();
+        Self {
+            ports: [
+                PortSpec::signal_in(StableId::new("input").unwrap(), width),
+                PortSpec::signal_out(StableId::new("output").unwrap(), width),
+            ],
+        }
+    }
+}
+
+impl Component for DonorSwitch {
+    type State = [f64; 2];
+    type Error = OutsideSupport;
+
+    fn ports(&self) -> &[PortSpec] {
+        &self.ports
+    }
+
+    fn class(&self) -> Class {
+        Class::Smooth
+    }
+
+    fn stored_energy_j(&self, _: &Self::State) -> Result<f64, Self::Error> {
+        Ok(0.0)
+    }
+
+    fn propose(
+        &self,
+        _: &Self::State,
+        _: f64,
+        inputs: &[f64],
+        new: &mut Self::State,
+        outputs: &mut [f64],
+        _: &Cx<'_>,
+    ) -> Result<Proposal, Self::Error> {
+        let x = inputs[0];
+        new.copy_from_slice(inputs);
+        outputs[0] = -0.1;
+        outputs[1] = if x >= 0.0 { 0.0 } else { 5.0 + 0.25 * x };
+        Ok(Proposal::Step(Receipt::lossless(0.0, 0.0)))
+    }
+}
+
+impl PortTangent for DonorSwitch {
+    fn jvp(
+        &self,
+        _: &Self::State,
+        _: f64,
+        inputs: &[f64],
+        direction: &[f64],
+        outputs: &mut [f64],
+        _: &Cx<'_>,
+    ) -> Result<(), Self::Error> {
+        outputs[0] = 0.0;
+        outputs[1] = if inputs[0] >= 0.0 {
+            0.0
+        } else {
+            0.25 * direction[0]
+        };
+        Ok(())
+    }
+
+    fn vjp(
+        &self,
+        _: &Self::State,
+        _: f64,
+        inputs: &[f64],
+        output_bar: &[f64],
+        input_bar: &mut [f64],
+        _: &Cx<'_>,
+    ) -> Result<(), Self::Error> {
+        input_bar[0] = if inputs[0] >= 0.0 {
+            0.0
+        } else {
+            0.25 * output_bar[1]
+        };
+        input_bar[1] = 0.0;
+        Ok(())
+    }
+}
+
+#[test]
+fn bounded_watchdog_crosses_a_c0_donor_switch_and_replays_bitwise() {
+    let mut builder = SystemBuilder::new();
+    let node = builder
+        .add_with_tangent("switch", DonorSwitch::new(), [0.02, 0.0])
+        .unwrap();
+    let input = builder.port(node, "input").unwrap();
+    let output = builder.port(node, "output").unwrap();
+    builder.signal(output, input).unwrap();
+    let mut system = builder.seal().unwrap();
+    assert!(system.guess(input, &[0.02, 0.0]));
+
+    let checkpoint = system.checkpoint().unwrap();
+    let first = with_cx(|cx| system.step(0.125, cx)).expect("watchdog crosses C^0 donor switch");
+    let got_in: Vec<u64> = system.last_input(input).iter().map(|v| v.to_bits()).collect();
+    let got_out: Vec<u64> = system.last_output(output).iter().map(|v| v.to_bits()).collect();
+    let expected_y = 5.0 + 0.25 * (-0.1);
+    assert!((system.last_input(input)[0] - (-0.1)).abs() < 1.0e-12);
+    assert!((system.last_input(input)[1] - expected_y).abs() < 1.0e-12);
+    assert!(first.iterations <= 4, "iterations={}", first.iterations);
+
+    system.restore(&checkpoint).unwrap();
+    let replay = with_cx(|cx| system.step(0.125, cx)).unwrap();
+    assert_eq!(first.iterations, replay.iterations);
+    assert_eq!(
+        system.last_input(input).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        got_in
+    );
+    assert_eq!(
+        system.last_output(output).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        got_out
+    );
 }

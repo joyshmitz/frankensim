@@ -21,10 +21,29 @@
 use fs_airfoil::flat_plate_separated;
 use fs_math::det;
 
+#[cfg(feature = "component")]
+pub mod component;
 pub mod drive;
 pub mod dynamic_inflow;
 pub mod oblique;
+pub mod sections;
+pub mod slipstream;
 pub mod swirl;
+/// Generic coupled rotor/propeller–lifting-surface slipstream solver.
+/// Lifting-surface circulation driven by moving articulated rigid-body link geometry.
+pub mod articulated_aero;
+/// Generic open-loop twin-propeller multi-surface force build-up and trim continuation.
+pub mod open_loop;
+/// Coupled geared/passive/dynamic/unsteady/swirl/wake/drive propeller-airframe propulsion.
+pub mod propulsion;
+/// Generic attached thin-airfoil to separated flat-plate section blend.
+pub mod section_blend;
+/// Swept critical-feature (rotor blade/hub/skid) terrain-strike event localization.
+pub mod swept_events;
+pub mod wing_coupling;
+
+pub use fs_airfoil::Refusal as SectionRefusal;
+pub use sections::{PolarRotorSections, PreparedRotorSections, RotorInput};
 
 /// Station-count cap (refusals at cap AND cap+1).
 pub const MAX_STATIONS: usize = 64;
@@ -246,11 +265,12 @@ fn section_cl_cd(alpha: f64, camber: f64) -> Result<(f64, f64), fs_airfoil::Refu
 /// `station-section-domain` for incidence outside the native section law;
 /// `station-numerical-invalid` for unrepresentable derived arithmetic.
 pub fn bemt_solve(
-    rotor: &Rotor,
+    input: &dyn RotorInput,
     rho_kg_m3: f64,
     v_axial_mps: f64,
     omega_rad_s: f64,
 ) -> Result<BemtSolution, Refusal> {
+    let rotor = input.geometry();
     rotor.admit()?;
     if !rho_kg_m3.is_finite()
         || !(rho_kg_m3 > 0.0)
@@ -266,7 +286,16 @@ pub fn bemt_solve(
         ));
     }
     let r_tip = rotor.radius_m;
-    let r_root = rotor.stations[0].r_over_r * 0.8; // hub cutout fraction
+    let r_root = input
+        .hub_radius_ratio()
+        .unwrap_or(rotor.stations[0].r_over_r * 0.8); // hub cutout fraction
+    if !r_root.is_finite() || r_root < 0.0 || r_root >= rotor.stations[0].r_over_r {
+        return Err(refuse(
+            "operating-point-invalid",
+            format!("invalid hub_radius_ratio {r_root}"),
+            "supply a finite hub_radius_ratio in [0, first_station.r_over_r)",
+        ));
+    }
     let mut thrust = 0.0;
     let mut torque = 0.0;
     let mut induced_power = 0.0;
@@ -277,7 +306,7 @@ pub fn bemt_solve(
         let r = st.r_over_r * r_tip;
         let u_tan = omega_rad_s * r;
         let problem = StationProblem {
-            rotor,
+            rotor: input,
             station: st,
             index: si,
             rho: rho_kg_m3,
@@ -287,7 +316,16 @@ pub fn bemt_solve(
             root_radius: r_root * r_tip,
         };
         let (accepted, iters) = problem.solve(w_warm)?;
-        let dr = rotor.station_width_m(si);
+        let dr = if si == 0 {
+            let high = if rotor.stations.len() == 1 {
+                1.0
+            } else {
+                (rotor.stations[0].r_over_r + rotor.stations[1].r_over_r) / 2.0
+            };
+            (high - r_root) * r_tip
+        } else {
+            rotor.station_width_m(si)
+        };
         let dthrust = accepted.thrust * dr;
         thrust += dthrust;
         let dtorque = accepted.torque * dr;
@@ -352,7 +390,7 @@ pub fn bemt_solve(
 /// One original blade-element/momentum equation. The force law and Prandtl
 /// factors are identical for Picard, local probes and the accepted receipt.
 struct StationProblem<'a> {
-    rotor: &'a Rotor,
+    rotor: &'a dyn RotorInput,
     station: &'a BladeStation,
     index: usize,
     rho: f64,
@@ -426,21 +464,47 @@ impl StationProblem<'_> {
             return Err(self.refusal("station-wake-domain", "trial induction reverses the normal far wake",
                 "supply a normal axial-throughflow state; reversed-flow wake closures are not implemented"));
         }
-        let phi = det::atan2(u_ax, self.tangential);
+        // At exact local rest dynamic pressure is zero and incidence is undefined.
+        // Do not ask a Reynolds-dependent section law to evaluate Re = 0. Stored
+        // wake still loads stationary blades whenever `u_ax` is nonzero.
+        if u_ax == 0.0 && self.tangential == 0.0 {
+            return Ok(BladeLoads {
+                alpha: 0.0,
+                sin_phi: 0.0,
+                thrust: 0.0,
+                torque: 0.0,
+                profile_drag: 0.0,
+            });
+        }
+        let (phi, sin_phi, cos_phi) = if self.tangential == 0.0 && u_ax > 0.0 {
+            // Exact axial-only limit (stopped rotor, Omega == 0, U_ax > 0): avoids the
+            // ~6.1e-17 IEEE truncation residual in cos(FRAC_PI_2) so zero-drag blades
+            // give exact zero axial force and symmetric zero-pitch blades exact zero torque.
+            (core::f64::consts::FRAC_PI_2, 1.0, 0.0)
+        } else {
+            let phi = det::atan2(u_ax, self.tangential);
+            (phi, det::sin(phi), det::cos(phi))
+        };
         let alpha = self.station.beta_rad - phi;
-        let (cl, cd) = section_cl_cd(alpha, self.rotor.camber_ratio).map_err(|source| {
-            self.refusal(
-                "station-section-domain",
-                &source.message,
-                "supply a normalized incidence within the native fs-airfoil section domain",
-            )
-        })?;
         let ua2 = u_ax * u_ax;
         let ut2 = self.tangential * self.tangential;
         let u2 = ua2 + ut2;
+        let (cl, cd) = self.rotor.section_cl_cd(self.index, alpha, self.rho, det::sqrt(u2)).map_err(|source| {
+            self.refusal(
+                "station-section-domain",
+                &source.message,
+                "supply an incidence and local Reynolds number within the selected propeller section domain",
+            )
+        })?;
+        if !cl.is_finite() || !cd.is_finite() || cd < 0.0 {
+            return Err(self.refusal(
+                "station-section-domain",
+                "section lift must be finite and profile drag finite and nonnegative",
+                "provide a physically admissible propeller section law",
+            ));
+        }
         let q = 0.5 * self.rho * u2;
-        let (sin_phi, cos_phi) = (det::sin(phi), det::cos(phi));
-        let b = f64::from(self.rotor.n_blades);
+        let b = f64::from(self.rotor.geometry().n_blades);
         let lift_ax = cl * cos_phi;
         let drag_ax = cd * sin_phi;
         let thrust = q * self.station.chord_m * (lift_ax - drag_ax) * b;
@@ -474,9 +538,10 @@ impl StationProblem<'_> {
             torque,
             profile_drag,
         } = self.blade_loads(w)?;
-        let b = f64::from(self.rotor.n_blades);
+        let b = f64::from(self.rotor.geometry().n_blades);
         let f_tip = if sin_phi.abs() > 1e-9 {
-            let ft = b / 2.0 * (self.rotor.radius_m - self.radius) / (self.radius * sin_phi.abs());
+            let ft = b / 2.0 * (self.rotor.geometry().radius_m - self.radius)
+                / (self.radius * sin_phi.abs());
             2.0 / core::f64::consts::PI * det::acos(det::exp(-ft))
         } else {
             1.0

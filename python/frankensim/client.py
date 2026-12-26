@@ -7,6 +7,7 @@ with ADPT-2026-07.
 """
 
 from __future__ import annotations
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,8 @@ from .exceptions import (
     CancellationError,
 )
 from .models import (
+    AssemblyExplanation,
+    AssemblyStage,
     Diagnostic,
     EngineeringReport,
     EvidenceColor,
@@ -36,9 +39,11 @@ from .models import (
     SolveOutcome,
     SolveStageReceipt,
     StudyOutcome,
+    SystemOutcome,
     ValidationFinding,
     ValidationResult,
 )
+from .study_report import StudyReport
 
 
 class FrankenSimClient:
@@ -82,8 +87,6 @@ class FrankenSimClient:
             for cand in [
                 parent / "target" / "release" / "frankensim",
                 parent / "target" / "debug" / "frankensim",
-                Path("/Volumes/USB_NVME/cargo-target/release/frankensim"),
-                Path("/Volumes/USB_NVME/cargo-target/debug/frankensim"),
             ]:
                 if cand.is_file() and os.access(cand, os.X_OK):
                     return str(cand.resolve())
@@ -116,12 +119,12 @@ class FrankenSimClient:
             )
         except subprocess.TimeoutExpired as exc:
             # A client-side wall-clock kill is NOT the engine's honest exit-6
-            # budget stop (no durable prefix exists); conflating them would
-            # make callers resume from receipts that were never written.
+            # budget stop. Prior stages may be durable, but this invocation
+            # supplies no validated terminal outcome or resume pointer.
             raise FrankenSimTimeoutError(
                 f"Client timeout killed execution after {timeout}s: {' '.join(cmd)}"
             ) from exc
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, PermissionError) as exc:
             raise InputError(
                 f"Could not find or invoke executable at `{self.binary_path}`. "
                 "Ensure frankensim is built or set FRANKENSIM_BIN."
@@ -138,8 +141,11 @@ class FrankenSimClient:
                 continue
             try:
                 data = json.loads(line)
-                if isinstance(data, dict) and data.get("schema") == "frankensim.cli.diagnostic.v1":
-                    diagnostics.append(Diagnostic.from_dict(data))
+                if isinstance(data, dict):
+                    if data.get("schema") == "frankensim.cli.diagnostic.v1":
+                        diagnostics.append(Diagnostic.from_dict(data))
+                    elif data.get("schema") == "frankensim.system.diagnostic.v0":
+                        diagnostics.append(Diagnostic.from_dict({**data, "command": "system"}))
             except json.JSONDecodeError:
                 pass
 
@@ -309,7 +315,11 @@ class FrankenSimClient:
         strict: bool = True,
         timeout_s: Optional[float] = None,
     ) -> SolveOutcome:
-        """Execute solve orchestration for a project and durable ledger."""
+        """Solve a project, retaining its source and admitted cards in the ledger.
+
+        Native failures carry their outcome on the typed exception as
+        solve_outcome in strict mode, including an honest budget-stop prefix.
+        """
         args = ["solve", str(project_path), str(ledger_path)]
         if materials:
             for mat in materials:
@@ -318,21 +328,49 @@ class FrankenSimClient:
             for iface in interfaces:
                 args.extend(["--interfaces", str(iface)])
 
+        return self._execute_solve(args, str(project_path), strict, timeout_s)
+
+    def resume_solve(
+        self,
+        run_id: str,
+        ledger_path: Union[str, Path],
+        *,
+        strict: bool = True,
+        timeout_s: Optional[float] = None,
+    ) -> SolveOutcome:
+        """Resume a retained solve using its original source, cards and budgets.
+
+        Prior consumption is recharged; an exhausted budget can refuse resume.
+        Raising project budgets requires a fresh solve with a new run identity.
+        """
+        return self._execute_solve(
+            ["solve", "--resume", run_id, str(ledger_path)], run_id, strict, timeout_s
+        )
+
+    def _execute_solve(
+        self, args: List[str], subject: str, strict: bool, timeout_s: Optional[float]
+    ) -> SolveOutcome:
         exit_code, data, diagnostics, _, stderr_raw = self._execute(args, timeout_s=timeout_s)
 
         result = SolveOutcome(
             status=data.get("status", "unknown"),
             command="solve",
-            subject=data.get("subject", str(project_path)),
+            subject=data.get("subject", subject),
             run_id=data.get("run", ""),
-            stages_completed=int(data.get("stages_completed", 0)),
+            stages_completed=data.get("stages_completed"),
             run_receipt=data.get("run_receipt"),
             exit_code=exit_code,
             diagnostics=diagnostics,
+            stage=data.get("stage"),
+            dependency=data.get("dependency"),
         )
 
         if strict and exit_code != ExitCode.SUCCESS:
-            self._raise_for_exit_code(exit_code, diagnostics, stderr_raw)
+            try:
+                self._raise_for_exit_code(exit_code, diagnostics, stderr_raw or result.status)
+            except FrankenSimError as exc:
+                exc.solve_outcome = result
+                raise
 
         return result
 
@@ -345,7 +383,7 @@ class FrankenSimClient:
         strict: bool = True,
         timeout_s: Optional[float] = None,
     ) -> StudyOutcome:
-        """Run a declared thermal, elasticity or uncertainty study.
+        """Run a declared assembly, thermal, elasticity or uncertainty study.
 
         budget limits native work for this invocation. A retained partial
         run carries its ledger pointer and producer receipt in the returned
@@ -375,12 +413,32 @@ class FrankenSimClient:
         if budget is not None:
             args.extend(["--budget", str(budget)])
         exit_code, data, diagnostics, _, stderr = self._execute(args, timeout_s=timeout_s)
+        raw_run = data.get("run_id")
+        if not isinstance(raw_run, str) or not raw_run:
+            raw_run = data.get("run")
+        run_id = raw_run if isinstance(raw_run, str) and raw_run else None
+        raw_driver = data.get("driver")
+        driver = raw_driver if isinstance(raw_driver, str) and raw_driver else None
+        raw_study_status = data.get("study_status")
+        study_status = (
+            raw_study_status
+            if isinstance(raw_study_status, str) and raw_study_status
+            else None
+        )
+        raw_status = data.get("status", "unknown")
+        status = (
+            study_status
+            if raw_status == "ok" and study_status is not None
+            else raw_status
+        )
         result = StudyOutcome(
-            status=data.get("status", "unknown"),
-            run_id=data.get("run_id"),
+            status=status,
+            run_id=run_id,
             receipt=data.get("receipt"),
             exit_code=exit_code,
             diagnostics=diagnostics,
+            driver=driver,
+            study_status=study_status,
         )
         if strict and exit_code != ExitCode.SUCCESS:
             try:
@@ -390,6 +448,46 @@ class FrankenSimClient:
                 raise
         return result
 
+    def report_study(
+        self,
+        run_id: str,
+        ledger_path: Union[str, Path],
+        *,
+        strict: bool = True,
+        timeout_s: Optional[float] = None,
+    ) -> StudyReport:
+        """Export a retained study's native result and selected design artifacts.
+
+        Successful export does not imply a completed study: inspect
+        study_status, raw["termination"] or raw["stop"] and the native no_claim.
+        Budget-stopped incumbents and unfinished operating-case candidates
+        retain their producer meaning. This does not run an optimizer.
+        """
+        exit_code, data, diagnostics, _, stderr = self._execute(
+            ["report", run_id, str(ledger_path)], timeout_s=timeout_s
+        )
+        if exit_code != ExitCode.SUCCESS:
+            if strict:
+                self._raise_for_exit_code(exit_code, diagnostics, stderr)
+            return StudyReport(
+                run_id=run_id, export=data, exit_code=exit_code, diagnostics=diagnostics,
+            )
+        if data.get("run") != run_id:
+            raise InputError("Study report export does not match requested run", diagnostics)
+        json_path = data.get("report_json")
+        if not isinstance(json_path, str) or not json_path:
+            raise InputError("Study report export did not name its JSON summary", diagnostics)
+        result = StudyReport.from_json_file(json_path)
+        if data.get("study_status") != result.study_status:
+            raise InputError("Study report status does not match its export receipt", diagnostics)
+        return replace(
+            result, run_id=run_id, html_path=data.get("report_html"),
+            selected_project_path=data.get("selected_project"),
+            design_path=data.get("design"), iterations_path=data.get("iterations"),
+            field_vtu_path=data.get("field_vtu"), export=data,
+            exit_code=exit_code, diagnostics=diagnostics,
+        )
+
     def report(
         self,
         run_id: str,
@@ -397,28 +495,52 @@ class FrankenSimClient:
         strict: bool = True,
         timeout_s: Optional[float] = None,
     ) -> EngineeringReport:
-        """Generate deterministic HTML engineering report and JSON twin."""
+        """Export a retained report and read its QoIs, decisions and uncertainty budgets.
+
+        Successful exports must have a readable JSON twin for the requested
+        run. strict=False preserves native failures as empty report outcomes;
+        it does not turn an unreadable successful export into an empty result.
+        """
         args = ["report", run_id]
         if ledger_path is not None:
             args.append(str(ledger_path))
 
         exit_code, data, diagnostics, _, stderr_raw = self._execute(args, timeout_s=timeout_s)
 
+        if strict and exit_code != ExitCode.SUCCESS:
+            self._raise_for_exit_code(exit_code, diagnostics, stderr_raw)
+
         html_file = data.get("report_html", "")
         json_file = data.get("report_json", "")
-        # The verb's result names the files; the project name lives in the
-        # exported JSON twin, which is the retained report itself.
-        project_name = ""
-        if json_file:
-            try:
-                with open(json_file, encoding="utf-8") as twin:
-                    project_name = json.load(twin).get("project_name", "")
-            except (OSError, ValueError):
-                project_name = ""
+        if exit_code == ExitCode.SUCCESS:
+            if not json_file:
+                raise InputError("Successful report export did not name its JSON twin")
+            retained = EngineeringReport.from_json_file(json_file)
+            if retained.raw.get("schema") == "frankensim.report.engineering.v1":
+                if retained.run_id != run_id:
+                    raise InputError(
+                        f"Report run {retained.run_id!r} does not match requested run {run_id!r}"
+                    )
+            else:
+                system = retained.raw.get("schema") == "frankensim.cli.system-report.v1"
+                if data.get("run") != run_id or not run_id.startswith("system-" if system else "study-"):
+                    raise InputError("Report export does not match the requested run kind or identity")
+                if not system and data.get("study_status") != retained.raw.get("status"):
+                    raise InputError("Study report status does not match its export receipt")
+            return replace(
+                retained,
+                run_id=run_id,
+                content_hash=data.get("content_hash", ""),
+                html_path=html_file,
+                field_vtu_path=data.get("field_vtu", ""),
+                verdict=data.get("verdict", ""),
+                exit_code=exit_code,
+                diagnostics=diagnostics,
+            )
 
-        result = EngineeringReport(
+        return EngineeringReport(
             run_id=run_id,
-            project_name=project_name,
+            project_name="",
             content_hash=data.get("content_hash", ""),
             html_path=html_file,
             json_path=json_file,
@@ -427,11 +549,6 @@ class FrankenSimClient:
             exit_code=exit_code,
             diagnostics=diagnostics,
         )
-
-        if strict and exit_code != ExitCode.SUCCESS:
-            self._raise_for_exit_code(exit_code, diagnostics, stderr_raw)
-
-        return result
 
     def package(
         self,
@@ -472,8 +589,10 @@ class FrankenSimClient:
         interfaces: Optional[List[Union[str, Path]]] = None,
         strict: bool = True,
         timeout_s: Optional[float] = None,
+        *,
+        analysis: Optional[str] = None,
     ) -> RunOutcome:
-        """Execute the one-command convenience run workflow."""
+        """Run a project or assembly. Assemblies accept transient, stationary, modal or harmonic analysis."""
         args = ["run", str(project_path), str(ledger_path)]
         if materials:
             for mat in materials:
@@ -482,11 +601,68 @@ class FrankenSimClient:
             for iface in interfaces:
                 args.extend(["--interfaces", str(iface)])
 
+        if analysis is not None:
+            args.extend(["--analysis", analysis])
+        return self._execute_run(args, str(project_path), strict, timeout_s)
+
+    def run_system(
+        self,
+        scene_path: Union[str, Path],
+        *,
+        until_s: Optional[float] = None,
+        whole_steps: bool = False,
+        checkpoint: Optional[Union[str, Path]] = None,
+        resume: Optional[Union[str, Path]] = None,
+        resume_root: Optional[str] = None,
+        strict: bool = True,
+        timeout_s: Optional[float] = None,
+    ) -> SystemOutcome:
+        """Step a composition-kernel JSON scene and read its native state and balance ledgers.
+
+        Set until_s to an absolute simulation time. With whole_steps, the runner
+        stops at the first accepted step ending at or after that time. To resume,
+        supply the saved checkpoint file and its independently retained resume_root.
+        """
+        args = ["system", str(scene_path)]
+        if until_s is not None:
+            args.extend(["--until", str(until_s)])
+        if whole_steps:
+            args.append("--whole-steps")
+        if checkpoint is not None:
+            args.extend(["--checkpoint", str(checkpoint)])
+        if resume is not None:
+            args.extend(["--resume", str(resume)])
+        if resume_root is not None:
+            args.extend(["--resume-root", resume_root])
+        exit_code, data, diagnostics, _, stderr = self._execute(args, timeout_s=timeout_s)
+        if strict and exit_code != ExitCode.SUCCESS:
+            self._raise_for_exit_code(exit_code, diagnostics, stderr)
+        if exit_code == ExitCode.SUCCESS and data.get("schema") != "frankensim.system.result.v0":
+            raise InputError("The system command returned no recognized scene result.")
+        return SystemOutcome(report=data if exit_code == ExitCode.SUCCESS else None,
+                             exit_code=exit_code, diagnostics=diagnostics)
+
+    def resume_assembly(
+        self,
+        run_id: str,
+        ledger_path: Union[str, Path],
+        *,
+        strict: bool = True,
+        timeout_s: Optional[float] = None,
+    ) -> RunOutcome:
+        """Resume a retained assembly run with its original source, packs and analysis."""
+        return self._execute_run(
+            ["run", "--resume", run_id, str(ledger_path)], run_id, strict, timeout_s
+        )
+
+    def _execute_run(
+        self, args: List[str], subject: str, strict: bool, timeout_s: Optional[float]
+    ) -> RunOutcome:
         exit_code, data, diagnostics, _, stderr_raw = self._execute(args, timeout_s=timeout_s)
         result = RunOutcome(
             status=data.get("status", "unknown"),
             command=data.get("command", "run"),
-            subject=data.get("subject", str(project_path)),
+            subject=data.get("subject", subject),
             run_id=data.get("run", ""),
             # Empty means the engine minted no artifact (e.g. an unavailable
             # stage under strict=False): never fabricate success-shaped paths.
@@ -494,14 +670,60 @@ class FrankenSimClient:
             package_file=data.get("package", ""),
             verdict=data.get("verdict", ""),
             stage=data.get("stage"),
+            kind=data.get("kind"),
+            analysis=data.get("analysis"),
+            stages_completed=data.get("stages_completed"),
+            plan_hash=data.get("plan_hash"),
+            report_content_hash=data.get("report_content_hash"),
+            package_root=data.get("package_root"),
+            checker=data.get("checker"),
             exit_code=exit_code,
             diagnostics=diagnostics,
         )
 
         if strict and exit_code != ExitCode.SUCCESS:
-            self._raise_for_exit_code(exit_code, diagnostics, stderr_raw)
+            try:
+                self._raise_for_exit_code(exit_code, diagnostics, stderr_raw or result.status)
+            except FrankenSimError as exc:
+                exc.run_outcome = result
+                raise
 
         return result
+
+    def explain_assembly(
+        self,
+        run_id: str,
+        ledger_path: Union[str, Path],
+        *,
+        strict: bool = True,
+        timeout_s: Optional[float] = None,
+    ) -> AssemblyExplanation:
+        """Read the retained probe series, conservation ledger, QoI budget and stage receipts."""
+        exit_code, data, diagnostics, _, stderr = self._execute(
+            ["explain", run_id, str(ledger_path)], timeout_s=timeout_s
+        )
+        if strict and exit_code != ExitCode.SUCCESS:
+            self._raise_for_exit_code(exit_code, diagnostics, stderr)
+        if exit_code == ExitCode.SUCCESS and data.get("run") != run_id:
+            raise InputError("Assembly explanation does not match requested run", diagnostics)
+        return AssemblyExplanation(
+            status=data.get("status", "unknown"),
+            run_id=data.get("run"),
+            stages_completed=data.get("stages_completed"),
+            plan_hash=data.get("plan_hash"),
+            lowering_receipt=data.get("lowering_receipt"),
+            execution_plan=data.get("execution_plan"),
+            causalization_audit=data.get("causalization_audit"),
+            window_ledger=data.get("window_ledger"),
+            probe_series=data.get("probe_series"),
+            qoi_budget=data.get("qoi_budget"),
+            stages=[
+                AssemblyStage(stage=row["stage"], op_id=row["op_id"], receipt=row["receipt"])
+                for row in data.get("stages", [])
+            ],
+            exit_code=exit_code,
+            diagnostics=diagnostics,
+        )
 
     def compare(
         self,
@@ -511,8 +733,14 @@ class FrankenSimClient:
         strict: bool = True,
         timeout_s: Optional[float] = None,
     ) -> CompareResult:
-        """Semantically compare two retained simulation runs or packages."""
-        from .models import CompareResult, QoiDiffItem
+        """Compare retained project runs or composition-kernel system-* runs.
+
+        Project results expose QoIs, requirement decisions, budgets, materials
+        and stage changes. System results expose states and conservation totals.
+        Missing values and undefined deltas remain None, including relative
+        changes from zero and affine temperatures. No physics is replayed here.
+        """
+        from .models import CompareResult, QoiDiffItem, SystemDiffItem
 
         args = ["compare", left_run, right_run]
         if ledger_path is not None:
@@ -520,43 +748,70 @@ class FrankenSimClient:
 
         exit_code, data, diagnostics, _, stderr_raw = self._execute(args, timeout_s=timeout_s)
 
+        if strict and exit_code != ExitCode.SUCCESS:
+            self._raise_for_exit_code(exit_code, diagnostics, stderr_raw)
+
         qoi_diffs = []
         for q in data.get("qoi_diffs", []):
             qoi_diffs.append(
                 QoiDiffItem(
                     name=q.get("name", ""),
-                    unit_left=q.get("unit_left", ""),
-                    unit_right=q.get("unit_right", ""),
-                    nominal_left=float(q.get("nominal_left", 0.0)),
-                    nominal_right=float(q.get("nominal_right", 0.0)),
-                    delta=float(q.get("delta", 0.0)),
-                    rel_delta=float(q.get("rel_delta", 0.0)),
-                    color_left=q.get("color_left", "unspecified"),
-                    color_right=q.get("color_right", "unspecified"),
+                    unit_left=q.get("unit_left"),
+                    unit_right=q.get("unit_right"),
+                    nominal_left=q.get("nominal_left"),
+                    nominal_right=q.get("nominal_right"),
+                    delta=q.get("delta"),
+                    rel_delta=q.get("rel_delta"),
+                    color_left=q.get("color_left"),
+                    color_right=q.get("color_right"),
                     color_evolution=q.get("color_evolution", "same"),
                     classification=q.get("classification", "same"),
+                    delta_unit=q.get("delta_unit"),
+                    comparison_reason=q.get("comparison_reason"),
+                    identity_same=q.get("identity_same"),
                 )
             )
 
-        result = CompareResult(
+        def system_rows(key: str) -> List[SystemDiffItem]:
+            return [SystemDiffItem(
+                name=row["name"], left=row.get("left"), right=row.get("right"),
+                delta=row.get("delta"), rel_delta=row.get("rel_delta"),
+                classification=row["classification"],
+            ) for row in data.get(key, [])]
+
+        return CompareResult(
             status=data.get("status", "unknown"),
             command="compare",
             left_run=data.get("left_run", left_run),
             right_run=data.get("right_run", right_run),
             summary=data.get("summary", ""),
-            qoi_count=int(data.get("qoi_count", len(qoi_diffs))),
+            qoi_count=data.get("qoi_count"),
             qoi_diffs=qoi_diffs,
-            changed=bool(data.get("changed", False)),
-            project_hash_left=data.get("project_hash_left", ""),
-            project_hash_right=data.get("project_hash_right", ""),
-            same_project=bool(data.get("same_project", True)),
+            changed=data.get("changed"),
+            project_hash_left=data.get("project_hash_left"),
+            project_hash_right=data.get("project_hash_right"),
+            same_project=data.get("same_project"),
             authority=data.get("authority", "none"),
             no_claim=data.get("no_claim", ""),
             exit_code=exit_code,
             diagnostics=diagnostics,
+            verification=data.get("verification"),
+            requirements=data.get("requirements", []),
+            budget_terms=data.get("budget_terms", []),
+            materials=data.get("materials", {}),
+            stages=data.get("stages", []),
+            evidence_regime=data.get("evidence_regime", {}),
+            solver_path=data.get("solver_path", {}),
+            warnings_and_no_claims=data.get("warnings_and_no_claims", {}),
+            next_actions=data.get("next_actions", []),
+            driver=data.get("driver"),
+            scene_hash_left=data.get("scene_hash_left"),
+            scene_hash_right=data.get("scene_hash_right"),
+            same_scene=data.get("same_scene"),
+            steps_left=data.get("steps_left"),
+            steps_right=data.get("steps_right"),
+            states=system_rows("states"),
+            totals=system_rows("totals"),
+            receipt=data,
+            raw=data,
         )
-
-        if strict and exit_code != ExitCode.SUCCESS:
-            self._raise_for_exit_code(exit_code, diagnostics, stderr_raw)
-
-        return result

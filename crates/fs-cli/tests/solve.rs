@@ -573,6 +573,7 @@ fn project_for_receipt(seed_root: u64, source_hash: u64, parser_version: &str) -
             kind: "scalar".to_string(),
             region: None,
         }]),
+        scenario_assembly: None,
     }
 }
 
@@ -805,7 +806,11 @@ fn import_multi_region_contact(ledger: &Ledger, spec: &ProjectSpec) {
 fn decode(spec: &ProjectSpec) -> DecodedProject {
     let source = print_sexpr(spec).expect("fixture renders canonically");
     let decoded = fs_project::parse_sexpr(&source).expect("fixture re-parses strictly");
-    assert!(decoded.findings().is_empty(), "fixture validates cleanly");
+    assert!(
+        decoded.findings().is_empty(),
+        "fixture validates cleanly: {:?}",
+        decoded.findings()
+    );
     decoded
 }
 
@@ -1140,7 +1145,7 @@ fn solve_publication_counts(ledger: &Ledger) -> SolvePublicationCounts {
 #[test]
 fn g0_run_identity_is_deterministic_and_input_sensitive() {
     assert_eq!(
-        SOLVE_DRIVER_VERSION, 133,
+        SOLVE_DRIVER_VERSION, 138,
         "authority-semantic changes must deliberately advance this identity-bearing version"
     );
 
@@ -4196,6 +4201,10 @@ fn g1_contact_adaptive_refines_and_retains_the_last_probed_contact_field() {
     let mut spec = contact_refinement_project("adaptive");
     spec.budgets.as_mut().unwrap().accuracy_rel = 1e-10;
     spec.budgets.as_mut().unwrap().memory_bytes = 64 * 1024 * 1024;
+    // The adaptive deadline is real elapsed time, not benign_clock(). Five
+    // solved meshes took about two minutes in an unoptimized test build, past
+    // the fixture's 60 s; refusal at the deadline has its own unit test.
+    spec.budgets.as_mut().unwrap().solve_time.value = 600.0;
     // Admit the enriched operator's verified inverse as well as its mesh;
     // the separate low-memory test covers refusal and retained-field behavior.
     let receipt = contact_refinement_receipt(&spec, &contact_cards());
@@ -4806,6 +4815,47 @@ fn rebind_to(spec: &mut ProjectSpec, cards: &CardPackSet) {
     let binding = &mut spec.materials.as_mut().expect("materials")[0];
     binding.card = pack.card().to_hex();
     binding.state = pack.identity().to_string();
+}
+
+/// Project validation requires every natural-convection ambient and airflow
+/// inlet to lie inside the envelope's ambient range. Widen that range about its
+/// midpoint, in whole kelvins with at least 1 K to spare, until it covers every
+/// one this spec declares, so finite-difference probes of them stay inside too.
+/// Call it after `radiation_product::declare`, which pins the range to 293.15 K.
+/// The midpoint (the flow network's air density, the steady initial guess) does
+/// not move.
+fn cover_declared_ambients(spec: &mut ProjectSpec) {
+    let setup = spec.cooling.as_ref().unwrap().conduction.as_ref().unwrap();
+    let reservoirs: Vec<f64> = setup
+        .boundaries
+        .iter()
+        .filter_map(|boundary| match &boundary.condition {
+            ThermalBoundaryCondition::NaturalConvection {
+                ambient_temperature: t,
+                ..
+            }
+            | ThermalBoundaryCondition::AirflowConvection {
+                inlet_temperature: t,
+                ..
+            } => Some(t.value),
+            _ => None,
+        })
+        .collect();
+    let envelope = spec.envelope.as_mut().unwrap();
+    // The same expression the solver uses for density and the initial guess.
+    let middle = (envelope.ambient_lo.value + envelope.ambient_hi.value) / 2.0;
+    let reach = reservoirs
+        .iter()
+        .chain([envelope.ambient_lo.value, envelope.ambient_hi.value].iter())
+        .map(|temperature| (temperature - middle).abs())
+        .fold(0.0_f64, f64::max);
+    let half = (reach + 1.0).ceil();
+    envelope.ambient_lo.value = middle - half;
+    envelope.ambient_hi.value = middle + half;
+    assert_eq!(
+        ((envelope.ambient_lo.value + envelope.ambient_hi.value) / 2.0).to_bits(),
+        middle.to_bits()
+    );
 }
 
 /// Run the conjugate fixture to completion with the given cards and return
@@ -5542,10 +5592,13 @@ fn g1_ladder_fidelity_refines_three_rungs_and_measures_the_discretization_term()
 
 #[test]
 fn g1_maximum_goal_corrects_a_loose_physical_solve_before_publication() {
-    let bytes = tetra_stl();
+    // A sparse mesh, not tetra_stl(): one tetrahedron gives a dense 4x4
+    // system whose ILU(0) is its exact LU, so one PCG step solves it to
+    // roundoff and no residual rule is loose there. On this cube's mesh the
+    // loose rule (Krylov tolerance tolerance_rel * 1e-2) accepts a field
+    // whose regional maximum is still too inaccurate for the requested QoI.
+    let bytes = std::fs::read(format!("{REFERENCE_DATA}/multi-region-cold-body.stl")).unwrap();
     let mut spec = conduction_fixture_project(7, &bytes);
-    // The uniform initial field can satisfy this loose residual rule while
-    // its regional maximum is still too inaccurate for the requested QoI.
     spec.solver.as_mut().unwrap().tolerance_rel = 0.1;
     spec.budgets.as_mut().unwrap().accuracy_rel = 1e-5;
     let decoded = decode(&spec);
@@ -5580,9 +5633,12 @@ fn g1_maximum_goal_corrects_a_loose_physical_solve_before_publication() {
 #[test]
 fn g1_adaptive_balances_both_solver_errors_against_the_current_discretization_term() {
     let mut spec = contact_refinement_project("adaptive");
-    // The starting physical tolerance leaves room for the measured comparison
-    // to demand extra algebraic work on this nontrivial contact system.
-    spec.solver.as_mut().unwrap().tolerance_rel = 0.1;
+    // The starting physical tolerance must leave room for the measured
+    // comparison to demand extra algebraic work on this contact system.
+    // Adaptive fidelity tightens the declared value before solving (nonlinear
+    // stop 5e-3 and Krylov 1e-3 of it), so 0.1 already met the one-tenth
+    // discretization allowance with no correction round; 10 does not.
+    spec.solver.as_mut().unwrap().tolerance_rel = 10.0;
     spec.budgets.as_mut().unwrap().accuracy_rel = 0.75;
     let decoded = decode(&spec);
     let ledger = Ledger::open(":memory:").unwrap();

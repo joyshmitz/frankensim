@@ -36,13 +36,22 @@ pub mod plate;
 pub mod ladder;
 mod scattering;
 pub mod player_tract;
+
+/// Bit semantics of the same-sample reed and acoustic scattering junction.
+pub const REED_JUNCTION_BIT_SEMANTICS_VERSION: u32 = 1;
+
+pub use fs_ports::voice::{
+    Control, ControlDimension, ControlSpec, ControlTarget, GestureValue, Voice, VoiceEnergyLedger,
+};
 pub use plate::{CompactPlateVoice, PlateVoiceConfig};
+use fs_qty::{Force, Pressure, Velocity};
 use schedule::force::coupled::{ModalCouplingError, render::{CoupledModalVoice, contact::ContactModalVoice}};
 use schedule::force::coupled::render::contact::multiple::MultiContactModalVoice;
 use schedule::force::coupled::render::friction::FrictionModalVoice;
 use schedule::force::coupled::contact::friction::{FrictionDrive, ModalFrictionError};
 
 use crate::acoustic_realize::AcousticRealizeError;
+#[cfg(feature = "resolved-spatial")]
 use crate::bowed_string::runtime::schedule::{BowedScheduleError, ScheduledBowedRenderer};
 use crate::modal_acoustic_time::{
     ModalAcousticTimeError, ModalAcousticTimeModel, ModalAcousticWorkspace,
@@ -268,12 +277,32 @@ pub struct ReedObserverParts {
     pub radiated_pa: f64,
 }
 
+pub(crate) struct ReedSourceSample {
+    p_blow: f64,
+    p_series: f64,
+    p_m: f64,
+}
+
+pub(crate) struct BorePreview {
+    boundary: fs_vfit::scattering::ScatteringResponse,
+    shunt_incoming: f64,
+}
+
+pub(crate) struct ReedJunctionSample {
+    p_plus: f64,
+    p_m: f64,
+    u_body: f64,
+    tract_step: Option<player_tract::TractStep>,
+    shunt_incoming: f64,
+}
+
 /// One reed-on-a-characteristic-line voice: the `realize_reed_bore`
 /// physics, restructured so a caller can advance it block by block. The
 /// one-shot realizer is now a thin wrapper over this type, so the two
 /// paths cannot drift.
 pub struct ReedBoreVoice {
     line: fs_vfit::discretize::DelayedFilter,
+    graph: Option<Box<crate::port_graph::ReedBoreGraph>>,
     line_realization: crate::driving_point::LineRealization,
     molecular_driving_point: Option<Box<crate::driving_point::molecular::MolecularDrivingPoint>>,
     register_shunt: Option<crate::driving_point::regional::outlet::RegisterHoleShunt>,
@@ -470,6 +499,44 @@ impl ReedBoreVoice {
             })
     }
 
+    /// Build a regional reed with the configured nonlinear tone-hole shunts.
+    /// Their feedback and the primary bore use the same bell termination,
+    /// inlet state, sampling grid, and priming wave.
+    ///
+    /// # Errors
+    /// Refuses invalid regional line, material-wall or shunt realizations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_regional_shunts(
+        regional: &crate::driving_point::regional::RegionalDuct,
+        reed: BeatingReed,
+        termination: Termination,
+        plates: PlateBank,
+        listener_m: f64,
+        sample_rate_hz: u32,
+        line_samples: usize,
+        wall: fs_duct::WallModel<'_>,
+    ) -> Result<Self, AcousticRealizeError> {
+        use crate::driving_point::regional::outlet::OutletError;
+
+        regional.admit_register_hole_wall_band(wall, termination)
+            .map_err(crate::acoustic_realize::map_drive)?;
+        let mut voice = Self::new_with_regional_wall(
+            regional, reed, termination, plates, listener_m, sample_rate_hz, line_samples, wall,
+        )?;
+        let grid = voice.line.history().len();
+        let single = regional.register_hole_shunt_line_for(sample_rate_hz, grid, wall, termination)
+            .map_err(AcousticRealizeError::DuctObserver)?;
+        if let Some(mut shunt) = regional
+            .select_register_hole_shunt_for(single, sample_rate_hz, grid, wall, termination)
+            .map_err(AcousticRealizeError::DuctObserver)?
+        {
+            shunt.prime(voice.p_plus_prev)
+                .map_err(|error| AcousticRealizeError::DuctObserver(OutletError::Transfer(error)))?;
+            voice.set_register_shunt(shunt);
+        }
+        Ok(voice)
+    }
+
     /// Render the same reed mechanics against a prescribed continuous
     /// temperature/composition field. Local NASA-9 and material transport
     /// evaluations feed the existing regional characteristic line; the exact
@@ -626,7 +693,7 @@ impl ReedBoreVoice {
         self.molecular_driving_point.as_deref()
     }
 
-    fn with_line(
+    pub(crate) fn with_line(
         physics: &Duct,
         gas: &GasState,
         reed: BeatingReed,
@@ -717,6 +784,7 @@ impl ReedBoreVoice {
             })?;
         Ok(Self {
             line,
+            graph: None,
             line_realization,
             molecular_driving_point: None,
             register_shunt: None,
@@ -1164,171 +1232,271 @@ impl ReedBoreVoice {
     /// Solver or finite-set refusals; on refusal the voice must be
     /// discarded (mid-sample state is not rewound).
     pub fn step_block(&mut self, out: &mut [f64]) -> Result<(), AcousticRealizeError> {
-        for slot in out.iter_mut() {
-            let t = self.sample_index as f64 * self.dt;
-            let p_blow = blowing_envelope(self.reed, t);
-            // The opt-in constriction noise is a series source on the mouth side, of rms K(St) x the held blowing pressure per
-            // third octave (Oldham and Ukpoho's printed law, the brass row's), silent while the last sample's mouthpiece flow
-            // was not forward; without it `p_m` is the blowing pressure itself.
-            let p_series = match self.constriction_noise.as_mut() {
-                Some(source) => source.pressure_pa(p_blow, self.rho),
-                None => 0.0,
-            };
-            let p_m = p_blow + p_series;
-            let mut boundary = self.line.boundary_response().map_err(|_|
-                AcousticRealizeError::Reed { what: "characteristic boundary left the finite set" })?;
-            let shunt_incoming = self
-                .register_shunt
-                .as_ref()
-                .map_or(
-                    0.0,
-                    crate::driving_point::regional::outlet::RegisterHoleShunt::s12_history,
-                );
-            boundary.history += shunt_incoming;
-            let u_body = self.plates.volume_velocity();
-            // The opt-in player's tract folds its same-sample impedance into the bore's boundary (`player_tract`): the reed
-            // solves against `junction` and `p_junction`, and `tract_step` unfolds the outgoing wave. Without a tract both are
-            // the bore's boundary and `p_m`, unchanged.
-            let (junction, p_junction, tract_step) = match self.player_tract.as_mut() {
-                Some(tract) => {
-                    let (folded, mouth_pa, step) = tract.fold(p_blow, p_series, boundary, self.zc, u_body)?;
-                    (folded, mouth_pa, Some(step))
-                }
-                None => (boundary, p_m, None),
-            };
-            let p_plus = if self.reed.mass_kg > 0.0 {
-                let (pp, y, v) = self.step_massive_scattering(junction, p_junction, u_body)?;
-                self.reed_y = y;
-                self.reed_v = v;
-                pp
-            } else if let Some(slit) = self.viscous_slit {
-                let outgoing = crate::reed_bore::solve_reed_wave_viscous(
-                    self.reed, self.rho, self.zc, junction.direct, junction.history,
-                    p_junction, self.p_plus_prev, u_body, slit,
-                )?;
-                if self.solver_mode == ReedSolverMode::FastNewton {
-                    // The old Newton Jacobian describes inviscid flow only.
-                    // Count this explicit handoff to the shared strict solver.
-                    self.fast_stats.fallback_samples += 1;
-                }
-                outgoing
-            } else {
-                match self.solver_mode {
-                    ReedSolverMode::Strict => solve_reed_wave(
-                        self.reed,
-                        self.rho,
-                        self.zc,
-                        junction.direct,
-                        junction.history,
-                        p_junction,
-                        self.p_plus_prev,
-                        u_body,
-                    )?,
-                    ReedSolverMode::FastNewton => crate::reed_bore::solve_reed_wave_fast_tolerance(
-                        self.reed,
-                        self.rho,
-                        self.zc,
-                        junction.direct,
-                        junction.history,
-                        p_junction,
-                        self.p_plus_prev,
-                        u_body,
-                        &mut self.fast_stats,
-                        self.junction_step_tolerance,
-                    )?,
-                }
-            };
-            if self.reed.mass_kg == 0.0 {
-                let residual = match self.viscous_slit {
-                    Some(slit) => crate::reed_bore::reed_viscous_flow_mismatch(
-                        self.reed, self.rho, self.zc, junction.direct, junction.history,
-                        p_junction, p_plus, u_body, slit,
-                    )?,
-                    None => crate::reed_bore::reed_flow_mismatch(
-                        self.reed, self.rho, self.zc, junction.direct, junction.history,
-                        p_junction, p_plus, u_body,
-                    ),
-                }.abs();
-                self.junction_residual_max = Some(self.junction_residual_max.unwrap_or(0.0).max(residual));
+        if let Some(schedule) = self.graph.as_ref().map(|graph| graph.schedule()) {
+            for slot in out {
+                schedule.advance(self, slot)?;
             }
-            let p_plus = match tract_step {
-                Some(step) => step.unfold(p_plus),
-                None => p_plus,
-            };
-            // Bore (unfolded) coordinates; with a tract it is only the next folded solve's bracket centre.
-            self.p_plus_prev = p_plus;
-            let p_minus_now = self
-                .line
-                .push(p_plus)
-                .map_err(|_| AcousticRealizeError::Reed {
-                    what: "characteristic line left the finite set",
-                })?
-                + shunt_incoming;
-            if let Some(source) = self.constriction_noise.as_mut() {
-                source.record((p_plus - p_minus_now) / self.zc);
+        } else {
+            for slot in out {
+                let source = self.prepare_reed_source();
+                let bore = self.preview_bore()?;
+                let sample = self.solve_junction(source, bore)?;
+                let incoming = self.advance_bore(&sample)?;
+                self.accept_junction(sample, incoming, slot)?;
             }
-            // With a tract, the flow into it is the bore's minus the plates' (`player_tract`), and the reed's opening and
-            // jet force below read the mouth pressure the airway then holds at the reed.
-            let p_m = match (tract_step, self.player_tract.as_mut()) {
-                (Some(step), Some(tract)) => tract.commit(step, (p_plus - p_minus_now) / self.zc - u_body)?,
-                _ => p_m,
-            };
-            if let Some(shunt) = &mut self.register_shunt {
-                shunt.step(p_plus).map_err(|_| AcousticRealizeError::Reed {
-                    what: "register-hole orifice shunt left the finite set",
-                })?;
-            }
-            let p_bore = p_plus + p_minus_now;
-            let plate_pa = self.plates.drive_and_radiate(
-                p_bore * self.area_bore,
-                self.dt,
-                self.rho,
-                self.listener_m,
-            )?;
-            let mut p_obs = p_bore;
-            p_obs += plate_pa;
-            let opening = if self.reed.mass_kg > 0.0 {
-                self.reed_y.max(0.0)
-            } else {
-                crate::reed_bore::aperture_of(self.reed)
-                    .opening_m(p_m - p_bore)
-                    .max(0.0)
-            };
-            let f_jet = (p_m - p_bore) * self.reed.width_m * opening;
-            let dfdt = (f_jet - self.f_jet_prev) / self.dt;
-            self.f_jet_prev = f_jet;
-            // Actual pressure-times-area force is already in N. This legacy
-            // on-axis far-field proxy stays on the source clock; its existing
-            // observer consumer owns delay. It is not a separate exterior
-            // source to add to the physical duct-outlet microphone.
-            let jet_pa = self.jet_observer.far_field_at_retarded([dfdt, 0.0, 0.0])
-                .map_err(|_| AcousticRealizeError::Reed {
-                    what: "compact jet radiation left the finite set",
-                })?;
-            p_obs += jet_pa;
-            *slot = p_obs;
-            self.last_parts = ReedObserverParts { internal_pa: p_bore, radiated_pa: plate_pa + jet_pa };
-            self.sample_index += 1;
-            if let Some(tap) = self.opening_tap.as_mut() {
-                std::io::Write::write_fmt(tap, format_args!("{:e} {:e}\n", self.reed_y, self.reed_v)).map_err(|_| AcousticRealizeError::Reed {
-                    what: "reed opening tap write failed",
-                })?;
-            }
-            // Current accepted incoming wave, matching the affine boundary used
-            // by the source up to convolution summation roundoff. This is port
-            // work, not an inferred line storage or filter-dissipation account.
-            let volume = self.dt*(p_plus-p_minus_now)/self.zc;
-            self.ports.accept(crate::port_adoption::StepAccount {
-                tick:self.sample_index,duration_s:self.dt,storage_change_j:None,
-                loss_j:None,included_work_j:0.0,entropy_change_j_k:0.0,tolerance_j:None,
-                unavailable:Some("ReedBoreVoice/DelayedFilter has no physical line storage/loss owner or energy tolerance [J]"),
-            },[crate::port_adoption::PortTransfer::work(p_bore*volume,true)]);
         }
         Ok(())
     }
+
+    /// Admit the existing reed and bore ports for graph-scheduled stepping.
+    /// Construction, priming, and the legacy block entry point remain usable.
+    ///
+    /// # Errors
+    /// A refused pressure-junction schema leaves the existing schedule intact.
+    pub fn enable_port_graph(&mut self) -> Result<(), fs_ports::CoupleError> {
+        let graph = crate::port_graph::ReedBoreGraph::new(&self.ports.schemas[0])?;
+        self.graph = Some(Box::new(graph));
+        Ok(())
+    }
+
+    /// Admitted topology when the graph schedule is enabled.
+    #[must_use]
+    pub fn port_graph(&self) -> Option<&crate::port_graph::PortGraph> {
+        self.graph.as_ref().map(|graph| graph.topology())
+    }
+
+    pub(crate) fn prepare_reed_source(&mut self) -> ReedSourceSample {
+        let t = self.sample_index as f64 * self.dt;
+        let p_blow = blowing_envelope(self.reed, t);
+        // The opt-in constriction noise is a series source on the mouth side, of rms K(St) x the held blowing pressure per
+        // third octave (Oldham and Ukpoho's printed law, the brass row's), silent while the last sample's mouthpiece flow
+        // was not forward; without it `p_m` is the blowing pressure itself.
+        let p_series = match self.constriction_noise.as_mut() {
+            Some(source) => source.pressure_pa(p_blow, self.rho),
+            None => 0.0,
+        };
+        let p_m = p_blow + p_series;
+        ReedSourceSample { p_blow, p_series, p_m }
+    }
+
+    pub(crate) fn preview_bore(&self) -> Result<BorePreview, AcousticRealizeError> {
+        let mut boundary = self.line.boundary_response().map_err(|_|
+            AcousticRealizeError::Reed { what: "characteristic boundary left the finite set" })?;
+        let shunt_incoming = self
+            .register_shunt
+            .as_ref()
+            .map_or(
+                0.0,
+                crate::driving_point::regional::outlet::RegisterHoleShunt::s12_history,
+            );
+        boundary.history += shunt_incoming;
+        Ok(BorePreview { boundary, shunt_incoming })
+    }
+
+    pub(crate) fn solve_junction(
+        &mut self,
+        source: ReedSourceSample,
+        bore: BorePreview,
+    ) -> Result<ReedJunctionSample, AcousticRealizeError> {
+        let ReedSourceSample { p_blow, p_series, p_m } = source;
+        let BorePreview { boundary, shunt_incoming } = bore;
+        let u_body = self.plates.volume_velocity();
+        // The opt-in player's tract folds its same-sample impedance into the bore's boundary (`player_tract`): the reed
+        // solves against `junction` and `p_junction`, and `tract_step` unfolds the outgoing wave. Without a tract both are
+        // the bore's boundary and `p_m`, unchanged.
+        let (junction, p_junction, tract_step) = match self.player_tract.as_mut() {
+            Some(tract) => {
+                let (folded, mouth_pa, step) = tract.fold(p_blow, p_series, boundary, self.zc, u_body)?;
+                (folded, mouth_pa, Some(step))
+            }
+            None => (boundary, p_m, None),
+        };
+        let p_plus = if self.reed.mass_kg > 0.0 {
+            let (pp, y, v) = self.step_massive_scattering(junction, p_junction, u_body)?;
+            self.reed_y = y;
+            self.reed_v = v;
+            pp
+        } else if let Some(slit) = self.viscous_slit {
+            let outgoing = crate::reed_bore::solve_reed_wave_viscous(
+                self.reed, self.rho, self.zc, junction.direct, junction.history,
+                p_junction, self.p_plus_prev, u_body, slit,
+            )?;
+            if self.solver_mode == ReedSolverMode::FastNewton {
+                // The old Newton Jacobian describes inviscid flow only.
+                // Count this explicit handoff to the shared strict solver.
+                self.fast_stats.fallback_samples += 1;
+            }
+            outgoing
+        } else {
+            match self.solver_mode {
+                ReedSolverMode::Strict => solve_reed_wave(
+                    self.reed,
+                    self.rho,
+                    self.zc,
+                    junction.direct,
+                    junction.history,
+                    p_junction,
+                    self.p_plus_prev,
+                    u_body,
+                )?,
+                ReedSolverMode::FastNewton => crate::reed_bore::solve_reed_wave_fast_tolerance(
+                    self.reed,
+                    self.rho,
+                    self.zc,
+                    junction.direct,
+                    junction.history,
+                    p_junction,
+                    self.p_plus_prev,
+                    u_body,
+                    &mut self.fast_stats,
+                    self.junction_step_tolerance,
+                )?,
+            }
+        };
+        if self.reed.mass_kg == 0.0 {
+            let residual = match self.viscous_slit {
+                Some(slit) => crate::reed_bore::reed_viscous_flow_mismatch(
+                    self.reed, self.rho, self.zc, junction.direct, junction.history,
+                    p_junction, p_plus, u_body, slit,
+                )?,
+                None => crate::reed_bore::reed_flow_mismatch(
+                    self.reed, self.rho, self.zc, junction.direct, junction.history,
+                    p_junction, p_plus, u_body,
+                ),
+            }.abs();
+            self.junction_residual_max = Some(self.junction_residual_max.unwrap_or(0.0).max(residual));
+        }
+        let p_plus = match tract_step {
+            Some(step) => step.unfold(p_plus),
+            None => p_plus,
+        };
+        Ok(ReedJunctionSample { p_plus, p_m, u_body, tract_step, shunt_incoming })
+    }
+
+    pub(crate) fn advance_bore(
+        &mut self,
+        sample: &ReedJunctionSample,
+    ) -> Result<f64, AcousticRealizeError> {
+        // Bore (unfolded) coordinates; with a tract it is only the next folded solve's bracket centre.
+        self.p_plus_prev = sample.p_plus;
+        let p_minus_now = self
+            .line
+            .push(sample.p_plus)
+            .map_err(|_| AcousticRealizeError::Reed {
+                what: "characteristic line left the finite set",
+            })?
+            + sample.shunt_incoming;
+        Ok(p_minus_now)
+    }
+
+    pub(crate) fn accept_junction(
+        &mut self,
+        sample: ReedJunctionSample,
+        p_minus_now: f64,
+        slot: &mut f64,
+    ) -> Result<(), AcousticRealizeError> {
+        let ReedJunctionSample { p_plus, p_m, u_body, tract_step, .. } = sample;
+        if let Some(source) = self.constriction_noise.as_mut() {
+            source.record((p_plus - p_minus_now) / self.zc);
+        }
+        // With a tract, the flow into it is the bore's minus the plates' (`player_tract`), and the reed's opening and
+        // jet force below read the mouth pressure the airway then holds at the reed.
+        let p_m = match (tract_step, self.player_tract.as_mut()) {
+            (Some(step), Some(tract)) => tract.commit(step, (p_plus - p_minus_now) / self.zc - u_body)?,
+            _ => p_m,
+        };
+        if let Some(shunt) = &mut self.register_shunt {
+            shunt.step(p_plus).map_err(|_| AcousticRealizeError::Reed {
+                what: "register-hole orifice shunt left the finite set",
+            })?;
+        }
+        let p_bore = p_plus + p_minus_now;
+        let plate_pa = self.plates.drive_and_radiate(
+            p_bore * self.area_bore,
+            self.dt,
+            self.rho,
+            self.listener_m,
+        )?;
+        let mut p_obs = p_bore;
+        p_obs += plate_pa;
+        let opening = if self.reed.mass_kg > 0.0 {
+            self.reed_y.max(0.0)
+        } else {
+            crate::reed_bore::aperture_of(self.reed)
+                .opening_m(p_m - p_bore)
+                .max(0.0)
+        };
+        let f_jet = (p_m - p_bore) * self.reed.width_m * opening;
+        let dfdt = (f_jet - self.f_jet_prev) / self.dt;
+        self.f_jet_prev = f_jet;
+        // Actual pressure-times-area force is already in N. This legacy
+        // on-axis far-field proxy stays on the source clock; its existing
+        // observer consumer owns delay. It is not a separate exterior
+        // source to add to the physical duct-outlet microphone.
+        let jet_pa = self.jet_observer.far_field_at_retarded([dfdt, 0.0, 0.0])
+            .map_err(|_| AcousticRealizeError::Reed {
+                what: "compact jet radiation left the finite set",
+            })?;
+        p_obs += jet_pa;
+        *slot = p_obs;
+        self.last_parts = ReedObserverParts { internal_pa: p_bore, radiated_pa: plate_pa + jet_pa };
+        self.sample_index += 1;
+        if let Some(tap) = self.opening_tap.as_mut() {
+            std::io::Write::write_fmt(tap, format_args!("{:e} {:e}\n", self.reed_y, self.reed_v)).map_err(|_| AcousticRealizeError::Reed {
+                what: "reed opening tap write failed",
+            })?;
+        }
+        // Current accepted incoming wave, matching the affine boundary used
+        // by the source up to convolution summation roundoff. The line
+        // computes storage and dissipation independently on audit.
+        let volume = self.dt*(p_plus-p_minus_now)/self.zc;
+        self.ports.accept(crate::port_adoption::StepAccount {
+            tick:self.sample_index,duration_s:self.dt,storage_change_j:None,
+            loss_j:None,included_work_j:0.0,entropy_change_j_k:0.0,tolerance_j:None,
+            unavailable: self.register_shunt.as_ref().map(|_| {
+                "the accepted bore transfer combines the FIR line and register shunt"
+            }),
+        },[crate::port_adoption::PortTransfer::work(p_bore*volume,true)]);
+        Ok(())
+    }
+
+    fn audit_line_window(&self) -> Result<fs_ports::ModuleWindowAudit, fs_ports::CoupleError> {
+        use fs_vfit::discretize::FirEnergyError;
+
+        self.ports.audit_with(|step| {
+            if step.unavailable.is_some() {
+                return;
+            }
+            // One FIR push seeds the voice. Further pushes must match the
+            // accepted port clock, including after a downstream refusal.
+            if self.line.fir_steps() != 0
+                && Some(self.line.fir_steps()) != step.tick.checked_add(1)
+            {
+                step.unavailable = Some("FIR state and accepted bore transfer clocks differ");
+                return;
+            }
+            match self.line.last_fir_energy_window(self.zc) {
+                Ok(ledger) => {
+                    step.storage_change_j = Some(ledger.storage_after_j - ledger.storage_before_j);
+                    step.loss_j = Some(ledger.dissipated_j);
+                    step.tolerance_j = Some(ledger.tolerance_j);
+                }
+                Err(error) => {
+                    step.unavailable = Some(match error {
+                        FirEnergyError::NotPlainFir => "bore line is not a plain FIR",
+                        FirEnergyError::NoAcceptedSample => "FIR has no accepted energy sample",
+                        FirEnergyError::TapLimitExceeded => "FIR exceeds the energy audit tap limit",
+                        FirEnergyError::NoPositiveMargin => "FIR has no certified passivity margin",
+                        FirEnergyError::InvalidEnergyScale => "invalid characteristic energy scale",
+                        FirEnergyError::NonFiniteEnergy => "FIR energy exceeds the representable range",
+                    });
+                }
+            }
+        })
+    }
 }
 
-crate::port_adoption::impl_ported_module!(ReedBoreVoice, ports);
+crate::port_adoption::impl_ported_module!(ReedBoreVoice, ports, ReedBoreVoice::audit_line_window);
 
 /// A modal string voice hosting the exact-ZOH runtime: per-sample free
 /// decay (or a held generalized force) with the model's own observer
@@ -1437,6 +1605,81 @@ pub enum ControlDelta {
     },
 }
 
+/// Canonical generic-control port name for a friction-network drive pair `(speed [m/s], normal_force [N])`.
+pub const PORT_FRICTION_DRIVE: &str = "friction_drive";
+/// Canonical generic-control port name for a compact plate footprint force `[N]`.
+pub const PORT_PLATE_FORCE: &str = "plate_force";
+/// Canonical generic-control port name for an indexed retained-mode generalized force `[N/sqrt(kg)]`.
+pub const PORT_MODAL_FORCE: &str = "modal_force";
+/// Canonical generic-control port name for a reed-bore blowing pressure `[Pa]`.
+pub const PORT_BLOWING_PRESSURE: &str = "blowing_pressure";
+/// Canonical generic-control port name for a massive reed generalized closing force `[N]`.
+pub const PORT_REED_CLOSING_FORCE: &str = "reed_closing_force";
+
+impl ControlDelta {
+    /// Lower a legacy [`ControlDelta`] into its canonical dimensioned [`Control`] alias.
+    #[must_use]
+    pub fn to_control(self) -> Control {
+        match self {
+            Self::SetFrictionDrive {
+                voice,
+                speed_m_s,
+                normal_force_n,
+            } => Control {
+                target: ControlTarget::Slot {
+                    voice,
+                    port: PORT_FRICTION_DRIVE,
+                },
+                value: GestureValue::pair(speed_m_s, Velocity::DIMS, normal_force_n, Force::DIMS),
+            },
+            Self::SetPlateForce { voice, force_n } => Control {
+                target: ControlTarget::Slot {
+                    voice,
+                    port: PORT_PLATE_FORCE,
+                },
+                value: GestureValue::scalar(force_n, Force::DIMS),
+            },
+            Self::SetModalForce {
+                voice,
+                mode,
+                force_n_per_sqrt_kg,
+            } => Control {
+                target: ControlTarget::IndexedSlot {
+                    voice,
+                    port: PORT_MODAL_FORCE,
+                    index: mode,
+                },
+                value: GestureValue::scalar(force_n_per_sqrt_kg, ControlDimension::ModalForce),
+            },
+            Self::SetBlowingPressure { voice, pressure_pa } => Control {
+                target: ControlTarget::Slot {
+                    voice,
+                    port: PORT_BLOWING_PRESSURE,
+                },
+                value: GestureValue::scalar(pressure_pa, Pressure::DIMS),
+            },
+            Self::SetReedClosingForce { voice, force_n } => Control {
+                target: ControlTarget::Slot {
+                    voice,
+                    port: PORT_REED_CLOSING_FORCE,
+                },
+                value: GestureValue::scalar(force_n, Force::DIMS),
+            },
+        }
+    }
+}
+
+/// One applied generic-control record at a block boundary.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenericControlRecord {
+    /// Block index the control applied BEFORE.
+    pub block_index: u64,
+    /// The generic control, verbatim.
+    pub control: Control,
+    /// Human-readable lift description (empty when no state moved).
+    pub lift: &'static str,
+}
+
 /// One applied-control record: what changed at which block boundary, and
 /// what state lift it required (empty = pure input-parameter move). This
 /// is the D17 lift map made inspectable.
@@ -1472,6 +1715,7 @@ pub enum RenderError {
     /// The modal voice refused mid-block; the context is poisoned.
     Modal(ModalAcousticTimeError),
     /// A retained bow performance refused; its incomplete callback is discarded.
+    #[cfg(feature = "resolved-spatial")]
     Bowed(BowedScheduleError),
     /// A two-way coupled modal network refused its complete sample transaction.
     Coupled(ModalCouplingError),
@@ -1515,6 +1759,7 @@ impl core::fmt::Display for RenderError {
             }
             Self::Voice(e) => write!(f, "voice refusal: {e:?}"),
             Self::Modal(e) => write!(f, "modal voice refusal: {e:?}"),
+            #[cfg(feature = "resolved-spatial")]
             Self::Bowed(e) => write!(f, "bowed voice refusal: {e}"),
             Self::Coupled(e) => write!(f, "coupled modal voice refusal: {e}"),
             Self::Control { what } => write!(f, "control refusal: {what}"),
@@ -1537,6 +1782,7 @@ pub enum RenderVoice {
     /// A physical bow performance and its compact-body pressure observer.
     /// Bow controls remain owned by the existing sample-clock scheduler; outer
     /// callbacks and other voices' event splits never reset the string or body.
+    #[cfg(feature = "resolved-spatial")]
     BowedString(Box<ScheduledBowedRenderer>),
     /// Reed on a characteristic line (wind-reed filling).
     ReedBore(ReedBoreVoice),
@@ -1552,29 +1798,553 @@ pub enum RenderVoice {
     MultiContactModal(Box<MultiContactModalVoice>),
 }
 
-impl RenderVoice {
-    /// The original mechanics clock; observation never retunes a source.
+const REED_CONTROLS: &[ControlSpec] = &[
+    ControlSpec::scalar(PORT_BLOWING_PRESSURE, ControlDimension::Si(Pressure::DIMS)),
+    ControlSpec::scalar(PORT_REED_CLOSING_FORCE, ControlDimension::Si(Force::DIMS)),
+];
+const MODAL_FORCE_CONTROLS: &[ControlSpec] = &[ControlSpec::indexed_scalar(
+    PORT_MODAL_FORCE,
+    ControlDimension::ModalForce,
+)];
+const FRICTION_MODAL_CONTROLS: &[ControlSpec] = &[
+    ControlSpec::pair(
+        PORT_FRICTION_DRIVE,
+        ControlDimension::Si(Velocity::DIMS),
+        ControlDimension::Si(Force::DIMS),
+    ),
+    ControlSpec::indexed_scalar(PORT_MODAL_FORCE, ControlDimension::ModalForce),
+];
+const PLATE_CONTROLS: &[ControlSpec] = &[ControlSpec::scalar(
+    PORT_PLATE_FORCE,
+    ControlDimension::Si(Force::DIMS),
+)];
+const EMPTY_CONTROLS: &[ControlSpec] = &[];
+
+fn check_declared_control(
+    specs: &'static [ControlSpec],
+    control: &Control,
+) -> Result<&'static ControlSpec, RenderError> {
+    let Some(spec) = specs.iter().find(|s| s.port == control.target.port()) else {
+        return Err(RenderError::Control {
+            what: "undeclared control target for this voice",
+        });
+    };
+    if !spec.matches(&control.target, &control.value) {
+        return Err(RenderError::Control {
+            what: "control target indexing or physical dimension mismatch",
+        });
+    }
+    Ok(spec)
+}
+
+impl Voice<RenderError> for FrictionModalVoice {
     fn sample_period_s(&self) -> f64 {
-        match self {
-            Self::FrictionModal(network) => network.sample_period_s(),
-            Self::BowedString(bow) => f64::from(bow.state().sample_rate_hz()).recip(),
-            Self::MultiContactModal(network) => network.sample_period_s(),
-            Self::ContactModal(network) => network.sample_period_s(),
-            Self::CoupledModal(network) => network.sample_period_s(),
-            Self::CompactPlate(plate) => plate.sample_period_s(),
-            Self::ReedBore(reed) => reed.dt,
-            Self::ModalString(string) => string.model.sample_period_s(),
+        FrictionModalVoice::sample_period_s(self)
+    }
+
+    fn accepted_controls(&self) -> &'static [ControlSpec] {
+        FRICTION_MODAL_CONTROLS
+    }
+
+    fn validate_control(&self, control: &Control) -> Result<(), RenderError> {
+        check_declared_control(FRICTION_MODAL_CONTROLS, control)?;
+        match (&control.target, control.value) {
+            (
+                ControlTarget::Slot {
+                    port: PORT_FRICTION_DRIVE,
+                    ..
+                },
+                GestureValue::Pair {
+                    first: speed_m_s,
+                    second: normal_force_n,
+                    ..
+                },
+            ) => self.validate_drive(FrictionDrive {
+                speed_m_s,
+                normal_force_n,
+            }),
+            (
+                ControlTarget::IndexedSlot {
+                    port: PORT_MODAL_FORCE,
+                    index: mode,
+                    ..
+                },
+                GestureValue::Scalar {
+                    value: force_n_per_sqrt_kg,
+                    ..
+                },
+            ) => {
+                if !force_n_per_sqrt_kg.is_finite() {
+                    return Err(RenderError::Control {
+                        what: "modal force must be finite N/sqrt(kg)",
+                    });
+                }
+                self.validate_force(*mode, force_n_per_sqrt_kg)
+            }
+            _ => Err(RenderError::Control {
+                what: "undeclared control target for friction-network voice",
+            }),
+        }
+    }
+
+    fn apply_control(&mut self, control: &Control) -> Result<&'static str, RenderError> {
+        self.validate_control(control)?;
+        match (&control.target, control.value) {
+            (
+                ControlTarget::Slot {
+                    port: PORT_FRICTION_DRIVE,
+                    ..
+                },
+                GestureValue::Pair {
+                    first: speed_m_s,
+                    second: normal_force_n,
+                    ..
+                },
+            ) => {
+                self.set_drive_admitted(FrictionDrive {
+                    speed_m_s,
+                    normal_force_n,
+                });
+                Ok("")
+            }
+            (
+                ControlTarget::IndexedSlot {
+                    port: PORT_MODAL_FORCE,
+                    index: mode,
+                    ..
+                },
+                GestureValue::Scalar {
+                    value: force_n_per_sqrt_kg,
+                    ..
+                },
+            ) => {
+                self.set_force_admitted(*mode, force_n_per_sqrt_kg);
+                Ok("")
+            }
+            _ => unreachable!("validated above"),
+        }
+    }
+
+    fn step_block(&mut self, out: &mut [f64]) -> Result<(), RenderError> {
+        FrictionModalVoice::step_block(self, out)
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
+        self
+    }
+}
+
+#[cfg(feature = "resolved-spatial")]
+impl Voice<RenderError> for ScheduledBowedRenderer {
+    fn sample_period_s(&self) -> f64 {
+        f64::from(self.state().sample_rate_hz()).recip()
+    }
+
+    fn accepted_controls(&self) -> &'static [ControlSpec] {
+        EMPTY_CONTROLS
+    }
+
+    fn validate_ready(&self) -> Result<(), RenderError> {
+        if !self.state().has_radiation() {
+            return Err(RenderError::Control {
+                what: "a mixed bowed voice requires a physical pressure observer",
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_block_len(&self, len: usize) -> Result<(), RenderError> {
+        self.validate_ready()?;
+        let samples = u64::try_from(len).map_err(|_| RenderError::Sizing {
+            what: "block length cannot be represented by the sample clock",
+        })?;
+        if len > self.state().max_block_len() || samples > self.remaining_samples() {
+            return Err(RenderError::Sizing {
+                what: "callback exceeds a bowed voice's capacity or performance horizon",
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_control(&self, control: &Control) -> Result<(), RenderError> {
+        check_declared_control(EMPTY_CONTROLS, control)?;
+        Ok(())
+    }
+
+    fn apply_control(&mut self, control: &Control) -> Result<&'static str, RenderError> {
+        self.validate_control(control)?;
+        unreachable!("bowed string accepts no runtime controls")
+    }
+
+    fn step_block(&mut self, out: &mut [f64]) -> Result<(), RenderError> {
+        self.pressure_block(out).map_err(RenderError::Bowed)
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
+        self
+    }
+}
+
+impl Voice<RenderError> for ReedBoreVoice {
+    fn sample_period_s(&self) -> f64 {
+        self.dt
+    }
+
+    fn accepted_controls(&self) -> &'static [ControlSpec] {
+        REED_CONTROLS
+    }
+
+    fn validate_control(&self, control: &Control) -> Result<(), RenderError> {
+        check_declared_control(REED_CONTROLS, control)?;
+        match (&control.target, control.value) {
+            (
+                ControlTarget::Slot {
+                    port: PORT_BLOWING_PRESSURE,
+                    ..
+                },
+                GestureValue::Scalar {
+                    value: pressure_pa, ..
+                },
+            ) => {
+                if !pressure_pa.is_finite() || pressure_pa < 0.0 {
+                    return Err(RenderError::Control {
+                        what: "blowing pressure must be finite and non-negative",
+                    });
+                }
+                Ok(())
+            }
+            (
+                ControlTarget::Slot {
+                    port: PORT_REED_CLOSING_FORCE,
+                    ..
+                },
+                GestureValue::Scalar { value: force_n, .. },
+            ) => {
+                if !force_n.is_finite() || force_n < 0.0 {
+                    return Err(RenderError::Control {
+                        what: "reed closing force must be finite and non-negative",
+                    });
+                }
+                if self.reed.mass_kg <= 0.0 {
+                    return Err(RenderError::Control {
+                        what: "reed closing force requires a massive reed voice",
+                    });
+                }
+                Ok(())
+            }
+            _ => Err(RenderError::Control {
+                what: "undeclared control target for reed-bore voice",
+            }),
+        }
+    }
+
+    fn apply_control(&mut self, control: &Control) -> Result<&'static str, RenderError> {
+        self.validate_control(control)?;
+        match (&control.target, control.value) {
+            (
+                ControlTarget::Slot {
+                    port: PORT_BLOWING_PRESSURE,
+                    ..
+                },
+                GestureValue::Scalar {
+                    value: pressure_pa, ..
+                },
+            ) => {
+                self.set_blowing_pressure(pressure_pa);
+                Ok("")
+            }
+            (
+                ControlTarget::Slot {
+                    port: PORT_REED_CLOSING_FORCE,
+                    ..
+                },
+                GestureValue::Scalar { value: force_n, .. },
+            ) => {
+                self.set_closing_force(force_n);
+                Ok("")
+            }
+            _ => unreachable!("validated above"),
+        }
+    }
+
+    fn step_block(&mut self, out: &mut [f64]) -> Result<(), RenderError> {
+        ReedBoreVoice::step_block(self, out).map_err(RenderError::Voice)
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
+        self
+    }
+}
+
+impl Voice<RenderError> for ModalStringVoice {
+    fn sample_period_s(&self) -> f64 {
+        self.model.sample_period_s()
+    }
+
+    fn accepted_controls(&self) -> &'static [ControlSpec] {
+        MODAL_FORCE_CONTROLS
+    }
+
+    fn validate_control(&self, control: &Control) -> Result<(), RenderError> {
+        check_declared_control(MODAL_FORCE_CONTROLS, control)?;
+        match (&control.target, control.value) {
+            (
+                ControlTarget::IndexedSlot {
+                    port: PORT_MODAL_FORCE,
+                    index: mode,
+                    ..
+                },
+                GestureValue::Scalar {
+                    value: force_n_per_sqrt_kg,
+                    ..
+                },
+            ) => {
+                if !force_n_per_sqrt_kg.is_finite() {
+                    return Err(RenderError::Control {
+                        what: "modal force must be finite N/sqrt(kg)",
+                    });
+                }
+                if *mode >= self.held_force.len() {
+                    return Err(RenderError::Control {
+                        what: "modal force index is outside the admitted basis",
+                    });
+                }
+                Ok(())
+            }
+            _ => Err(RenderError::Control {
+                what: "undeclared control target for modal string voice",
+            }),
+        }
+    }
+
+    fn apply_control(&mut self, control: &Control) -> Result<&'static str, RenderError> {
+        self.validate_control(control)?;
+        match (&control.target, control.value) {
+            (
+                ControlTarget::IndexedSlot {
+                    port: PORT_MODAL_FORCE,
+                    index: mode,
+                    ..
+                },
+                GestureValue::Scalar {
+                    value: force_n_per_sqrt_kg,
+                    ..
+                },
+            ) => {
+                self.held_force[*mode] = force_n_per_sqrt_kg;
+                Ok("")
+            }
+            _ => unreachable!("validated above"),
+        }
+    }
+
+    fn step_block(&mut self, out: &mut [f64]) -> Result<(), RenderError> {
+        ModalStringVoice::step_block(self, out).map_err(RenderError::Modal)
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
+        self
+    }
+}
+
+impl Voice<RenderError> for CompactPlateVoice {
+    fn sample_period_s(&self) -> f64 {
+        CompactPlateVoice::sample_period_s(self)
+    }
+
+    fn accepted_controls(&self) -> &'static [ControlSpec] {
+        PLATE_CONTROLS
+    }
+
+    fn validate_control(&self, control: &Control) -> Result<(), RenderError> {
+        check_declared_control(PLATE_CONTROLS, control)?;
+        match (&control.target, control.value) {
+            (
+                ControlTarget::Slot {
+                    port: PORT_PLATE_FORCE,
+                    ..
+                },
+                GestureValue::Scalar { value: force_n, .. },
+            ) => self.validate_force(force_n),
+            _ => Err(RenderError::Control {
+                what: "undeclared control target for compact plate voice",
+            }),
+        }
+    }
+
+    fn apply_control(&mut self, control: &Control) -> Result<&'static str, RenderError> {
+        self.validate_control(control)?;
+        match (&control.target, control.value) {
+            (
+                ControlTarget::Slot {
+                    port: PORT_PLATE_FORCE,
+                    ..
+                },
+                GestureValue::Scalar { value: force_n, .. },
+            ) => {
+                self.set_force_admitted(force_n);
+                Ok("")
+            }
+            _ => unreachable!("validated above"),
+        }
+    }
+
+    fn step_block(&mut self, out: &mut [f64]) -> Result<(), RenderError> {
+        CompactPlateVoice::step_block(self, out)
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+        self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
+        self
+    }
+}
+
+macro_rules! impl_modal_force_voice {
+    ($ty:ty) => {
+        impl Voice<RenderError> for $ty {
+            fn sample_period_s(&self) -> f64 {
+                <$ty>::sample_period_s(self)
+            }
+
+            fn accepted_controls(&self) -> &'static [ControlSpec] {
+                MODAL_FORCE_CONTROLS
+            }
+
+            fn validate_control(&self, control: &Control) -> Result<(), RenderError> {
+                check_declared_control(MODAL_FORCE_CONTROLS, control)?;
+                match (&control.target, control.value) {
+                    (
+                        ControlTarget::IndexedSlot {
+                            port: PORT_MODAL_FORCE,
+                            index: mode,
+                            ..
+                        },
+                        GestureValue::Scalar {
+                            value: force_n_per_sqrt_kg,
+                            ..
+                        },
+                    ) => {
+                        if !force_n_per_sqrt_kg.is_finite() {
+                            return Err(RenderError::Control {
+                                what: "modal force must be finite N/sqrt(kg)",
+                            });
+                        }
+                        self.validate_force(*mode, force_n_per_sqrt_kg)
+                    }
+                    _ => Err(RenderError::Control {
+                        what: "undeclared control target for modal network voice",
+                    }),
+                }
+            }
+
+            fn apply_control(&mut self, control: &Control) -> Result<&'static str, RenderError> {
+                self.validate_control(control)?;
+                match (&control.target, control.value) {
+                    (
+                        ControlTarget::IndexedSlot {
+                            port: PORT_MODAL_FORCE,
+                            index: mode,
+                            ..
+                        },
+                        GestureValue::Scalar {
+                            value: force_n_per_sqrt_kg,
+                            ..
+                        },
+                    ) => {
+                        self.set_force_admitted(*mode, force_n_per_sqrt_kg);
+                        Ok("")
+                    }
+                    _ => unreachable!("validated above"),
+                }
+            }
+
+            fn step_block(&mut self, out: &mut [f64]) -> Result<(), RenderError> {
+                <$ty>::step_block(self, out)
+            }
+
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+
+            fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
+                self
+            }
+        }
+    };
+}
+
+impl_modal_force_voice!(CoupledModalVoice);
+impl_modal_force_voice!(ContactModalVoice);
+impl_modal_force_voice!(MultiContactModalVoice);
+
+impl From<RenderVoice> for Box<dyn Voice<RenderError>> {
+    fn from(voice: RenderVoice) -> Self {
+        match voice {
+            RenderVoice::FrictionModal(v) => v,
+            #[cfg(feature = "resolved-spatial")]
+            RenderVoice::BowedString(v) => v,
+            RenderVoice::ReedBore(v) => Box::new(v),
+            RenderVoice::ModalString(v) => Box::new(v),
+            RenderVoice::CompactPlate(v) => Box::new(v),
+            RenderVoice::CoupledModal(v) => v,
+            RenderVoice::ContactModal(v) => v,
+            RenderVoice::MultiContactModal(v) => v,
         }
     }
 }
 
-/// The block render context: a set of voices summed into one observer
-/// channel, advanced a block at a time, with controls applied only at
-/// block boundaries and cancellation polled only between blocks.
+/// The block render context: an open set of [`Voice`] implementors summed in
+/// slot order into one observer channel, advanced a block at a time, with
+/// controls applied only at block boundaries and cancellation polled only
+/// between blocks. Type erasure happens once at composition (`Box<dyn Voice>`),
+/// never per sample.
 /// Every hosted voice must use the same physical sample period. Control and
 /// callback admission enforce this even when no audio sink is attached.
 pub struct RenderContext {
-    voices: Vec<RenderVoice>,
+    voices: Vec<Box<dyn Voice<RenderError>>>,
     /// Scratch buffer reused across blocks so summation allocates nothing
     /// after construction.
     scratch: Vec<f64>,
@@ -1584,16 +2354,16 @@ pub struct RenderContext {
     blocks_rendered: u64,
     samples_rendered: u64,
     controls_applied: Vec<ControlRecord>,
+    generic_controls_applied: Vec<GenericControlRecord>,
     poisoned: bool,
 }
 
 impl RenderContext {
-    /// Build a context over admitted voices, pre-sizing the scratch buffer
-    /// to `max_block` samples (larger blocks refuse rather than allocate).
-    /// Mixed physical sample periods refuse at control or callback admission,
-    /// before any voice advances. No source is retuned or implicitly resampled.
+    /// Build a context over an open list of boxed [`Voice`] implementors,
+    /// pre-sizing the scratch buffer to `max_block` samples (larger blocks
+    /// refuse rather than allocate).
     #[must_use]
-    pub fn new(voices: Vec<RenderVoice>, max_block: usize) -> Self {
+    pub fn from_voices(voices: Vec<Box<dyn Voice<RenderError>>>, max_block: usize) -> Self {
         let pressure_sum = if voices.len() > 1 {
             vec![Dd::ZERO; max_block]
         } else {
@@ -1606,8 +2376,17 @@ impl RenderContext {
             blocks_rendered: 0,
             samples_rendered: 0,
             controls_applied: Vec::new(),
+            generic_controls_applied: Vec::new(),
             poisoned: false,
         }
+    }
+
+    /// Build a context over legacy [`RenderVoice`] slots, erasing each slot
+    /// once into `Box<dyn Voice<RenderError>>` at construction.
+    #[must_use]
+    pub fn new(voices: Vec<RenderVoice>, max_block: usize) -> Self {
+        let boxed = voices.into_iter().map(Into::into).collect();
+        Self::from_voices(boxed, max_block)
     }
 
     /// Blocks rendered so far.
@@ -1629,38 +2408,64 @@ impl RenderContext {
         self.scratch.len()
     }
 
-    /// The applied-control log (the inspectable D17 record).
+    /// The applied-control log (the inspectable D17 record for legacy deltas).
     #[must_use]
     pub fn control_log(&self) -> &[ControlRecord] {
         &self.controls_applied
     }
 
+    /// The applied generic-control log (the inspectable D17 record for [`Control`] inputs).
+    #[must_use]
+    pub fn generic_control_log(&self) -> &[GenericControlRecord] {
+        &self.generic_controls_applied
+    }
+
+    /// Inspect the declared control specifications for a hosted voice slot.
+    #[must_use]
+    pub fn voice_controls(&self, index: usize) -> Option<&'static [ControlSpec]> {
+        self.voices.get(index).map(|voice| voice.accepted_controls())
+    }
+
+    /// Type-erased read-only downcast to a concrete hosted voice type `T`.
+    #[must_use]
+    pub fn voice_downcast_ref<T: 'static>(&self, index: usize) -> Option<&T> {
+        self.voices
+            .get(index)
+            .and_then(|voice| voice.as_any().downcast_ref::<T>())
+    }
+
+    /// Type-erased mutable downcast to a concrete hosted voice type `T`.
+    #[must_use]
+    pub fn voice_downcast_mut<T: 'static>(&mut self, index: usize) -> Option<&mut T> {
+        self.voices
+            .get_mut(index)
+            .and_then(|voice| voice.as_any_mut().downcast_mut::<T>())
+    }
+
     /// Inspect a hosted bow's state, pending inputs and finite horizon without
     /// allowing its clock to advance behind the shared renderer.
     #[must_use]
+    #[cfg(feature = "resolved-spatial")]
     pub fn bowed_performance(&self, index: usize) -> Option<&ScheduledBowedRenderer> {
-        match self.voices.get(index) {
-            Some(RenderVoice::BowedString(bow)) => Some(bow.as_ref()),
-            _ => None,
-        }
+        self.voices
+            .get(index)
+            .and_then(|voice| voice.as_any().downcast_ref::<ScheduledBowedRenderer>())
     }
 
     /// Inspect the accepted friction mechanics without bypassing the shared clock.
     #[must_use]
     pub fn friction_voice(&self, index: usize) -> Option<&FrictionModalVoice> {
-        match self.voices.get(index) {
-            Some(RenderVoice::FrictionModal(voice)) => Some(voice),
-            _ => None,
-        }
+        self.voices
+            .get(index)
+            .and_then(|voice| voice.as_any().downcast_ref::<FrictionModalVoice>())
     }
 
     /// Inspect a hosted reed-bore voice without bypassing the shared clock.
     #[must_use]
     pub fn reed_voice(&self, index: usize) -> Option<&ReedBoreVoice> {
-        match self.voices.get(index) {
-            Some(RenderVoice::ReedBore(voice)) => Some(voice),
-            _ => None,
-        }
+        self.voices
+            .get(index)
+            .and_then(|voice| voice.as_any().downcast_ref::<ReedBoreVoice>())
     }
 
     /// Validate a sink clock using the same physical periods as direct rendering.
@@ -1708,7 +2513,48 @@ impl RenderContext {
         Ok(())
     }
 
-    /// Check an entire control batch without changing inputs, state or logs.
+    /// Check an entire generic control batch without changing inputs, state or logs.
+    ///
+    /// # Errors
+    /// A poisoned context, unknown voice index, undeclared target, dimension
+    /// mismatch, or out-of-range physical value.
+    pub fn validate_generic_controls(&self, controls: &[Control]) -> Result<(), RenderError> {
+        self.validate_voice_clocks()?;
+        for voice in &self.voices {
+            voice.validate_ready()?;
+        }
+        for control in controls {
+            let slot = control.target.voice();
+            let Some(voice) = self.voices.get(slot) else {
+                return Err(RenderError::UnknownVoice { index: slot });
+            };
+            voice.validate_control(control)?;
+        }
+        Ok(())
+    }
+
+    /// Apply generic controls transactionally at the CURRENT block boundary.
+    /// Refusals leave every voice and log untouched.
+    ///
+    /// # Errors
+    /// A poisoned context, unknown voice index, undeclared target, dimension
+    /// mismatch, or incompatible/invalid input.
+    pub fn apply_generic_controls(&mut self, controls: &[Control]) -> Result<(), RenderError> {
+        self.validate_generic_controls(controls)?;
+        for control in controls {
+            let slot = control.target.voice();
+            let lift = self.voices[slot].apply_control(control)?;
+            self.generic_controls_applied.push(GenericControlRecord {
+                block_index: self.blocks_rendered,
+                control: control.clone(),
+                lift,
+            });
+        }
+        Ok(())
+    }
+
+    /// Check an entire legacy control-delta batch without changing inputs, state
+    /// or logs, routing each delta through its canonical [`Control`] alias.
     ///
     /// # Errors
     /// A poisoned context, unknown voice index, or a delta the voice kind
@@ -1716,128 +2562,20 @@ impl RenderContext {
     pub fn validate_controls(&self, deltas: &[ControlDelta]) -> Result<(), RenderError> {
         self.validate_voice_clocks()?;
         for voice in &self.voices {
-            if let RenderVoice::BowedString(bow) = voice {
-                if !bow.state().has_radiation() {
-                    return Err(RenderError::Control {
-                        what: "a mixed bowed voice requires a physical pressure observer",
-                    });
-                }
-            }
+            voice.validate_ready()?;
         }
-        // Validate everything first: control application is transactional.
         for delta in deltas {
-            match delta {
-                ControlDelta::SetFrictionDrive { voice, speed_m_s, normal_force_n } => {
-                    match self.voices.get(*voice) {
-                        Some(RenderVoice::FrictionModal(network)) => network.validate_drive(FrictionDrive {
-                            speed_m_s: *speed_m_s, normal_force_n: *normal_force_n,
-                        })?,
-                        Some(_) => return Err(RenderError::Control { what: "friction controls require a friction-network voice" }),
-                        None => return Err(RenderError::UnknownVoice { index: *voice }),
-                    }
-                }
-                ControlDelta::SetPlateForce { voice, force_n } => {
-                    match self.voices.get(*voice) {
-                        Some(RenderVoice::CompactPlate(plate)) => plate.validate_force(*force_n)?,
-                        Some(_) => return Err(RenderError::Control {
-                            what: "a plate footprint force requires a compact plate voice",
-                        }),
-                        None => return Err(RenderError::UnknownVoice { index: *voice }),
-                    }
-                }
-                ControlDelta::SetModalForce {
-                    voice,
-                    mode,
-                    force_n_per_sqrt_kg,
-                } => {
-                    if !force_n_per_sqrt_kg.is_finite() {
-                        return Err(RenderError::Control {
-                            what: "modal force must be finite N/sqrt(kg)",
-                        });
-                    }
-                    match self.voices.get(*voice) {
-                        Some(RenderVoice::FrictionModal(network)) => network.validate_force(*mode, *force_n_per_sqrt_kg)?,
-                        Some(RenderVoice::MultiContactModal(network)) => network.validate_force(*mode, *force_n_per_sqrt_kg)?,
-                        Some(RenderVoice::ContactModal(network)) => network.validate_force(*mode, *force_n_per_sqrt_kg)?,
-                        Some(RenderVoice::CoupledModal(network)) => network.validate_force(*mode, *force_n_per_sqrt_kg)?,
-                        Some(RenderVoice::ModalString(string)) => {
-                            if *mode >= string.held_force.len() {
-                                return Err(RenderError::Control {
-                                    what: "modal force index is outside the admitted basis",
-                                });
-                            }
-                        }
-                        Some(RenderVoice::CompactPlate(_)) => {
-                            return Err(RenderError::Control {
-                                what: "use a physical footprint force for a compact plate voice",
-                            });
-                        }
-                        Some(RenderVoice::BowedString(_) | RenderVoice::ReedBore(_)) => {
-                            return Err(RenderError::Control {
-                                what: "this voice has no retained modal-force input",
-                            });
-                        }
-                        None => return Err(RenderError::UnknownVoice { index: *voice }),
-                    }
-                }
-                ControlDelta::SetBlowingPressure { voice, pressure_pa } => {
-                    if !pressure_pa.is_finite() || *pressure_pa < 0.0 {
-                        return Err(RenderError::Control {
-                            what: "blowing pressure must be finite and non-negative",
-                        });
-                    }
-                    match self.voices.get(*voice) {
-                        Some(RenderVoice::ReedBore(_)) => {}
-                        Some(RenderVoice::BowedString(_)) => return Err(RenderError::Control {
-                            what: "a bowed string has physical bow controls, not blowing pressure",
-                        }),
-                        Some(RenderVoice::FrictionModal(_) | RenderVoice::CoupledModal(_) | RenderVoice::ContactModal(_) | RenderVoice::MultiContactModal(_)) => return Err(RenderError::Control {
-                            what: "a coupled modal network has no blowing pressure",
-                        }),
-                        Some(RenderVoice::CompactPlate(_)) => {
-                            return Err(RenderError::Control {
-                                what: "a compact plate voice has no blowing pressure",
-                            });
-                        }
-                        Some(RenderVoice::ModalString(_)) => {
-                            return Err(RenderError::Control {
-                                what: "a modal string voice has no blowing pressure",
-                            });
-                        }
-                        None => {
-                            return Err(RenderError::UnknownVoice { index: *voice });
-                        }
-                    }
-                }
-                ControlDelta::SetReedClosingForce { voice, force_n } => {
-                    if !force_n.is_finite() || *force_n < 0.0 {
-                        return Err(RenderError::Control {
-                            what: "reed closing force must be finite and non-negative",
-                        });
-                    }
-                    match self.voices.get(*voice) {
-                        Some(RenderVoice::ReedBore(reed)) if reed.reed.mass_kg > 0.0 => {}
-                        Some(RenderVoice::ReedBore(_)) => {
-                            return Err(RenderError::Control {
-                                what: "reed closing force requires a massive reed voice",
-                            });
-                        }
-                        Some(_) => {
-                            return Err(RenderError::Control {
-                                what: "reed closing force requires a reed-bore voice",
-                            });
-                        }
-                        None => {
-                            return Err(RenderError::UnknownVoice { index: *voice });
-                        }
-                    }
-                }
-            }
+            let control = delta.to_control();
+            let slot = control.target.voice();
+            let Some(voice) = self.voices.get(slot) else {
+                return Err(RenderError::UnknownVoice { index: slot });
+            };
+            voice.validate_control(&control)?;
         }
         Ok(())
     }
 
-    /// Apply control deltas at the CURRENT block boundary (before the next
+    /// Apply legacy control deltas at the CURRENT block boundary (before the next
     /// `block` call). Refusals leave every voice untouched.
     ///
     /// # Errors
@@ -1845,56 +2583,22 @@ impl RenderContext {
     pub fn apply_controls(&mut self, deltas: &[ControlDelta]) -> Result<(), RenderError> {
         self.validate_controls(deltas)?;
         for delta in deltas {
-            match delta {
-                ControlDelta::SetFrictionDrive { voice, speed_m_s, normal_force_n } => {
-                    if let Some(RenderVoice::FrictionModal(network)) = self.voices.get_mut(*voice) {
-                        network.set_drive_admitted(FrictionDrive {
-                            speed_m_s: *speed_m_s, normal_force_n: *normal_force_n,
-                        });
-                    }
-                }
-                ControlDelta::SetPlateForce { voice, force_n } => {
-                    if let Some(RenderVoice::CompactPlate(plate)) = self.voices.get_mut(*voice) {
-                        plate.set_force_admitted(*force_n);
-                    }
-                }
-                ControlDelta::SetModalForce {
-                    voice,
-                    mode,
-                    force_n_per_sqrt_kg,
-                } => {
-                    match self.voices.get_mut(*voice) {
-                        Some(RenderVoice::FrictionModal(network)) => network.set_force_admitted(*mode, *force_n_per_sqrt_kg),
-                        Some(RenderVoice::ModalString(string)) => string.held_force[*mode] = *force_n_per_sqrt_kg,
-                        Some(RenderVoice::MultiContactModal(network)) => network.set_force_admitted(*mode, *force_n_per_sqrt_kg),
-                        Some(RenderVoice::ContactModal(network)) => network.set_force_admitted(*mode, *force_n_per_sqrt_kg),
-                        Some(RenderVoice::CoupledModal(network)) => network.set_force_admitted(*mode, *force_n_per_sqrt_kg),
-                        _ => unreachable!("complete control batch was admitted"),
-                    }
-                }
-                ControlDelta::SetBlowingPressure { voice, pressure_pa } => {
-                    if let Some(RenderVoice::ReedBore(reed)) = self.voices.get_mut(*voice) {
-                        reed.set_blowing_pressure(*pressure_pa);
-                    }
-                }
-                ControlDelta::SetReedClosingForce { voice, force_n } => {
-                    if let Some(RenderVoice::ReedBore(reed)) = self.voices.get_mut(*voice) {
-                        reed.set_closing_force(*force_n);
-                    }
-                }
-            }
+            let control = delta.to_control();
+            let slot = control.target.voice();
+            let lift = self.voices[slot].apply_control(&control)?;
             self.controls_applied.push(ControlRecord {
                 block_index: self.blocks_rendered,
                 delta: *delta,
-                lift: "", // pure input-parameter move; no state lifted
+                lift,
             });
         }
         Ok(())
     }
 
     /// Render exactly one block: advance every voice `out.len()` samples and
-    /// sum their physical pressure into the output. No allocation occurs within
-    /// the pre-sized maximum and no-alloc voices; larger blocks refuse.
+    /// sum their physical pressure into the output in exact slot order. No
+    /// allocation occurs within the pre-sized maximum and no-alloc voices;
+    /// larger blocks refuse.
     /// Ensembles accumulate signed physical pressure with double-double
     /// residuals, preserving quiet sources when louder coherent sources cancel.
     /// The rounded output never feeds back into that sum. Solo voices retain
@@ -1915,20 +2619,7 @@ impl RenderContext {
         }
         for voice in &mut self.voices {
             let scratch = &mut self.scratch[..out.len()];
-            let result = match voice {
-                RenderVoice::FrictionModal(network) => network.step_block(scratch),
-                RenderVoice::BowedString(bow) => {
-                    bow.pressure_block(scratch).map_err(RenderError::Bowed)
-                }
-                RenderVoice::MultiContactModal(network) => network.step_block(scratch),
-                RenderVoice::ContactModal(network) => network.step_block(scratch),
-                RenderVoice::CoupledModal(network) => network.step_block(scratch),
-                RenderVoice::CompactPlate(plate) => plate.step_block(scratch),
-                RenderVoice::ReedBore(reed) => reed.step_block(scratch).map_err(RenderError::Voice),
-                RenderVoice::ModalString(string) => {
-                    string.step_block(scratch).map_err(RenderError::Modal)
-                }
-            };
+            let result = voice.step_block(scratch);
             if let Err(error) = result {
                 self.poisoned = true;
                 return Err(error);
@@ -1990,21 +2681,8 @@ impl RenderContext {
             });
         }
         self.validate_voice_clocks()?;
-        // Admit every bow's complete callback before another voice advances or
-        // output is cleared. A horizon/capacity refusal is not a physics failure.
         for voice in &self.voices {
-            if let RenderVoice::BowedString(bow) = voice {
-                if !bow.state().has_radiation() {
-                    return Err(RenderError::Control {
-                        what: "a mixed bowed voice requires a physical pressure observer",
-                    });
-                }
-                if len > bow.state().max_block_len() || samples > bow.remaining_samples() {
-                    return Err(RenderError::Sizing {
-                        what: "callback exceeds a bowed voice's capacity or performance horizon",
-                    });
-                }
-            }
+            voice.validate_block_len(len)?;
         }
         Ok(())
     }

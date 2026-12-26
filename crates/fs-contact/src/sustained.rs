@@ -11,7 +11,8 @@
 //! Physical admission still requires the receiving owner to check its original
 //! trajectory, contact mode, work, momentum, and energy balances independently.
 
-use fs_material::cohesive::friction::project_tangent_disk;
+use fs_material::cohesive::friction::{TangentDiskProjection, project_tangent_disk_norm};
+use fs_math::eft::fused_mul_add;
 use std::fmt;
 
 /// Work-conjugate sustained directional-friction coordinates.
@@ -147,9 +148,11 @@ pub fn linearize(
     if !normal_trial.is_finite() {
         return Err(ContactLawError::NonFinite("normal trial"));
     }
-    let projected = project_tangent_disk(tangent_trial, capacity)
+    let TangentDiskProjection {
+        projected,
+        input_norm: length,
+    } = project_tangent_disk_norm(tangent_trial, capacity)
         .map_err(|_| ContactLawError::NonFinite("tangent disk projection"))?;
-    let length = tangent_trial[0].hypot(tangent_trial[1]);
     let mut result = ContactLinearization {
         residual_n: [0.0; 3],
         force_derivative: [[0.0; 3]; 3],
@@ -210,6 +213,25 @@ pub fn linearize(
     Ok(result)
 }
 
+// Open and sticking contacts have mostly zero and unit entries. On Wasm a
+// software FMA is expensive even for these exact products. Keep the add for
+// signed zero, and the original summation order for the sliding rows.
+#[inline]
+fn accumulate_derivative(entry: f64, direction: f64, sum: f64) -> f64 {
+    #[cfg(any(target_arch = "wasm32", test))]
+    {
+        if entry == 0.0 || entry.abs() == 1.0 || direction == 0.0 {
+            return entry * direction + sum;
+        }
+        if sum == 0.0 {
+            // Both factors are nonzero. An extra +0 could erase the sign of
+            // a tiny negative product that rounds to -0.
+            return entry * direction;
+        }
+    }
+    fused_mul_add(entry, direction, sum)
+}
+
 impl ContactLinearization {
     /// Apply this fixed derivative to force and path directions.
     ///
@@ -238,10 +260,16 @@ impl ContactLinearization {
         let mut result = [0.0; 3];
         for (row, value) in result.iter_mut().enumerate() {
             for column in 0..3 {
-                *value =
-                    self.force_derivative[row][column].mul_add(force_direction_n[column], *value);
-                *value =
-                    self.path_derivative[row][column].mul_add(path_direction_m[column], *value);
+                *value = accumulate_derivative(
+                    self.force_derivative[row][column],
+                    force_direction_n[column],
+                    *value,
+                );
+                *value = accumulate_derivative(
+                    self.path_derivative[row][column],
+                    path_direction_m[column],
+                    *value,
+                );
             }
             if !value.is_finite() {
                 return Err(ContactLawError::NonFinite("fixed derivative action"));

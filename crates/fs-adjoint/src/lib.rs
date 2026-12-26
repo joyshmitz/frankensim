@@ -22,6 +22,7 @@
 
 #[cfg(feature = "gradient-certs")]
 pub mod certs;
+pub mod compose;
 #[cfg(feature = "dwr-accept")]
 pub mod dwr_accept;
 #[cfg(feature = "explanation-objects")]
@@ -31,15 +32,26 @@ pub mod hessian;
 pub mod ift;
 #[cfg(feature = "diff-mitigations")]
 pub mod mitigate;
+/// Goal-oriented verified QoI interval theorem and independent verifier (`sj31i.25`).
+pub mod qoi_interval;
 pub mod sobolev;
 pub mod timedep;
 #[cfg(feature = "ledger-transpose")]
 pub mod transpose;
 pub mod verify;
 
+pub use compose::{
+    AdjointCompositionError, DerivativeFreeFallback, GradientEvidenceGateReceipt,
+    HybridAdjointOutcome, OperatorFamilyRegistry, OperatorVjpStatus, RegularityAuditRow,
+    compose_hybrid_adjoint, run_gradient_evidence_gate, sparse_linear_operator_vjp,
+    weighted_hodge_star_vjp,
+};
 pub use hadamard::{compliance_shape_gradient, volume_shape_gradient};
 pub use hessian::density_misfit_hvp;
-pub use ift::{AdjointReport, DensityOp, DensityPoisson, ift_gradient_matfree};
+pub use ift::{
+    AdjointReport, DensityOp, DensityPoisson, FallibleAdjointError, FallibleAdjointSolution,
+    ift_gradient_matfree, ift_gradient_matfree_fallible,
+};
 pub use sobolev::sobolev_smooth;
 pub use timedep::{HeatAdjoint, heat_initial_gradient};
 pub use verify::{GradientVerdict, verify_gradient};

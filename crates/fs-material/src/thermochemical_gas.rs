@@ -17,6 +17,8 @@ mod temperature;
 
 /// Original temperature-dependent Wilke/WMS conductivity and interval means.
 pub mod conductivity;
+/// Prepared numerical gas-state queries with full material authority retained.
+pub mod numerical;
 
 /// Conservative density/energy reconstruction and closed-volume gas heating.
 pub mod energy;
@@ -25,12 +27,17 @@ pub mod nonideal;
 /// Explicit binding of verified species, NASA-9 and transport packs.
 pub mod packs;
 
+use std::sync::Arc;
+
 use fs_matdb::{MaterialCard, QueryPoint};
 use fs_qty::semantic::{QuantityKind, SemanticType, ValueForm};
 use fs_qty::{DynViscosity, Pressure, QuantitySpec, Temperature};
 use fs_thermochem::SpeciesId;
 use fs_thermochem::eos::{IdealGasEosEvaluationV1, IdealGasEosV1};
-use fs_thermochem::mixture::{FrozenIdealGasMixtureEvaluationV1, FrozenIdealGasMixtureModelV1};
+use fs_thermochem::mixture::{
+    FrozenIdealGasMixtureEvaluationV1, FrozenIdealGasMixtureModelV1,
+    FrozenIdealGasMixturePropertiesV1,
+};
 use fs_thermochem::transport::{
     WilkeGasViscosityComponentV1, WilkeGasViscosityEvaluationV1, WilkeGasViscosityMixtureV1,
 };
@@ -56,14 +63,52 @@ pub struct SpeciesTransportMaterial {
     pub selection: MaterialPropertySelection,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ThermochemicalGasModelInner {
+    pub(crate) thermodynamics: FrozenIdealGasMixtureModelV1,
+    pub(crate) transport: Vec<SpeciesTransportMaterial>,
+    pub(crate) water_component: Option<usize>,
+    pub(crate) source_packs: Vec<packs::ThermochemicalPackReceipt>,
+}
+
 /// Re-evaluable physical medium. Changing composition or source data constructs
 /// a new model; changing temperature/pressure evaluates the same source laws.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub struct ThermochemicalGasModel {
-    thermodynamics: FrozenIdealGasMixtureModelV1,
-    transport: Vec<SpeciesTransportMaterial>,
-    water_component: Option<usize>,
-    source_packs: Vec<packs::ThermochemicalPackReceipt>,
+    inner: Arc<ThermochemicalGasModelInner>,
+}
+
+impl core::fmt::Debug for ThermochemicalGasModel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ThermochemicalGasModel")
+            .field("thermodynamics", &self.inner.thermodynamics)
+            .field("transport", &self.inner.transport)
+            .field("water_component", &self.inner.water_component)
+            .field("source_packs", &self.inner.source_packs)
+            .finish()
+    }
+}
+
+impl PartialEq for ThermochemicalGasModel {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner
+    }
+}
+
+struct GasThermodynamics {
+    temperature: Temperature,
+    pressure: Pressure,
+    properties: FrozenIdealGasMixturePropertiesV1,
+    eos: IdealGasEosEvaluationV1,
+    gamma: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::thermochemical_gas) struct GasTransportFields {
+    pub(in crate::thermochemical_gas) state: GasState,
+    pub(in crate::thermochemical_gas) transport: FluidTransportState,
+    pub(in crate::thermochemical_gas) internal_energy: f64,
+    pub(in crate::thermochemical_gas) enthalpy: f64,
 }
 
 fn invalid(what: impl Into<String>) -> MaterialError {
@@ -120,22 +165,35 @@ impl ThermochemicalGasModel {
             components.iter().position(|model| model.species() == species)
                 .ok_or_else(|| invalid("explicit water species is absent from the active mixture"))
         }).transpose()?;
-        Ok(Self { thermodynamics, transport, water_component, source_packs: Vec::new() })
+        Ok(Self {
+            inner: Arc::new(ThermochemicalGasModelInner {
+                thermodynamics,
+                transport,
+                water_component,
+                source_packs: Vec::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut ThermochemicalGasModelInner {
+        Arc::make_mut(&mut self.inner)
     }
 
     /// Retained NASA-9 species and canonical composition.
     #[must_use]
-    pub const fn thermodynamics(&self) -> &FrozenIdealGasMixtureModelV1 { &self.thermodynamics }
+    pub fn thermodynamics(&self) -> &FrozenIdealGasMixtureModelV1 {
+        &self.inner.thermodynamics
+    }
     /// Source transport assignments in exactly the same canonical species order.
     #[must_use]
     pub fn transport_materials(&self) -> &[SpeciesTransportMaterial] {
-        &self.transport
+        &self.inner.transport
     }
     /// Pack bindings retained by a source-backed constructor; empty for models
     /// assembled directly from cards. Empty does not assert source authority.
     #[must_use]
     pub fn source_packs(&self) -> &[packs::ThermochemicalPackReceipt] {
-        &self.source_packs
+        &self.inner.source_packs
     }
 
     /// Append the words that name this medium: the mixture
@@ -144,7 +202,7 @@ impl ThermochemicalGasModel {
     /// water component, and every pack receipt with its four fields. Two
     /// models with the same words evaluate alike at every point.
     pub fn identity_words(&self, words: &mut Vec<u64>) {
-        self.thermodynamics.identity_words(words);
+        self.inner.thermodynamics.identity_words(words);
         self.source_identity_words(words);
     }
 
@@ -157,7 +215,7 @@ impl ThermochemicalGasModel {
     /// axes belong to each parcel and are not part of a stream's catalog.
     pub fn catalog_identity_words(&self, words: &mut Vec<u64>) {
         words.push(u64::from_le_bytes(*b"gascat01"));
-        let components = self.thermodynamics.components();
+        let components = self.inner.thermodynamics.components();
         words.push(components.len() as u64);
         for component in components {
             component.identity_words(words);
@@ -169,12 +227,12 @@ impl ThermochemicalGasModel {
     // the original word order so existing closed-parcel identities do not move.
     fn source_identity_words(&self, words: &mut Vec<u64>) {
         use fs_thermochem::byte_words;
-        let Self {
+        let ThermochemicalGasModelInner {
             thermodynamics: _,
             transport,
             water_component,
             source_packs,
-        } = self;
+        } = self.inner.as_ref();
         words.push(transport.len() as u64);
         for assigned in transport {
             let SpeciesTransportMaterial {
@@ -219,7 +277,9 @@ impl ThermochemicalGasModel {
     /// or molar mass. A zero-fraction composition replacement omits its label.
     #[must_use]
     pub fn water_species(&self) -> Option<&SpeciesId> {
-        self.water_component.map(|index| self.thermodynamics.components()[index].species())
+        self.inner
+            .water_component
+            .map(|index| self.inner.thermodynamics.components()[index].species())
     }
 
     /// Replace composition while retaining each active species' NASA-9 law,
@@ -238,7 +298,7 @@ impl ThermochemicalGasModel {
         &self,
         composition: fs_thermochem::Composition,
     ) -> Result<Self, MaterialError> {
-        let components = self.thermodynamics.components();
+        let components = self.inner.thermodynamics.components();
         let fractions = composition.fractions();
         if fractions.len() != components.len() {
             return Err(invalid("replacement composition must cover every source species in canonical order"));
@@ -252,16 +312,17 @@ impl ThermochemicalGasModel {
                 .map_err(|error| failure("active composition", error))?,
         )
         .map_err(|error| failure("composition replacement", error))?;
-        let water = self.water_component.filter(|&index| fractions[index] > 0.0)
+        let water = self.inner.water_component.filter(|&index| fractions[index] > 0.0)
             .map(|index| components[index].species());
         let mut revised = Self::new(
             thermodynamics,
-            active.iter().map(|&index| self.transport[index].clone()).collect(),
+            active.iter().map(|&index| self.inner.transport[index].clone()).collect(),
             water,
         )?;
-        revised.source_packs = self.source_packs.iter().filter(|receipt|
-            revised.thermodynamics.components().iter().any(|component| component.species() == &receipt.species))
+        let surviving = self.inner.source_packs.iter().filter(|receipt|
+            revised.inner.thermodynamics.components().iter().any(|component| component.species() == &receipt.species))
             .cloned().collect();
+        revised.inner_mut().source_packs = surviving;
         Ok(revised)
     }
 
@@ -284,7 +345,7 @@ impl ThermochemicalGasModel {
     pub(crate) fn mole_composition_from_amounts(
         &self, amounts: &[fs_qty::Amount],
     ) -> Result<fs_thermochem::Composition, MaterialError> {
-        if amounts.len() != self.thermodynamics.components().len()
+        if amounts.len() != self.inner.thermodynamics.components().len()
             || amounts.iter().any(|amount| !amount.value().is_finite() || amount.value() < 0.0)
         {
             return Err(invalid("mole amounts must cover every source species and be finite/nonnegative"));
@@ -319,9 +380,10 @@ impl ThermochemicalGasModel {
     ) -> Result<ResolvedThermochemicalGasState, MaterialError> {
         let (temperature, pressure) = coordinates(point)?;
         let water = self
+            .inner
             .water_component
             .ok_or_else(|| invalid("liquid-water phase check needs an explicit water species"))?;
-        let fraction = self.thermodynamics.mole_composition().fractions()[water];
+        let fraction = self.inner.thermodynamics.mole_composition().fractions()[water];
         let saturation = crate::gas::saturation_pressure_water_pa(temperature.value())?;
         if fraction > saturation / pressure.value() {
             return Err(invalid(
@@ -346,18 +408,18 @@ impl ThermochemicalGasModel {
         use crate::phase::condensation::{MINIMUM_TEMPERATURE_K, MAXIMUM_TEMPERATURE_K,
             MINIMUM_PRESSURE_PA, MAXIMUM_PRESSURE_PA};
         let (temperature, pressure) = coordinates(point)?;
-        let water = self.water_component
+        let water = self.inner.water_component
             .ok_or_else(|| invalid("IAPWS liquid-water admission needs an explicit water species"))?;
         if !(MINIMUM_TEMPERATURE_K..=MAXIMUM_TEMPERATURE_K).contains(&temperature.value())
             || !(MINIMUM_PRESSURE_PA..=MAXIMUM_PRESSURE_PA).contains(&pressure.value())
-            || (self.thermodynamics.components()[water].molar_mass().value()
+            || (self.inner.thermodynamics.components()[water].molar_mass().value()
                 / 0.018_015_268 - 1.0).abs() > 1.0e-5
         {
             return Err(invalid("IAPWS moist-gas phase check requires ordinary H2O, 273.16..=323.15 K and 20..=200 kPa"));
         }
         let saturation = fs_thermochem::water::SaturatedWaterState::at_temperature(temperature)
             .map_err(|error| failure("IAPWS saturation", error))?.pressure().value();
-        let partial = self.thermodynamics.mole_composition().fractions()[water] * pressure.value();
+        let partial = self.inner.thermodynamics.mole_composition().fractions()[water] * pressure.value();
         if partial - saturation > 256.0 * f64::EPSILON * saturation {
             return Err(invalid("supersaturated thermochemical gas needs condensation physics"));
         }
@@ -378,9 +440,58 @@ impl ThermochemicalGasModel {
         &self, point: &QueryPoint,
     ) -> Result<ResolvedThermochemicalGasState, MaterialError> {
         let (temperature, pressure) = coordinates(point)?;
-        let thermodynamics = self.thermodynamics.evaluate(temperature, pressure)
+        let thermodynamics = self.inner.thermodynamics.evaluate(temperature, pressure)
             .map_err(|error| failure("thermodynamics", error))?;
-        let properties = thermodynamics.properties();
+        let gas = Self::gas_thermodynamics(temperature, pressure, thermodynamics.properties())?;
+        let requirements = [
+            ScalarPropertyRequirement::try_new("dynamic_viscosity", DynViscosity::DIMS,
+                ScalarAdmissibility::StrictlyPositive).map_err(|error| failure("viscosity requirement", error))?,
+            ScalarPropertyRequirement::try_new(THERMAL_CONDUCTIVITY_PROPERTY, THERMAL_CONDUCTIVITY_DIMS,
+                ScalarAdmissibility::StrictlyPositive).map_err(|error| failure("conductivity requirement", error))?,
+        ];
+        let mut resolved = Vec::with_capacity(self.inner.transport.len());
+        let mut viscosities = Vec::with_capacity(self.inner.transport.len());
+        for (data, species) in self.inner.transport.iter().zip(self.inner.thermodynamics.components()) {
+            let material = resolve_material_state_point(&data.material, point, &requirements, data.selection.clone())
+                .map_err(|error| failure("transport material", error))?;
+            let mu = material.property("dynamic_viscosity")
+                .ok_or_else(|| invalid("missing resolved species viscosity"))?.value_si();
+            viscosities.push(WilkeGasViscosityComponentV1::new(
+                data.species.clone(), species.molar_mass(), DynViscosity::new(mu),
+            ).map_err(|error| failure("species viscosity", error))?);
+            resolved.push(material);
+        }
+        let mole_comp = self.inner.thermodynamics.mole_composition();
+        let mole_sum: f64 = mole_comp.fractions().iter().sum();
+        let wilke_comp = if mole_sum.to_bits() == 1.0_f64.to_bits() {
+            mole_comp.clone()
+        } else {
+            self.inner.thermodynamics.declared_composition().clone()
+        };
+        let viscosity = WilkeGasViscosityMixtureV1::new(
+            gas.temperature, viscosities, wilke_comp,
+        ).map_err(|error| failure("viscosity mixture", error))?
+            .evaluate().map_err(|error| failure("Wilke evaluation", error))?;
+        let fractions = mole_comp.fractions();
+        let conductivity = wms_conductivity(
+            resolved.iter().map(|material| material.property(THERMAL_CONDUCTIVITY_PROPERTY)
+                .map(|property| property.value_si())
+                .ok_or_else(|| invalid("missing resolved species conductivity"))),
+            fractions, viscosity.receipt().denominator_bits(),
+        )?;
+        let fields = self.gas_transport_fields(&gas, viscosity.dynamic_viscosity().value(), conductivity)?;
+        Ok(ResolvedThermochemicalGasState {
+            state: fields.state, thermodynamics, eos: gas.eos,
+            viscosity, components: resolved, transport: fields.transport,
+            specific_internal_energy_j_kg: fields.internal_energy,
+            specific_enthalpy_j_kg: fields.enthalpy,
+            source_packs: self.inner.source_packs.clone(),
+        })
+    }
+
+    fn gas_thermodynamics(
+        temperature: Temperature, pressure: Pressure, properties: FrozenIdealGasMixturePropertiesV1,
+    ) -> Result<GasThermodynamics, MaterialError> {
         let cp = properties.mass_specific_cp().value();
         let cv = properties.mass_specific_cv().value();
         let gamma = cp / cv;
@@ -391,39 +502,17 @@ impl ThermochemicalGasModel {
         let eos = IdealGasEosV1::new(properties.molar_mass())
             .map_err(|error| failure("EOS construction", error))?
             .evaluate_pt(temperature, pressure).map_err(|error| failure("EOS", error))?;
-        let requirements = [
-            ScalarPropertyRequirement::try_new("dynamic_viscosity", DynViscosity::DIMS,
-                ScalarAdmissibility::StrictlyPositive).map_err(|error| failure("viscosity requirement", error))?,
-            ScalarPropertyRequirement::try_new(THERMAL_CONDUCTIVITY_PROPERTY, THERMAL_CONDUCTIVITY_DIMS,
-                ScalarAdmissibility::StrictlyPositive).map_err(|error| failure("conductivity requirement", error))?,
-        ];
-        let mut resolved = Vec::with_capacity(self.transport.len());
-        let mut viscosities = Vec::with_capacity(self.transport.len());
-        for (data, species) in self.transport.iter().zip(self.thermodynamics.components()) {
-            let material = resolve_material_state_point(&data.material, point, &requirements, data.selection.clone())
-                .map_err(|error| failure("transport material", error))?;
-            let mu = material.property("dynamic_viscosity")
-                .ok_or_else(|| invalid("missing resolved species viscosity"))?.value_si();
-            viscosities.push(WilkeGasViscosityComponentV1::new(
-                data.species.clone(), species.molar_mass(), DynViscosity::new(mu),
-            ).map_err(|error| failure("species viscosity", error))?);
-            resolved.push(material);
-        }
-        let viscosity = WilkeGasViscosityMixtureV1::new(
-            temperature, viscosities, self.thermodynamics.mole_composition().clone(),
-        ).map_err(|error| failure("viscosity mixture", error))?
-            .evaluate().map_err(|error| failure("Wilke evaluation", error))?;
-        let fractions = self.thermodynamics.mole_composition().fractions();
-        let conductivity = wms_conductivity(
-            resolved.iter().map(|material| material.property(THERMAL_CONDUCTIVITY_PROPERTY)
-                .map(|property| property.value_si())
-                .ok_or_else(|| invalid("missing resolved species conductivity"))),
-            fractions, viscosity.receipt().denominator_bits(),
-        )?;
-        let density = eos.mass_density().value();
-        let gas_constant = eos.specific_gas_constant().value();
-        let sound_speed = fs_math::det::sqrt(gamma * gas_constant * temperature.value());
-        let mu = viscosity.dynamic_viscosity().value();
+        Ok(GasThermodynamics { temperature, pressure, properties, eos, gamma })
+    }
+
+    fn gas_transport_fields(
+        &self, gas: &GasThermodynamics, mu: f64, conductivity: f64,
+    ) -> Result<GasTransportFields, MaterialError> {
+        let properties = gas.properties;
+        let cp = properties.mass_specific_cp().value();
+        let density = gas.eos.mass_density().value();
+        let gas_constant = gas.eos.specific_gas_constant().value();
+        let sound_speed = fs_math::det::sqrt(gas.gamma * gas_constant * gas.temperature.value());
         let transport = FluidTransportState::try_new(density, cp, conductivity, mu)?;
         let impedance = density * sound_speed;
         let molar_mass = properties.molar_mass().value();
@@ -434,17 +523,15 @@ impl ThermochemicalGasModel {
             return Err(invalid("thermochemical sound speed, impedance or specific energy is unrepresentable"));
         }
         let state = GasState {
-            temperature: temperature.value(), pressure: pressure.value(), density, sound_speed,
-            dynamic_viscosity: mu, thermal_conductivity: conductivity, gamma,
+            temperature: gas.temperature.value(), pressure: gas.pressure.value(), density, sound_speed,
+            dynamic_viscosity: mu, thermal_conductivity: conductivity, gamma: gas.gamma,
             specific_gas_constant: gas_constant, specific_heat_cp: cp,
             prandtl: transport.prandtl(), characteristic_impedance: impedance,
-            water_mole_fraction: self.water_component.map_or(0.0, |index| fractions[index]),
+            water_mole_fraction: self.inner.water_component.map_or(0.0, |index| {
+                self.inner.thermodynamics.mole_composition().fractions()[index]
+            }),
         };
-        Ok(ResolvedThermochemicalGasState {
-            state, thermodynamics, eos, viscosity, components: resolved, transport,
-            specific_internal_energy_j_kg: internal_energy, specific_enthalpy_j_kg: enthalpy,
-            source_packs: self.source_packs.clone(),
-        })
+        Ok(GasTransportFields { state, transport, internal_energy, enthalpy })
     }
 }
 

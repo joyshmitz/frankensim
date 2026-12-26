@@ -22,8 +22,15 @@ pub mod parcel;
 pub mod storage;
 pub(in crate::thermochemical_gas) mod root;
 
-use super::{ResolvedThermochemicalGasState, ThermochemicalGasModel, coordinates, positive, typed};
+use std::sync::{Arc, OnceLock};
+
+use super::{
+    GasTransportFields, ResolvedThermochemicalGasState, ThermochemicalGasModel, coordinates,
+    positive, typed,
+};
 use crate::MaterialError;
+use crate::fluid_transport::FluidTransportState;
+use crate::gas::GasState;
 use fs_matdb::QueryPoint;
 use fs_qty::semantic::QuantityKind;
 use fs_qty::Temperature;
@@ -251,13 +258,64 @@ impl ThermochemicalGasModel {
 
 /// A closed, fixed-volume gas parcel using the same reusable energy closure.
 /// Heat is prescribed energy, not a temperature animation or an implicit reaction.
-#[derive(Clone, Debug, PartialEq)]
 pub struct IsochoricGasParcel {
     model: ThermochemicalGasModel,
-    point: QueryPoint,
-    state: ResolvedThermochemicalGasState,
+    base_point: Arc<QueryPoint>,
+    numeric: GasTransportFields,
+    point_cache: OnceLock<Arc<QueryPoint>>,
+    resolved: OnceLock<Arc<ResolvedThermochemicalGasState>>,
     mass_kg: f64,
     volume_m3: f64,
+}
+
+impl Clone for IsochoricGasParcel {
+    fn clone(&self) -> Self {
+        Self {
+            model: self.model.clone(),
+            base_point: Arc::clone(&self.base_point),
+            numeric: self.numeric,
+            point_cache: self
+                .point_cache
+                .get()
+                .map(|p| OnceLock::from(Arc::clone(p)))
+                .unwrap_or_default(),
+            resolved: self
+                .resolved
+                .get()
+                .map(|s| OnceLock::from(Arc::clone(s)))
+                .unwrap_or_default(),
+            mass_kg: self.mass_kg,
+            volume_m3: self.volume_m3,
+        }
+    }
+}
+
+impl core::fmt::Debug for IsochoricGasParcel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IsochoricGasParcel")
+            .field("model", &self.model)
+            .field("point", self.point())
+            .field("state", self.state())
+            .field("mass_kg", &self.mass_kg)
+            .field("volume_m3", &self.volume_m3)
+            .finish()
+    }
+}
+
+impl PartialEq for IsochoricGasParcel {
+    fn eq(&self, other: &Self) -> bool {
+        if self.mass_kg != other.mass_kg
+            || self.volume_m3 != other.volume_m3
+            || self.numeric != other.numeric
+            || self.model != other.model
+        {
+            return false;
+        }
+        if Arc::ptr_eq(&self.base_point, &other.base_point) {
+            return true;
+        }
+        self.point() == other.point() && self.state() == other.state()
+    }
 }
 /// Energy balance of an accepted parcel update, in coherent SI joules.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,6 +336,66 @@ impl IsochoricGasParcel {
     #[must_use]
     pub const fn model(&self) -> &ThermochemicalGasModel { &self.model }
 
+    pub(super) fn from_resolved(
+        model: ThermochemicalGasModel,
+        point: QueryPoint,
+        state: ResolvedThermochemicalGasState,
+        mass_kg: f64,
+        volume_m3: f64,
+    ) -> Self {
+        let numeric = GasTransportFields {
+            state: *state.state(),
+            transport: state.transport,
+            internal_energy: state.specific_internal_energy_j_kg(),
+            enthalpy: state.specific_enthalpy_j_kg(),
+        };
+        let base_point = Arc::new(point);
+        Self {
+            model,
+            base_point: Arc::clone(&base_point),
+            numeric,
+            point_cache: OnceLock::from(base_point),
+            resolved: OnceLock::from(Arc::new(state)),
+            mass_kg,
+            volume_m3,
+        }
+    }
+
+    pub(super) fn from_verified_fast(
+        model: ThermochemicalGasModel,
+        base_point: Arc<QueryPoint>,
+        numeric: GasTransportFields,
+        mass_kg: f64,
+        volume_m3: f64,
+    ) -> Self {
+        Self {
+            model,
+            base_point,
+            numeric,
+            point_cache: OnceLock::new(),
+            resolved: OnceLock::new(),
+            mass_kg,
+            volume_m3,
+        }
+    }
+
+    pub(super) fn replace_resolved(
+        &mut self,
+        point: QueryPoint,
+        state: ResolvedThermochemicalGasState,
+    ) {
+        self.numeric = GasTransportFields {
+            state: *state.state(),
+            transport: state.transport,
+            internal_energy: state.specific_internal_energy_j_kg(),
+            enthalpy: state.specific_enthalpy_j_kg(),
+        };
+        let base_point = Arc::new(point);
+        self.base_point = Arc::clone(&base_point);
+        self.point_cache = OnceLock::from(base_point);
+        self.resolved = OnceLock::from(Arc::new(state));
+    }
+
     /// Initialize from a source-resolved temperature/pressure and explicit
     /// volume. Mass is rho*V from this SAME state, not an independent density.
     pub fn new(model: ThermochemicalGasModel, point: QueryPoint, volume_m3: f64) -> Result<Self, GasEnergyError> {
@@ -285,11 +403,36 @@ impl IsochoricGasParcel {
         let state = model.evaluate(&point)?;
         let mass_kg = state.state().density * volume_m3;
         if !positive(mass_kg) { return Err(GasEnergyError::Invalid("parcel mass is unrepresentable")); }
-        Ok(Self { model, point, state, mass_kg, volume_m3 })
+        Ok(Self::from_resolved(model, point, state, mass_kg, volume_m3))
     }
     /// Current common medium for fluid, thermal and acoustic observations.
+    ///
+    /// Materializes full source/transport receipts lazily on first call for
+    /// fast-admitted discrete-gradient endpoints.
     #[must_use]
-    pub const fn state(&self) -> &ResolvedThermochemicalGasState { &self.state }
+    pub fn state(&self) -> &ResolvedThermochemicalGasState {
+        self.resolved
+            .get_or_init(|| {
+                Arc::new(
+                    self.model
+                        .evaluate(self.point())
+                        .expect("verified fast-path gas parcel passed exact source/transport admission"),
+                )
+            })
+            .as_ref()
+    }
+    /// Verified numerical gas state without materializing full transport receipts.
+    #[must_use]
+    pub const fn gas_state(&self) -> &GasState { &self.numeric.state }
+    /// Verified mass-specific internal energy [J/kg], including the declared reference.
+    #[must_use]
+    pub const fn specific_internal_energy_j_kg(&self) -> f64 { self.numeric.internal_energy }
+    /// Verified mass-specific enthalpy [J/kg], including the declared reference.
+    #[must_use]
+    pub const fn specific_enthalpy_j_kg(&self) -> f64 { self.numeric.enthalpy }
+    /// Verified fluid transport state without materializing full transport receipts.
+    #[must_use]
+    pub const fn fluid_transport_state(&self) -> FluidTransportState { self.numeric.transport }
     /// Conserved mass [kg].
     #[must_use]
     pub const fn mass_kg(&self) -> f64 { self.mass_kg }
@@ -298,7 +441,20 @@ impl IsochoricGasParcel {
     pub const fn volume_m3(&self) -> f64 { self.volume_m3 }
     /// Complete updated material conditions, including untouched extra axes.
     #[must_use]
-    pub const fn point(&self) -> &QueryPoint { &self.point }
+    pub fn point(&self) -> &QueryPoint {
+        self.point_cache
+            .get_or_init(|| {
+                Arc::new(
+                    updated_point(
+                        &self.base_point,
+                        self.numeric.state.temperature,
+                        self.numeric.state.pressure,
+                    )
+                    .expect("verified fast-path gas parcel coordinates are valid"),
+                )
+            })
+            .as_ref()
+    }
 
     /// Append the words that name this parcel as a reference: its model
     /// ([`ThermochemicalGasModel::identity_words`]), every axis of its point
@@ -308,11 +464,14 @@ impl IsochoricGasParcel {
     /// `axis_quantities`, which return its two maps.
     pub fn identity_words(&self, words: &mut Vec<u64>) {
         use fs_thermochem::byte_words;
+        let point = self.point();
         let Self {
             model,
-            point,
+            base_point: _,
+            numeric: _,
+            point_cache: _,
             // `model.evaluate(point)`, the one place a resolved state comes from.
-            state: _,
+            resolved: _,
             mass_kg,
             volume_m3,
         } = self;
@@ -338,11 +497,13 @@ impl IsochoricGasParcel {
             model: _,
             mass_kg: _,
             // The reference's point at the state's temperature and pressure.
-            point: _,
-            state,
+            base_point: _,
+            point_cache: _,
+            resolved: _,
+            numeric,
             volume_m3,
         } = self;
-        let resolved = state.state();
+        let resolved = &numeric.state;
         words.extend([volume_m3, &resolved.temperature, &resolved.pressure].map(|x| x.to_bits()));
     }
 
@@ -366,24 +527,32 @@ impl IsochoricGasParcel {
         temperature_k: f64,
     ) -> Result<Self, GasEnergyError> {
         let density = self.mass_kg / volume_m3;
-        let pressure_pa = density * self.state.state().specific_gas_constant * temperature_k;
+        let pressure_pa = density * self.numeric.state.specific_gas_constant * temperature_k;
         let given = [volume_m3, temperature_k, density, pressure_pa];
         if !given.into_iter().all(positive) {
             return Err(GasEnergyError::Invalid(
                 "positive finite volume, temperature and pressure required",
             ));
         }
-        let point = updated_point(&self.point, temperature_k, pressure_pa)?;
+        let point = updated_point(&self.base_point, temperature_k, pressure_pa)?;
         let state = self.model.evaluate(&point)?;
         if !((state.state().density / density - 1.0).abs() <= 64.0 * f64::EPSILON) {
             return Err(GasEnergyError::Invalid(
                 "the resolved gas state did not retain the conserved density",
             ));
         }
+        let numeric = GasTransportFields {
+            state: *state.state(),
+            transport: state.transport,
+            internal_energy: state.specific_internal_energy_j_kg(),
+            enthalpy: state.specific_enthalpy_j_kg(),
+        };
         Ok(Self {
             model: self.model.clone(),
-            point,
-            state,
+            base_point: Arc::clone(&self.base_point),
+            numeric,
+            point_cache: OnceLock::from(Arc::new(point)),
+            resolved: OnceLock::from(Arc::new(state)),
             mass_kg: self.mass_kg,
             volume_m3,
         })
@@ -409,23 +578,23 @@ impl IsochoricGasParcel {
         if !change.is_finite() || change == 0.0 || !positive(tolerance_j) {
             return Err(GasEnergyError::Invalid("specific heat input or total energy tolerance is unrepresentable"));
         }
+        let current_point = self.point();
         let solution = self.model.reconstruct_density_internal_energy_increment(
-            &self.point, self.mass_kg / self.volume_m3, change, controls, &mut cancelled,
+            current_point, self.mass_kg / self.volume_m3, change, controls, &mut cancelled,
         )?;
         let stored = self.mass_kg * self.model.thermodynamics().specific_internal_energy_change(
-            Temperature::new(self.state.state().temperature),
+            Temperature::new(self.numeric.state.temperature),
             Temperature::new(solution.state.state().temperature),
         ).map_err(|error| super::failure("parcel heat increment", error))?.value();
         let residual = stored - heat_j;
         if !stored.is_finite() || !residual.is_finite() || residual.abs() > tolerance_j {
             return Err(GasEnergyError::Invalid("accepted parcel did not close the requested joule balance"));
         }
-        let point = updated_point(&self.point, solution.state.state().temperature, solution.state.state().pressure)?;
+        let point = updated_point(current_point, solution.state.state().temperature, solution.state.state().pressure)?;
         poll(&mut cancelled)?;
         let result = GasHeatStep { supplied_heat_j: heat_j, stored_energy_change_j: stored,
             residual_j: residual, iterations: solution.iterations };
-        self.point = point;
-        self.state = solution.state;
+        self.replace_resolved(point, solution.state);
         Ok(result)
     }
 }

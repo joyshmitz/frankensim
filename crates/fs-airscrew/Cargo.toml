@@ -13,7 +13,21 @@ layer = "L3"
 [dependencies]
 fs-airfoil = { path = "../fs-airfoil" }
 fs-blake3 = { path = "../fs-blake3" }
+fs-evidence = { path = "../fs-evidence" }
+fs-exec = { path = "../fs-exec", optional = true }
+fs-ga = { path = "../fs-ga" }
+fs-material = { path = "../fs-material" }
 fs-math = { path = "../fs-math" }
+fs-mbd = { path = "../fs-mbd" }
+fs-ports = { path = "../fs-ports", optional = true }
+fs-wing = { path = "../fs-wing" }
+
+[dev-dependencies]
+fs-alloc = { path = "../fs-alloc" }
+
+[features]
+# Expose `RotorComponent` behind frozen `fs-ports::Component` v1 (bead 3gc12.11.20.4).
+component = ["dep:fs-exec", "dep:fs-ports"]
 
 [lints]
 workspace = true

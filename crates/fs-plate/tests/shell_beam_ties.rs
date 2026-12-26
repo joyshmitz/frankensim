@@ -29,7 +29,8 @@
 //!   MITC3+ (Reissner-Mindlin) with a Timoshenko beam is the consistent pairing for the linear transfer;
 //!   on Kirchhoff CST/DKT shells an off-node Euler-Bernoulli beam converges to a stiffer limit (see
 //!   `tie_beams_to_shells`);
-//! - the refusals: a beam path off the surface, a one-node beam, and the tie budgets at cap and cap+1.
+//! - the refusals: a beam path off the surface, a one-node beam, an orthotropic (wood) section, and the
+//!   tie budgets at cap and cap+1.
 //!
 //! Brace fixture: a cantilevered plate 400 x 200 x 3 mm (clamped along x = 0), isotropic E 10 GPa,
 //! nu 0.3, 450 kg/m3, structured mesh of 2n x n cells; a glued 6 x 10 mm spruce brace (E_L 13.8 GPa,
@@ -40,7 +41,8 @@ use fs_mms::{RefinementLadder, fit_order};
 use fs_modal::{SliceOptions, eigh_gen_dense, slice_window};
 use fs_plate::PlateSection;
 use fs_plate::shell::junction::{
-    BeamOnShell, ShellComponent, TieBudget, TieSide, tie_beams_to_shells, tie_shells,
+    BeamOnShell, BeamSectionClass, ShellComponent, TieBudget, TieSide, tie_beams_to_shells,
+    tie_shells,
 };
 use fs_plate::shell::mitc::{
     ConstraintFrame, MitcBudget, NodalDirectors, ShearShellSection, ShellConstraint, ShellMass,
@@ -496,6 +498,7 @@ fn tie_beam_on(
         },
         side: 1,
         centroid_height_m: 0.5 * BR_H,
+        section_class: BeamSectionClass::Isotropic,
     };
     tie_beams_to_shells(&tied, &components, &[beam], budget, || false)
 }
@@ -900,7 +903,14 @@ fn fold_matrix(mut acc: u64, a: &fs_sparse::Csr) -> u64 {
 /// `assemble_stiffened_shell`, which the piano boards consume (`crowned_board.rs`, `downbearing.rs`). Frozen
 /// on x86_64 Linux in debug and release alike. It is not a cross-ISA claim: the curved fixture's
 /// coordinates use the platform `sin`.
+#[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), allow(dead_code))]
 const LEGACY_BONDED_PENCIL_GOLDEN: u64 = 0x24de_da52_df52_7693;
+
+/// Companion host pin for `aarch64` macOS (frankensim-l2hcg), where the curved fixture's platform
+/// `f64::sin` produces Apple libSystem rounding while `assemble_stiffened_shell` remains bit-identical
+/// across debug and release builds (`0x1048_66a3_b056_08c0` in both modes on `main`).
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const LEGACY_BONDED_PENCIL_GOLDEN_AARCH64_MACOS: u64 = 0x1048_66a3_b056_08c0;
 
 #[test]
 fn g3_legacy_bonded_beam_pencil_golden() {
@@ -917,9 +927,13 @@ fn g3_legacy_bonded_beam_pencil_golden() {
             "release"
         }
     );
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let expected = LEGACY_BONDED_PENCIL_GOLDEN_AARCH64_MACOS;
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    let expected = LEGACY_BONDED_PENCIL_GOLDEN;
     assert_eq!(
-        acc, LEGACY_BONDED_PENCIL_GOLDEN,
-        "the legacy bonded-beam pencil's bits moved: {acc:#018x} vs {LEGACY_BONDED_PENCIL_GOLDEN:#018x}. This is a golden event \
+        acc, expected,
+        "the legacy bonded-beam pencil's bits moved: {acc:#018x} vs {expected:#018x}. This is a golden event \
          (docs/GOLDEN_POLICY.md): name the semantic change, bump STIFFENED_SHELL_BIT_SEMANTICS_VERSION and re-freeze \
          in debug and release; never re-pin silently. The piano boards consume this pencil."
     );
@@ -1045,6 +1059,41 @@ fn g1_off_node_brace_converges() {
             }
         }
         assert!(gated > 0, "{name}: no brace-carried mode to gate");
+    }
+}
+
+#[test]
+fn g0_orthotropic_beam_section_refuses() {
+    let p = plate(8, 0.0);
+    let base = mitc_plate(&p);
+    let thickness = vec![PL_H; p.mesh.nodes.len()];
+    let components = [ShellComponent {
+        id: 0,
+        mesh: &p.mesh,
+        model: &base,
+        nodal_thickness_m: &thickness,
+    }];
+    let tied = tie_shells(&components, &[], budget(), || false).unwrap();
+    let nodes = on_line_nodes(&p);
+    for (class, admitted) in [
+        (BeamSectionClass::Isotropic, true),
+        (BeamSectionClass::Orthotropic, false),
+    ] {
+        let beam = BeamOnShell {
+            beam_nodes_m: &nodes,
+            section_z: [0.0, 0.0, 1.0],
+            section: brace_section(),
+            kind: brace_timoshenko(),
+            master: TieSide {
+                component: 0,
+                nodes: p.line.clone(),
+            },
+            side: 1,
+            centroid_height_m: 0.5 * BR_H,
+            section_class: class,
+        };
+        let result = tie_beams_to_shells(&tied, &components, &[beam], budget(), || false);
+        assert_eq!(result.is_ok(), admitted, "{class:?}");
     }
 }
 

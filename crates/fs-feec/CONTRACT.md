@@ -183,18 +183,45 @@ use exact quadratic-density moments and the logarithmic inverse-density energy.
 The declared quadrature order is a caller-controlled approximation for a general
 field; sampled positivity is not an unsampled material-domain certificate.
 
-This includes the constant/affine scalar bulk-operator slice of
-`frankensim-ext-feec-weighted-operators-vxth`. It does not close that bead's
-high-order, nonlinear/quadrature-point, constitutive-history, or full
-formulation proof lanes. Incidence is unchanged, so its exact algebraic
-sequence remains unchanged; no new claim about PDE stability, eigenmodes,
-boundary/gauge treatment, commuting projection bounds, or continuum error
-follows. No cylindrical connection terms or complete axisymmetric vector PDE
-are supplied. Geometry arrays on the legacy tetrahedral path remain
-caller-supplied and are checked for finite metrics/topology correspondence,
-not independently certified against an embedding. Isolated degrees of
-freedom can have zero rows; material positivity does not certify positive
-definiteness of an arbitrary global constrained/unconstrained problem.
+### Nonlinear Newton iterates, orientation/trace contracts, typed skew/block operators, and formulation proof lanes (`frankensim-ext-feec-weighted-operators-vxth`)
+
+- `orientation::{FormKind, FormOrientation, TraceConvention, OrientationContract, verify_stokes_trace_2d, verify_stokes_trace_3d}`
+  declares explicit primal/dual, straight (inner) vs. twisted (outer) parity,
+  improper-reflection sign (`+1` straight / `-1` twisted), strictly involutive
+  `hodge_dual` parity/degree flips, and executable discrete Stokes/divergence
+  boundary-trace verification on `TriComplex2` and geometrically oriented `TetComplex`.
+  `WeightedMass::{trial_orientation, dual_orientation}` expose the corresponding
+  primal/dual contracts without altering existing matrix layout.
+- `nonlinear::{NonlinearScalarEval, NonlinearMassAssembly, assemble_nonlinear_mass_2d_degree1, assemble_nonlinear_mass_3d}`
+  assembles state-dependent isotropic bulk laws `W(v) = w(|v|^2) I` per Newton
+  iterate on 2-D `TriComplex2` (planar/axisymmetric degree 1) and 3-D `TetComplex`
+  (degrees 1 and 2) using strictly positive degree-5 quadrature (7-point triangle
+  and order-3 Duffy tet). Returns both the secant matrix `M_sec(x)` / residual
+  `r(x) = M_sec(x) x` and the exact Fréchet tangent `J(x) = dr/dx` integrating
+  `W_tan(v) = w I + 2 w' (v ⊗ v)`. Refuses non-positive secant weights, violated
+  strong monotonicity (`w + 2 s w' <= 0`), and inconclusive interval-SPD tangents.
+  Interface laws and history-dependent internal variables stay outside bulk Hodge
+  operators (Doctrine Boundary D2).
+- `block::{OperatorSymmetry, CouplingParity, SkewWeight2, SkewWeight3, AnisoSkewWeight2, AnisoSkewWeight3, TypedOperatorBlock, BlockSpaceSpec, PlacedBlock, TypedBlockOperator, weighted_skew_matrix_2d, weighted_skew_matrix_3d, weighted_aniso_skew_matrix_2d, weighted_aniso_skew_matrix_3d}`
+  assembles bitwise skew-symmetric Hall/gyroscopic operators (`M = -M^T`, zero
+  diagonal, zero quadratic work), combined `SPD + Skew` nonsymmetric operators
+  explicitly tagged `GeneralNonsymmetric` (never `Spd`), and SI-dimensionally
+  balanced coupled multi-field block operators with adjoint-parity and skew-work audits.
+- `formulation::{ExactSequenceWitness, CommutingProjectionWitness, BoundaryGaugeWitness, StabilityWitness, CompactnessWitness, MaterialLawWitness, QuadratureWitness, QoiConvergenceWitness, FormulationProofLane, FormulationCertificate, estimate_spd_coercivity}`
+  provides executable 8-lane formulation proof certification refusing any missing,
+  unverified, singular, spurious-mode, non-monotone, under-integrated, or
+  out-of-order lane. Covered by `tests/weighted_operators_e0b.rs` and the E0b
+  contribution manifest `tests/e2e/new_domains/contributions/vxth/e0b.toml`
+  (`case_id = e0b.weighted_operators`).
+
+Incidence remains unchanged, so `d ∘ d = 0` stays exact bitwise across all weight
+classes; no claim about a PDE extends beyond the witnesses certified in its
+`FormulationCertificate`. No cylindrical connection terms or complete axisymmetric
+vector PDE are supplied. Geometry arrays on the legacy tetrahedral path remain
+caller-supplied and are checked for finite metrics/topology correspondence, not
+independently certified against an embedding. Isolated degrees of freedom can have
+zero rows; material positivity alone does not certify positive definiteness of an
+unconstrained problem.
 
 ## Additional public types and semantics
 
@@ -1162,6 +1189,71 @@ cancellation polls through final publication are covered.
   transform. They do not prove that a caller's complex, basis, cut, relabel,
   refinement, remesh, or topology event has the claimed physical semantics.
 
+## Interior acoustics (M2.4)
+
+**Purpose and layer.** L3 spatial acoustic operators and boundary traces on
+the source mesh, as approved in OD10. The local contracts below specify the
+implemented methods, accepted geometries and numerical limits.
+
+**Public types and semantics.** The work items use these module boundaries.
+The table identifies refinement variables and reference cases from Appendix D
+and the individual Appendix E gates. An axis is active only when changing it
+changes the discretized problem or the error bound.
+
+| Work item and owner | Refinement and error model | Conformance oracle |
+| --- | --- | --- |
+| W1a `acoustics::helmholtz` | Refine mesh size, polynomial order and geometry order independently. Measure eigenvalue error and modal residual, including geometry error near curved walls. | Rigid-box modes and the Helmholtz resonator. |
+| W1b `acoustics::helmholtz::boundary_layer` | Refine surface mesh, geometry and admitted expansion order. Track boundary-layer truncation separately from pressure-field and quadrature errors. | Damped-cylinder complex response against the viscothermal Bessel solution. |
+| W1c `acoustics::thermoviscous` and `acoustics::hybrid` | Refine cross-gap resolution, pressure/velocity/temperature order, trace modes and interface placement. Measure complex propagation and impedance separately. | Analytic narrow-slit damping and the matched tube and overlap controls. |
+| W1d `acoustics::axisymmetric` | Refine meridional mesh, geometry and field order. Vary supported azimuthal content, PML thickness and PML strength separately for truncation and spurious reflection. | Unflanged pipe against Levine–Schwinger, then the specified bell fixture. |
+| W2 `acoustics::helmholtz::multiport` and the material adapters in `fs-couple::cavity_modal::interior::multiport` | Refine boundary trace modes, including evanescent modes, and vary solver tolerance against the original coupled equations. Measure errors in complex pressure and flow, including near cutoffs. | Lefebvre tone-hole finite-element parameters and independent uniform-port controls. |
+| W3a `acoustics::helmholtz` traces, assembled by `fs-couple::cavity_modal::interior::structure` | Refine structural and pressure spaces, interface quadrature and mode count separately. Bound reciprocal interface work and compare against the original-system solve. | Violin A0/A1 trends, bar–resonator gap controls, and the uniform-pressure SharedCavity limit. |
+| W3b `fs-couple::cavity_modal::interior::exterior` | Refine FE and exterior meshes, port mode count, geometry, quadrature and BEM tolerance. Track interface work, complex radiation impedance and far-field error separately. | F-hole radiation, outgoing surface power and prescribed exterior pressure on the shared neck. |
+
+**Invariants.** Preserve conjugate pressure and volume-flow orientation at
+each port. Check reciprocal interface work and passivity on the exact
+coupled operators under the admitted sign and time conventions.
+
+**Error model.** Report geometry, spatial approximation, model truncation,
+modal projection, quadrature and linear-solver errors separately. Each
+acceptance claim needs a measured ladder of at least three rungs on each
+relevant refinement axis. The component contracts define the solver and
+conditioning limits for each operator.
+
+**Determinism.** Use the original operator's ordering and determinism
+class. Evidence for same-build repeatability follows the individual solver
+contract.
+
+`HelmholtzFe::pressure_probe_at_position` retains the local pressure shape
+weights on the original affine or quadratic element. Its bounded position
+inverse is shared with the heterogeneous observation path. A prepared probe
+reads original complex pressure pairs without assembling a material operator.
+
+**Cancellation.** Pass the caller's cancellation gate into the prepared
+operator where its API supports cancellation. Return cancellation before
+publishing a partial response or certificate.
+
+**Unsafe boundary.** The M2.4 composition adds no unsafe boundary.
+
+**Features and dependency direction.** `fs-feec` owns interior operators.
+`fs-couple/resolved-spatial` enables resolved assemblies and is omitted by
+the default drum and piano WebAssembly dependencies. W2 exports pressure
+and flow in FEEC's native representation. The existing
+`fs-couple::cavity_modal::interior::multiport` adapter maps this to
+`fs_duct::compose::TwoPort`; a reverse edge from FEEC to `fs-duct` would
+cycle through `fs-material` and `fs-solver`. W3b joins FE traces and the
+exterior BEM in `fs-couple`, which owns their shared sign conventions and
+budgets. `fs-feec` has no dependency on either coupling layer.
+
+**Conformance tests.** Run the crate's `acoustics::` tests for interior
+operators and the `cavity_modal::interior::` tests in `fs-couple` for
+coupling and typed port conversion. Use the original operator at the strict
+tolerance as a cross-check when comparing a reduced solve.
+
+**No-claim boundaries.** The design table defines acceptance targets. The
+individual work items supply qualification evidence for their functions,
+geometries and frequency bands.
+
 ## Interior Helmholtz acoustics (`acoustics::helmholtz`, bead pexfp.93 M2.4-W1a, first slice)
 
 Home: this crate, as M2.4-W0 prefers (the dependency `fs-feec -> fs-modal` is L3 -> L1; fs-modal's own dev-dependency chain reaches
@@ -1352,6 +1444,30 @@ The frequency, port and reduced-dimension caps refuse invalid work. Cancellation
 is checked around projection, between modes, and in the original LU/substitution;
 no partially prepared factor or extracted matrix is returned. The existing
 volume assembly/static-enrichment cancellation granularity is unchanged.
+
+`acoustics::helmholtz::multiport::sparse::SparseInteriorMultiport` retains the
+complete original pressure FE for prescribed complex port flows, with the same
+ordered signed traces and work normalization. It reuses the original CSR
+volume forms and disjoint isothermal thin-layer wall forms. A real sparse LDL
+factor is retained per frequency. Lossless pressure uses its original real
+dimension. Active wall loss uses the symmetric real embedding of the complex
+operator and reports the separate physical wall work. Caller caps include
+pressure DOFs, native symbolic and numeric work and factor bytes. The sparse
+owner admits up to 256 spatial ports. The dense owner admits up to 64. A failed
+pivot, residual check or cancellation refuses without returning partial data.
+The prescribed-flow solve is subject to unloaded cavity poles. The sparse
+`prepare_scattering` route factors a scaled Robin border with one complex
+auxiliary coordinate per spatial port. A regular loaded operator admits a
+port-coupled pole. The response returns the original pressure amplitudes,
+inward flow and separate wall work. The residual includes the Robin equations,
+and the native budgets include the bordered real dimension and structural
+entries. A failed loaded residual can trigger up to two corrections with the
+retained factor before the original tolerance is checked again. The wall model
+retains its thin-layer validity limits.
+Impedance extraction groups four independent port right-hand sides through
+one factor traversal. Each column retains its pressure residual and wall-work
+checks. Remaining columns and arbitrary simultaneous drives use the single-RHS
+solve.
 
 `new_with_boundary_layers` and `with_thermal_wall` attach the same viscous and
 gas/solid thermal operators to these spatial ports. Port and wall faces cannot

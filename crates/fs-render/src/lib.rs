@@ -30,6 +30,10 @@ pub mod animated_instances;
 pub mod camera;
 #[cfg(feature = "chart-backends")]
 pub mod charts;
+/// Render-only watertight matched-tessellation fracture surface relief and
+/// closed-interface transmissive dielectric seam culling (`0vyf4.13`).
+#[cfg(feature = "chart-backends")]
+pub mod fracture_surface;
 
 #[cfg(feature = "chart-backends")]
 pub mod instances;
@@ -44,6 +48,8 @@ pub mod surface_detail;
 pub mod temporal_accumulation;
 #[cfg(feature = "chart-backends")]
 pub mod tlas;
+#[cfg(feature = "chart-backends")]
+pub mod tlas_sah;
 
 #[cfg(feature = "tracer")]
 pub mod aov;

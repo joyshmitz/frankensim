@@ -48,8 +48,8 @@ use fs_qty::{DIMENSION_COUNT, Dims, Energy, Mass, Power, Temperature, Time};
 
 use super::{
     Carrier, Class, Component, ContractViolation, LoadLine, PortLayout, PortRole, PortSpec,
-    PortTangent, Proposal, Receipt, StageResidual, StepAudit, audit_carried_step,
-    audit_entropy_step, audit_mass_step, audit_step,
+    PortTangent, Proposal, Receipt, ResetAudit, ResetReceipt, StageResidual, StepAudit,
+    audit_carried_step, audit_entropy_step, audit_mass_step, audit_reset, audit_step,
 };
 use crate::Entropy;
 
@@ -333,6 +333,241 @@ where
     component
         .admit(case.state, &first_state, &receipt)
         .map_err(Failure::Owner)?;
+    // Verify any declared zero-dependency bits in `output_input_mask`:
+    // perturbing a cleared input port must leave the corresponding output port
+    // bitwise unchanged whenever the perturbed proposal steps.
+    if ports.len() <= 64 {
+        for (in_port, spec) in ports.iter().enumerate() {
+            let in_range = layout.input_range(in_port);
+            if in_range.is_empty() {
+                continue;
+            }
+            let bit = 1_u64 << in_port;
+            let cleared_outputs: Vec<usize> = (0..ports.len())
+                .filter(|&out_port| {
+                    !layout.output_range(out_port).is_empty()
+                        && (component.output_input_mask(out_port) & bit) == 0
+                })
+                .collect();
+            if cleared_outputs.is_empty() {
+                continue;
+            }
+            let mut probe_in = case.inputs.to_vec();
+            let mut probe_state = case.state.clone();
+            let mut probe_out = vec![f64::NAN; layout.output_len()];
+            // Perturb each scalar slot of `in_port` gently (trying +step then -step
+            // so domain-bounded ports like positive temperature stay in range).
+            let mut tried = false;
+            for &sign in &[1.0_f64, -1.0_f64] {
+                probe_in.copy_from_slice(case.inputs);
+                for slot in in_range.clone() {
+                    let base = probe_in[slot];
+                    let delta = sign * 1.0e-4 * base.abs().max(1.0);
+                    probe_in[slot] = base + delta;
+                }
+                if let Ok(Proposal::Step(_)) = component.propose(
+                    case.state,
+                    case.dt_s,
+                    &probe_in,
+                    &mut probe_state,
+                    &mut probe_out,
+                    cx,
+                ) {
+                    tried = true;
+                    for &out_port in &cleared_outputs {
+                        let out_range = layout.output_range(out_port);
+                        let moved = first_out[out_range.clone()]
+                            .iter()
+                            .zip(&probe_out[out_range])
+                            .any(|(a, b)| a.to_bits() != b.to_bits());
+                        if moved {
+                            return Err(law(
+                                "output_input_mask cleared bit must not depend on that input port",
+                                format!(
+                                    "input port {in_port} ({}) moved output port {out_port} ({})",
+                                    spec.id().as_str(),
+                                    ports[out_port].id().as_str()
+                                ),
+                            ));
+                        }
+                    }
+                    break;
+                }
+            }
+            let _ = tried;
+        }
+
+        // Verify any declared linear (non-nonlinear) active bits in
+        // `output_nonlinear_mask`: the partial derivative of `out_port` with
+        // respect to `in_port` must stay constant along `in_port` AND when
+        // other active inputs shift.
+        let mut active_input_bits = 0_u64;
+        for (in_port, _) in ports.iter().enumerate() {
+            if !layout.input_range(in_port).is_empty() {
+                active_input_bits |= 1_u64 << in_port;
+            }
+        }
+        for out_port in 0..ports.len() {
+            if layout.output_range(out_port).is_empty() {
+                continue;
+            }
+            let dep = component.output_input_mask(out_port) & active_input_bits;
+            let nl = component.output_nonlinear_mask(out_port) & active_input_bits;
+            if (nl & !dep) != 0 {
+                return Err(law(
+                    "output_nonlinear_mask must be a subset of output_input_mask",
+                    format!(
+                        "output port {out_port} ({}): nonlinear_mask={nl:#x} exceeds input_mask={dep:#x}",
+                        ports[out_port].id().as_str()
+                    ),
+                ));
+            }
+        }
+        for (in_port, spec) in ports.iter().enumerate() {
+            let in_range = layout.input_range(in_port);
+            if in_range.is_empty() {
+                continue;
+            }
+            let bit = 1_u64 << in_port;
+            let linear_outputs: Vec<usize> = (0..ports.len())
+                .filter(|&out_port| {
+                    !layout.output_range(out_port).is_empty()
+                        && (component.output_input_mask(out_port) & bit) != 0
+                        && (component.output_nonlinear_mask(out_port) & bit) == 0
+                })
+                .collect();
+            if linear_outputs.is_empty() {
+                continue;
+            }
+            let mut probe_in_1 = case.inputs.to_vec();
+            let mut probe_in_2 = case.inputs.to_vec();
+            let mut probe_state = case.state.clone();
+            let mut out_1 = vec![f64::NAN; layout.output_len()];
+            let mut out_2 = vec![f64::NAN; layout.output_len()];
+            for &sign in &[1.0_f64, -1.0_f64] {
+                probe_in_1.copy_from_slice(case.inputs);
+                probe_in_2.copy_from_slice(case.inputs);
+                let mut norm_h = 0.0_f64;
+                for slot in in_range.clone() {
+                    let base = case.inputs[slot];
+                    let h = sign * 1.0e-3 * base.abs().max(1.0);
+                    probe_in_1[slot] = base + h;
+                    probe_in_2[slot] = base + 2.0 * h;
+                    norm_h = norm_h.max(h.abs());
+                }
+                let ok1 = matches!(
+                    component.propose(
+                        case.state,
+                        case.dt_s,
+                        &probe_in_1,
+                        &mut probe_state,
+                        &mut out_1,
+                        cx,
+                    ),
+                    Ok(Proposal::Step(_))
+                );
+                let ok2 = ok1
+                    && matches!(
+                        component.propose(
+                            case.state,
+                            case.dt_s,
+                            &probe_in_2,
+                            &mut probe_state,
+                            &mut out_2,
+                            cx,
+                        ),
+                        Ok(Proposal::Step(_))
+                    );
+                if ok2 {
+                    for &out_port in &linear_outputs {
+                        let out_range = layout.output_range(out_port);
+                        for idx in out_range {
+                            let slope_a = (out_1[idx] - first_out[idx]) / norm_h;
+                            let slope_b = (out_2[idx] - out_1[idx]) / norm_h;
+                            let scale = slope_a.abs().max(slope_b.abs()).max(1.0);
+                            if (slope_b - slope_a).abs() > 1.0e-5 * scale {
+                                return Err(law(
+                                    "output_nonlinear_mask cleared bit must have constant slope",
+                                    format!(
+                                        "input port {in_port} ({}) moved slope of output port {out_port} ({}) from {slope_a:.6e} to {slope_b:.6e}",
+                                        spec.id().as_str(),
+                                        ports[out_port].id().as_str()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    // Also check cross-term invariance by shifting all other inputs.
+                    let mut shifted_base = case.inputs.to_vec();
+                    let mut shifted_plus = case.inputs.to_vec();
+                    let mut shifted_any = false;
+                    for (other_port, _) in ports.iter().enumerate() {
+                        if other_port == in_port {
+                            continue;
+                        }
+                        for slot in layout.input_range(other_port) {
+                            let base = case.inputs[slot];
+                            let dh = sign * 1.0e-3 * base.abs().max(1.0);
+                            shifted_base[slot] = base + dh;
+                            shifted_plus[slot] = base + dh;
+                            shifted_any = true;
+                        }
+                    }
+                    if shifted_any {
+                        for slot in in_range.clone() {
+                            let base = case.inputs[slot];
+                            let h = sign * 1.0e-3 * base.abs().max(1.0);
+                            shifted_plus[slot] = base + h;
+                        }
+                        let mut out_s0 = vec![f64::NAN; layout.output_len()];
+                        let mut out_s1 = vec![f64::NAN; layout.output_len()];
+                        let ok_s = matches!(
+                            component.propose(
+                                case.state,
+                                case.dt_s,
+                                &shifted_base,
+                                &mut probe_state,
+                                &mut out_s0,
+                                cx,
+                            ),
+                            Ok(Proposal::Step(_))
+                        ) && matches!(
+                            component.propose(
+                                case.state,
+                                case.dt_s,
+                                &shifted_plus,
+                                &mut probe_state,
+                                &mut out_s1,
+                                cx,
+                            ),
+                            Ok(Proposal::Step(_))
+                        );
+                        if ok_s {
+                            for &out_port in &linear_outputs {
+                                let out_range = layout.output_range(out_port);
+                                for idx in out_range {
+                                    let slope_a = (out_1[idx] - first_out[idx]) / norm_h;
+                                    let slope_s = (out_s1[idx] - out_s0[idx]) / norm_h;
+                                    let scale = slope_a.abs().max(slope_s.abs()).max(1.0);
+                                    if (slope_s - slope_a).abs() > 1.0e-5 * scale {
+                                        return Err(law(
+                                            "output_nonlinear_mask cleared bit must have constant slope",
+                                            format!(
+                                                "input port {in_port} ({}) cross-coupled slope of output port {out_port} ({}) from {slope_a:.6e} to {slope_s:.6e}",
+                                                spec.id().as_str(),
+                                                ports[out_port].id().as_str()
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
     Ok(Observed::Stepped {
         receipt,
         audit,
@@ -646,10 +881,17 @@ where
             actual: case.inputs.len(),
         }));
     }
-    let scale = case.inputs.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
-    let step = scale * f64::EPSILON.cbrt();
     for seed in 1..=3_u64 {
-        let d = direction(n_in, seed);
+        let raw = direction(n_in, seed);
+        let scaled: Vec<f64> = case
+            .inputs
+            .iter()
+            .zip(&raw)
+            .map(|(x, r)| r * x.abs().max(1.0))
+            .collect();
+        let norm = scaled.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
+        let step = norm * f64::EPSILON.cbrt();
+        let d: Vec<f64> = scaled.into_iter().map(|v| v / norm).collect();
         let plus: Vec<f64> = case
             .inputs
             .iter()
@@ -1403,7 +1645,8 @@ where
 /// stage unknowns `z_solution`.
 ///
 /// Covered:
-/// 1. Layout and vector lengths (`inputs`, `z_solution` of length `unknowns() > 0`).
+/// 1. Layout and vector lengths (`inputs`, `z_solution` of length `unknowns()`,
+///    including zero for algebraic owners).
 /// 2. `initial_guess` fills a finite starting vector.
 /// 3. `residual` polls `cx` and refuses under a cancelled context.
 /// 4. At `z_solution`, `residual` vanishes within `absolute_tolerance` and its
@@ -1442,12 +1685,6 @@ where
         }));
     }
     let n_z = component.unknowns();
-    if n_z == 0 {
-        return Err(law(
-            "StageResidual exposes at least one unknown",
-            "unknowns() returned 0".to_owned(),
-        ));
-    }
     if z_solution.len() != n_z {
         return Err(Failure::Contract(ContractViolation::VectorLength {
             vector: "z",
@@ -1552,6 +1789,7 @@ where
             case.inputs,
             z_solution,
             &mut accepted_state,
+            cx,
         )
         .map_err(Failure::Owner)?;
     if accepted_state != prop_state {
@@ -2096,4 +2334,102 @@ where
         ));
     }
     Ok(())
+}
+
+/// Check a component's declared guards and `apply_reset` purity, cancellation
+/// polling, passivity, and first-law energy conservation at one event state.
+///
+/// # Errors
+/// Returns the first [`Failure`] found.
+pub fn check_reset<C>(
+    component: &C,
+    state: &C::State,
+    stale: &C::State,
+    inputs: &[f64],
+    triggered: &[usize],
+    cx: &Cx<'_>,
+) -> Result<(ResetReceipt, ResetAudit), Failure<C::Error>>
+where
+    C: Component,
+    C::State: PartialEq + fmt::Debug,
+{
+    let ports = component.ports();
+    let layout = PortLayout::new(ports).map_err(Failure::Contract)?;
+    if inputs.len() != layout.input_len() {
+        return Err(Failure::Contract(ContractViolation::VectorLength {
+            vector: "inputs",
+            expected: layout.input_len(),
+            actual: inputs.len(),
+        }));
+    }
+    let guard_count = component.guard_count();
+    if guard_count > 0 {
+        let mut g1 = vec![f64::NAN; guard_count];
+        let mut g2 = vec![0.0; guard_count];
+        component
+            .eval_guards(state, &mut g1)
+            .map_err(Failure::Owner)?;
+        component
+            .eval_guards(state, &mut g2)
+            .map_err(Failure::Owner)?;
+        for (idx, (&a, &b)) in g1.iter().zip(&g2).enumerate() {
+            if !a.is_finite() {
+                return Err(law(
+                    "eval_guards writes finite values to every guard slot",
+                    format!("guard {idx} was {a}"),
+                ));
+            }
+            if a.to_bits() != b.to_bits() {
+                return Err(law(
+                    "eval_guards is pure and deterministic",
+                    format!("guard {idx} differed: {a} vs {b}"),
+                ));
+            }
+        }
+    }
+    let gate = CancelGate::new_clock_free();
+    gate.request();
+    let cancelled = Cx::new(&gate, cx.arena(), cx.stream_key(), cx.budget(), cx.mode());
+    let mut cancelled_state = stale.clone();
+    if let Ok(receipt) =
+        component.apply_reset(state, inputs, triggered, &mut cancelled_state, &cancelled)
+    {
+        return Err(law(
+            "apply_reset polls cx: a reset asked under a cancelled context is refused",
+            format!("cancelled context gave {receipt:?}"),
+        ));
+    }
+    let before = state.clone();
+    let mut first_state = state.clone();
+    let mut second_state = stale.clone();
+    let first = component
+        .apply_reset(state, inputs, triggered, &mut first_state, cx)
+        .map_err(Failure::Owner)?;
+    let second = component
+        .apply_reset(state, inputs, triggered, &mut second_state, cx)
+        .map_err(Failure::Owner)?;
+    if *state != before {
+        return Err(law(
+            "apply_reset does not change the accepted state",
+            format!("before {before:?}, after {state:?}"),
+        ));
+    }
+    if first_state != second_state {
+        return Err(law(
+            "apply_reset reads nothing from the candidate slot",
+            format!("clean slot gave {first_state:?}, stale slot gave {second_state:?}"),
+        ));
+    }
+    if first != second {
+        return Err(law(
+            "apply_reset is pure: equal arguments give equal receipts",
+            format!("first {first:?}, second {second:?}"),
+        ));
+    }
+    let stored_old = component.stored_energy_j(state).map_err(Failure::Owner)?;
+    let stored_new = component
+        .stored_energy_j(&first_state)
+        .map_err(Failure::Owner)?;
+    let audit = audit_reset(ports, &first, stored_old, stored_new).map_err(Failure::Contract)?;
+    Ok((first, audit))
 }

@@ -10,9 +10,94 @@
 //! cross-format bitwise suites gate it), and the reduction SHAPE —
 //! ascending-column fused chain from +0.0 — is untouched: this is pure
 //! codegen, never reordering. Registered capsule; SAFETY.md beside.
+//! The frontal rank-one path also uses AVX for wider, unfused updates.
 #![allow(unsafe_code)] // registered capsule — see SAFETY.md beside this file
 
+mod frontal;
+
 use crate::Csr;
+use frontal::{front_rank_block, front_rank_one};
+
+/// Subtract a rank-one update from the stored lower triangle.
+/// Keep multiplication and subtraction separately rounded on every route.
+#[inline]
+pub(crate) fn front_rank_one_dispatch<const PACKED: bool>(
+    trailing: &mut [f64],
+    multipliers: &[f64],
+    first: usize,
+    diagonal: f64,
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if multipliers.len() - first >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: an available AVX2 feature implies AVX. The wide kernel uses the same checked
+        // slices and separately rounded operations as the portable kernel.
+        return unsafe { front_rank_one_avx::<PACKED>(trailing, multipliers, first, diagonal) };
+    }
+    front_rank_one::<PACKED>(trailing, multipliers, first, diagonal);
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx")]
+unsafe fn front_rank_one_avx<const PACKED: bool>(
+    trailing: &mut [f64],
+    multipliers: &[f64],
+    first: usize,
+    diagonal: f64,
+) {
+    front_rank_one::<PACKED>(trailing, multipliers, first, diagonal);
+}
+
+pub(crate) fn front_rank_block_dispatch<const PACKED: bool>(
+    trailing: &mut [f64],
+    pivots: &[f64],
+    width: usize,
+    first_pivot: usize,
+    first_column: usize,
+    column_count: usize,
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 implies AVX, and both layouts use the same checked slice code.
+        return unsafe {
+            front_rank_block_avx::<PACKED>(
+                trailing,
+                pivots,
+                width,
+                first_pivot,
+                first_column,
+                column_count,
+            )
+        };
+    }
+    front_rank_block::<PACKED>(
+        trailing,
+        pivots,
+        width,
+        first_pivot,
+        first_column,
+        column_count,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx")]
+unsafe fn front_rank_block_avx<const PACKED: bool>(
+    trailing: &mut [f64],
+    pivots: &[f64],
+    width: usize,
+    first_pivot: usize,
+    first_column: usize,
+    column_count: usize,
+) {
+    front_rank_block::<PACKED>(
+        trailing,
+        pivots,
+        width,
+        first_pivot,
+        first_column,
+        column_count,
+    );
+}
 
 /// Run spmv with FMA codegen when the CPU has it. Safe to call.
 #[inline]
@@ -135,6 +220,7 @@ fma_dispatch!(positive_apply_dispatch, PositiveWhitening<'_>, apply_body, (x: &[
 fma_dispatch!(positive_transpose_dispatch, PositiveWhitening<'_>, transpose_body, (x: &[f64], y: &mut [f64], scratch: &mut [f64], cancelled: &dyn Fn() -> bool) -> Result<(), PositiveFactorError>);
 fma_dispatch!(direct_solve_dispatch, LdltFactor, solve_body, (b: &[f64]) -> Vec<f64>);
 fma_dispatch!(direct_solve_in_place_dispatch, LdltFactor, solve_in_place_body, (values: &mut [f64]));
+fma_dispatch!(direct_solve_four_in_place_dispatch, LdltFactor, solve_columns_in_place_body, (values: &mut [[f64; 4]]));
 fma_dispatch!(bsr_spmv_dispatch, Bsr, spmv_body, (x: &[f64], y: &mut [f64]));
 fma_dispatch!(bsr_spmm_dispatch, Bsr, spmm_body, (x: &[f64], nrhs: usize, y: &mut [f64]));
 fma_dispatch!(bsr_spmm_blocked_dispatch, Bsr, spmm_blocked_body, (x: &[f64], nrhs: usize, y: &mut [f64]));
@@ -145,6 +231,7 @@ fma_dispatch!(sell_spmv_chunked_dispatch, Sell, spmv_chunked_body, (x: &[f64], y
 fma_dispatch!(sell_shard_dispatch, Sell, shard_body, (x: &[f64], lo: usize, hi: usize) -> Vec<(usize, f64)>);
 fma_dispatch!(compact_spmv_dispatch, CsrCompact, spmv_body, (x: &[f64], y: &mut [f64]));
 fma_dispatch!(compact_shard_dispatch, CsrCompact, shard_body, (x: &[f64], lo: usize, hi: usize, mine: &mut [f64]));
+fma_dispatch!(csr_shard_dispatch, Csr, shard_body, (x: &[f64], lo: usize, hi: usize, mine: &mut [f64]));
 fma_dispatch!(spgemm_dispatch, Csr, spgemm_body, (b: &Csr) -> Csr);
 fma_dispatch!(spgemm_sparse_spa_dispatch, Csr, spgemm_sparse_spa_body, (b: &Csr) -> Csr);
 fma_dispatch!(spmm_blocked_dispatch, Csr, spmm_blocked_body, (b: &[f64], nrhs: usize, y: &mut [f64]));
@@ -170,6 +257,7 @@ mod paste_x86 {
     fma_body!(positive_transpose_dispatch, PositiveWhitening<'_>, transpose_body, (x: &[f64], y: &mut [f64], scratch: &mut [f64], cancelled: &dyn Fn() -> bool) -> Result<(), PositiveFactorError>);
     fma_body!(direct_solve_dispatch, LdltFactor, solve_body, (b: &[f64]) -> Vec<f64>);
     fma_body!(direct_solve_in_place_dispatch, LdltFactor, solve_in_place_body, (values: &mut [f64]));
+    fma_body!(direct_solve_four_in_place_dispatch, LdltFactor, solve_columns_in_place_body, (values: &mut [[f64; 4]]));
     fma_body!(bsr_spmv_dispatch, Bsr, spmv_body, (x: &[f64], y: &mut [f64]));
     fma_body!(bsr_spmm_dispatch, Bsr, spmm_body, (x: &[f64], nrhs: usize, y: &mut [f64]));
     fma_body!(bsr_spmm_blocked_dispatch, Bsr, spmm_blocked_body, (x: &[f64], nrhs: usize, y: &mut [f64]));
@@ -180,6 +268,7 @@ mod paste_x86 {
     fma_body!(sell_shard_dispatch, Sell, shard_body, (x: &[f64], lo: usize, hi: usize) -> Vec<(usize, f64)>);
     fma_body!(compact_spmv_dispatch, CsrCompact, spmv_body, (x: &[f64], y: &mut [f64]));
     fma_body!(compact_shard_dispatch, CsrCompact, shard_body, (x: &[f64], lo: usize, hi: usize, mine: &mut [f64]));
+    fma_body!(csr_shard_dispatch, Csr, shard_body, (x: &[f64], lo: usize, hi: usize, mine: &mut [f64]));
     fma_body!(spgemm_dispatch, Csr, spgemm_body, (b: &Csr) -> Csr);
     fma_body!(spgemm_sparse_spa_dispatch, Csr, spgemm_sparse_spa_body, (b: &Csr) -> Csr);
     fma_body!(spmm_blocked_dispatch, Csr, spmm_blocked_body, (b: &[f64], nrhs: usize, y: &mut [f64]));

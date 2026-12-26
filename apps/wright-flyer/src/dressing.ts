@@ -108,18 +108,19 @@ export interface OrvillePose {
 
 /** Top running speed [m/s] — he cannot outrun the machine for long. */
 export const ORVILLE_MAX_MPS = 5.2;
-/** Lateral offset: just beyond the right wingtip (z north = negative;
- * the right wingtip of an east-flying machine points SOUTH = +z). */
-export const ORVILLE_SIDE_OFFSET_M = 7.4;
+/** Lateral offset: 0.6 m beyond the right wingtip, where his left hand reaches the tip's rear spar and his head
+ * clears the wing (z north = negative; the right wingtip of an east-flying machine points SOUTH = +z). */
+export const ORVILLE_SIDE_OFFSET_M = 6.75;
 /** Seconds from letting go to raising the glasses. */
 export const GLASSES_DELAY_S = 1.6;
 
 /** How far along the rail Orville can be at time t while chasing a
- * machine at aircraftX: a hand's reach behind the wingtip fitting,
- * bounded by his legs from a standing start. The scene uses this to
- * LATCH his release point the first off-rail frame. */
+ * machine at aircraftX: a short step behind the wingtip's rear spar,
+ * so his hand rests on it, bounded by his legs from a standing start.
+ * The scene uses this to LATCH his release point the first off-rail
+ * frame. */
 export function orvilleReachableX(t: number, aircraftX: number): number {
-  return Math.min(Math.max(aircraftX - 1.5, 0), ORVILLE_MAX_MPS * t);
+  return Math.min(Math.max(aircraftX - 0.4, 0), ORVILLE_MAX_MPS * t);
 }
 
 export function orvillePose(
@@ -128,10 +129,12 @@ export function orvillePose(
   aircraftX: number,
   releaseX: number | null,
   releaseT: number | null,
-  /** When set (machine down, ground contact), he RUNS to the machine
-   * after watching — starting GLASSES_DELAY_S after release, clamped
-   * to his top speed and a hand's reach short of the wingtip. */
+  /** When set (machine down, ground contact), he RUNS to the machine after watching it land, clamped to his top
+   * speed and a hand's reach short of the wingtip. */
   landedX: number | null = null,
+  /** When the machine touched the sand [s]: the run starts there. Without it the run starts GLASSES_DELAY_S after
+   * the release, wherever a long flight has by then left the machine. */
+  landedT: number | null = null,
 ): OrvillePose {
   // Chasing: clamp his x to what his legs allow from a standing start.
   const reachable = orvilleReachableX(t, aircraftX);
@@ -149,12 +152,14 @@ export function orvillePose(
   const rt = releaseT ?? t;
   const since = Math.max(0, t - rt);
   const coast = Math.min(0.5 * since, 0.6);
-  if (landedX !== null && since >= GLASSES_DELAY_S) {
-    // …then sprint to the machine (the famous run to the landed Flyer).
+  // He watches the machine down, then runs to it: the run is clocked from the landing, never from the release.
+  const runStart = landedT ?? rt + GLASSES_DELAY_S;
+  if (landedX !== null && t >= runStart) {
+    // …then sprint to the machine (the famous run to the landed Flyer), from wherever his coast had stopped.
     const target = landedX - 2.2;
-    const runStart = rt + GLASSES_DELAY_S;
-    const runT = Math.max(0, t - runStart);
-    const x = Math.min(rx + ORVILLE_MAX_MPS * runT, target);
+    const runT = t - runStart;
+    const start = rx + Math.min(0.5 * Math.max(0, runStart - rt), 0.6);
+    const x = Math.min(start + ORVILLE_MAX_MPS * runT, target);
     const moving = x < target - 0.05;
     return {
       x,
@@ -446,13 +451,30 @@ export function emberAt(
 }
 
 /* -------------------- wind-made-visible math ----------------------- */
-/* The December 17 headwind blows FROM the east: the machine flies +x
- * INTO it, so the WIND VELOCITY points -x. Every streamer, flag, and
- * smoke column below advects toward -x, scaled by the scenario's
- * headwind. All closed loops in t — no state, replays identical. */
+/* The scenery takes the engine's own wind at the aircraft. The machine
+ * flies +x into a headwind, so a headwind's velocity points -x: every
+ * streamer, flag and smoke column below is written for that direction
+ * and turned by `SceneWind.turnRad` when the wind comes from elsewhere.
+ * What waves or drifts runs on the length of air that has gone past
+ * (`airRunM`, the integral of the speed), not on speed times time, which
+ * would jump whenever the wind changed. */
 
-/** Headwind the scene renders when no scenario value is supplied. */
-export const DEFAULT_HEADWIND_MPS = 11;
+/** The wind over the ground, as the scenery takes it. */
+export interface SceneWind {
+  /** Horizontal speed [m/s]. */
+  readonly speedMps: number;
+  /** Turn about the vertical from straight down the flight line (-x) [rad]; positive carries towards the aircraft's right. */
+  readonly turnRad: number;
+}
+
+/** Scenery wind from the engine's wind along the flight line and towards the aircraft's right [m/s]. */
+export function sceneWind(alongMps: number, rightMps: number): SceneWind {
+  const speedMps = Math.hypot(alongMps, rightMps);
+  return { speedMps, turnRad: speedMps > 1e-6 ? Math.atan2(rightMps, -alongMps) : 0 };
+}
+
+/** The wind at which the drawn ripples and sand run at their first-drawn pace [m/s]. */
+const PACE_WIND_MPS = 11;
 
 /** One scrub-vegetation placement (launch-relative; y from terrain). */
 export interface ScrubPlacement {
@@ -512,52 +534,73 @@ export function scrubField(
 }
 
 /** Sand streamer ribbon: `segs` points of one low ribbon of sand
- * skittering downwind (-x) from a hash-anchored start. `i` picks the
+ * skittering downwind from a hash-anchored start. `i` picks the
  * streamer, `seg` the point along it. Amplitude grows with wind. */
 export function streamerPoint(
   i: number,
   seg: number,
   segs: number,
-  t: number,
-  windMps: number,
+  airRunM: number,
+  wind: SceneWind,
 ): { x: number; y: number; z: number } {
   const anchorX = -50 + hash01(i * 53 + 3) * 150;
   const anchorZ = -70 + hash01(i * 59 + 7) * 140;
   const lenM = 3.5 + hash01(i * 61 + 11) * 5.5;
   const s = seg / segs;
-  const phase = t * (0.9 + hash01(i * 67 + 13) * 0.7);
+  const phase = (airRunM / PACE_WIND_MPS) * (0.9 + hash01(i * 67 + 13) * 0.7);
   const flutter = Math.sin(phase * 6.1 + s * 9.4 + hash01(i) * 6.28);
   const lift = (0.06 + 0.3 * s) * (0.5 + 0.5 * Math.sin(phase * 3.3 + s * 5.1));
+  const down = s * lenM * (0.6 + wind.speedMps / 14);
+  const across = s * lenM * 0.16 * flutter;
+  const c = Math.cos(wind.turnRad);
+  const n = Math.sin(wind.turnRad);
   return {
-    x: anchorX - s * lenM * (0.6 + windMps / 14),
-    y: 0.05 + lift * (0.4 + windMps / 40) + 0.04 * flutter,
-    z: anchorZ + s * lenM * 0.16 * flutter,
+    x: anchorX - down * c + across * n,
+    y: 0.05 + lift * (0.4 + wind.speedMps / 40) + 0.04 * flutter,
+    z: anchorZ + down * n + across * c,
   };
 }
 
-/** Flag cloth point: `seg`/`segs` along a vertical-hinged strip that
- * streams downwind (-x) from the pole top, with a traveling wave whose
- * speed scales with the wind. FIRE-LOCAL to the pole (caller adds the
- * pole position); y measured DOWN from the truck. */
+/** The camp flag's length and height [m]. */
+export const FLAG_LENGTH_M = 1.45;
+export const FLAG_HEIGHT_M = 0.56;
+/** Wind that holds a light flag halfway up [m/s]. Beaufort force 3, 3.4 to 5.4 m/s, is the force that "extends light flag". */
+const FLAG_HALFWAY_WIND_MPS = 4;
+
+/** How far the flag stands out from hanging straight down [rad]: 0 in calm air, towards a right angle in a gale.
+ * The cloth settles where the wind's push, which grows with the square of its speed, balances the cloth's weight. */
+export function flagAngleRad(windMps: number): number {
+  return Math.atan((windMps / FLAG_HALFWAY_WIND_MPS) ** 2);
+}
+
+/** Width a hanging flag gathers into beside its pole [m]. */
+const FLAG_GATHERED_M = 0.22;
+
+/** Flag cloth: the point `seg`/`segs` along its upper edge (`top`) and the one across the cloth from it (`foot`).
+ * One end stays laced to the pole, whose top is the origin; the rest stands out towards -x by `flagAngleRad`, or
+ * hangs gathered beside the pole, and ripples as the air runs past it. The caller turns it into the wind. */
 export function flagPoint(
   seg: number,
   segs: number,
-  t: number,
+  airRunM: number,
   windMps: number,
-): { x: number; y: number; z: number } {
+): { top: { x: number; y: number; z: number }; foot: { x: number; y: number; z: number } } {
   const s = seg / segs;
-  const wave = Math.sin(t * (2.2 + windMps * 0.35) - s * 7.5);
-  const droop = (1 - Math.min(1, windMps / 8)) * s * s * 1.1;
+  const angle = flagAngleRad(windMps);
+  const out = Math.sin(angle);
+  const down = Math.cos(angle);
+  const z = 0.1 * s * out * Math.sin(airRunM * 0.55 - s * 7.5);
+  const top = { x: -s * FLAG_LENGTH_M * out, y: -s * FLAG_LENGTH_M * down, z };
   return {
-    x: -s * (0.9 + windMps * 0.05),
-    y: -droop + 0.06 * wave * s,
-    z: 0.1 * s * wave,
+    top,
+    foot: { x: top.x - FLAG_GATHERED_M * down * Math.min(1, 3 * s), y: top.y - FLAG_HEIGHT_M * (1 - down * s), z },
   };
 }
 
 /** Campfire smoke: one smokelet in FIRE-LOCAL coordinates rising from
- * the flames and bending downwind (-x) with height. Loops forever;
- * `strength` in [0,1] scales the whole column (0 = no fire). */
+ * the flames and bending downwind (-x) with height, straight up in calm
+ * air. Loops forever; `strength` in [0,1] scales the whole column
+ * (0 = no fire). The caller turns it into the wind. */
 export function smokePuff(
   i: number,
   t: number,
@@ -567,7 +610,7 @@ export function smokePuff(
   const lifeS = 5.5 + hash01(i * 71 + 5) * 3.5;
   const u = FRACT(t / lifeS + hash01(i * 73 + 9));
   const rise = 0.5 + u * (5.5 + hash01(i * 79 + 2) * 2.5);
-  const bend = ((rise * rise) / 40) * (0.5 + windMps / 12);
+  const bend = (rise * rise * windMps) / 310;
   const sway = 0.3 * Math.sin(u * 7 + hash01(i * 83 + 4) * 6.28) * u;
   const fade = u < 0.12 ? u / 0.12 : 1 - (u - 0.12) / 0.88;
   return {

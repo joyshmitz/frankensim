@@ -16,11 +16,22 @@
 //! composition kernel, holding each command across plant substeps. It assumes
 //! an ideal torque actuator. Observers, gain synthesis and closed-loop
 //! stability certification remain separate capabilities.
+//!
+//! [`history`] keeps a zero-allocation ring of time-stamped samples for
+//! transport-delayed actuator commands and multi-rate sensors, with
+//! zero-order-hold, linear and Catmull-Rom cubic Hermite readout and a
+//! drift-free sampling phase. With `component`, `DelayedSignalComponent`
+//! places one such channel on the composition kernel.
 
 #![deny(unsafe_code)]
 
 /// Fixed-period synchronous current control with physical inverter modulation.
 pub mod synchronous;
+
+/// Sampled-data control runtime: typed Clarke/Park convention battery, MTPA +
+/// field-weakening allocation, superdense multirate scheduling, Q16.16 replay,
+/// PLL/Kalman observers with fault-isolation receipts, and PO-23 stability honesty.
+pub mod runtime;
 
 /// Relative-shaft speed regulation with signed torque/power limits.
 pub mod speed;
@@ -28,9 +39,40 @@ pub mod speed;
 /// Authored sampled thermal command derating with an explicit trip latch.
 pub mod thermal;
 
+/// Zero-allocation sample history for delayed and multi-rate signals.
+pub mod history;
+
+/// Composable general actuator family (`ActivationDyn` × `ForceLaw`) with
+/// ergonomic presets, Millard muscle curves, exact analytical derivatives, and
+/// optional `Component` v1 adapter.
+pub mod actuators;
+
+/// Five-state lumped thermal DC motor model with datasheet parameterization,
+/// exact-ZOH LuGre friction, exact-exponential current/thermal integration,
+/// post-clamp cogging, and optional `Component` v1 bond-graph adapter.
+pub mod dcmotor;
+
+/// Electromechanical robotic drivetrain and gearbox models: harmonic / strain-wave
+/// drives (KTE ripple, 3-stage/cubic flexspline compliance, Dahl hysteresis),
+/// QDD planetary gearboxes (backlash deadzone, voltage-limited PMSM envelope),
+/// planetary roller/ball screws with triangle-law crank-slider linkages, cycloidal
+/// reducers, and series-elastic / Capstan-wrap tendon drives.
+pub mod drivetrain;
+
+/// Interactive simulation timeline (`SimHistory` branch-on-resume ring), real-time
+/// `StepControl` pacer with divergence guard, OU exploration noise, and solver telemetry.
+pub mod sim_control;
+
+/// Inertia-normalized 3D interactive spring-damper drag perturbation (`mjv_perturb`).
+pub mod perturb;
+
 /// Sampled speed regulation and held commands on the composition kernel.
 #[cfg(feature = "component")]
 pub mod component;
+
+/// Battery, inverter, synchronous motor and both control loops as one Component.
+#[cfg(feature = "synchronous-drive")]
+pub mod synchronous_drive;
 
 /// A refused controller construction or sample. No proposal is published on an
 /// error, and no caller-owned state is modified.

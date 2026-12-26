@@ -1,5 +1,41 @@
 # fs-wing — CONTRACT
 
+## Ground fixed in world coordinates
+
+`LiftingSurfaceConfig::ground_frame = GroundFrame::World` interprets `ground`
+as a fixed world-space plane. Each window transforms it using the accepted
+shadow pose, including the offset between the body's geometry origin and CG.
+The prepared image system, chordwise circulation shares, strip downwash and
+bound-midpoint velocities refresh together. The default `GroundFrame::Body`
+retains the prescribed body-frame plane.
+
+The plane is sampled at the **start** of the window and frozen during its
+coupled solve. Moving ground geometry therefore has a first-order explicit
+time error; the existing input JVP/VJP are exact for this discretization.
+This does not claim midpoint geometry, a changing wake direction, an unsteady
+wake model or the full Wright Flyer migration. Endpoint ground crossings
+refuse through the existing image-law admission, with no clearance floor.
+Continuous collision detection remains the contact owner's responsibility.
+
+Geometry factors and row buffers belong to transient state workspaces, never
+shared mutable component state or checkpoints. A failed or cancelled refresh
+cannot become a valid cache hit; warm proposals reuse all storage. The model
+identity distinguishes the two ground frames.
+
+Alternatively, `LiftingSurfaceConfig::world_ground = Some(WorldGroundPlane { .. })`
+(mutually exclusive with `ground`) re-poses the world plane at the step midpoint
+`(pos_mid_w, q_mid)` with optional C¹ cubic minimum panel clearance floor/band
+(`clearance_floor_m == 0.0` refuses at/below the plane; non-finite clearance is
+always refused). It adds exact `GroundPlane::image_horseshoe_velocity` mirror
+terms atop the precomputed free-air chordwise row ratios into lazily sized
+transient workspace buffers (`0` bytes when unused, `0` warm allocations when
+active), differentiates ground-plane motion through shared axis-aligned centered
+differences so `jvp` and `vjp` remain exact algebraic transposes, and binds all
+`WorldGroundPlane` parameters into `identity_words`. `lifting_surface_component`
+checks altitude and rotated-CG equivalence against fixed-plane solves, input
+tangents and their transpose, zero warm allocations through a climb, replay
+and refusal recovery, and first-order lift-impulse refinement.
+
 Bead: frankensim-wf-root-guzez.5.3.1 (E4.2-i, Wright Flyer program).
 Spec: COMPREHENSIVE_PLAN §5.2 (ROUND 6 steady state). Conventions:
 frame-conventions-v1 (frd body axes).
@@ -428,3 +464,120 @@ failures, caps, malformed warm vectors and density admission. The existing
 10-case nonlinear, two-case oscillation, six-case Weissinger and six-case hinge
 batteries also pass. These are focused native runs of the actual wing source and
 native solver numerics, not a claim that the complete workspace build passed.
+
+## Prepared allocation-free lattice (`prepared::PreparedLattice`, `3gc12.11.20.2`)
+
+`prepared::PreparedLattice` generalizes panel ownership to dense indexed
+`GenericSurface` / `GenericPanel` descriptors (with `from_legacy` preserving
+first-seen `SurfaceId` order), decouples `geometry_digest` from the freestream
+velocity, assembles the Weissinger-L influence matrix into owned buffers,
+factors it in place via `fs_la::LuWorkspace`, and evaluates the 1-norm
+condition estimate via `fs_la::factor::lu(...).condition_1(...)`. Optional
+mirror ground images use `images::GroundPlane`. Warm linear (`solve_linear_into`),
+wake re-preparation (`reprepare_wake(..., compute_condition = false)`), and
+nonlinear Newton (`solve_nonlinear_into`, backed by
+`fs_solver::solve_fallible_newton_krylov_reuse` + `FallibleNewtonWorkspace`
+with caller-owned warm-start anchors and `Cx` cancellation) perform zero heap
+allocations. Forces sum Kutta–Joukowski `rho * Gamma_j * (V_loc_j x (b_j - a_j))`
+at each bound midpoint including the full lattice-induced velocity so induced
+drag emerges directly without an Oswald factor (`freestream_force_n` is retained
+alongside for exact parity with legacy entry points). All legacy entry points
+and golden digests are unchanged. No claim: `LuWorkspace` uses unblocked FMA
+loops so panel circulations agree with legacy statement-split LU to floating-point
+tolerance rather than bit-for-bit across ISAs.
+
+## `LiftingSurfaceComponent` (`component` feature, `3gc12.11.20.3`)
+
+Behind `component = ["dep:fs-ports"]` (with `fs-exec` already required),
+`component::LiftingSurfaceComponent<S: SectionModel>` exposes all lifting
+surfaces of one rigid body behind a single shared `PreparedLattice` influence
+matrix under the frozen `fs_ports::component::Component` v1 and `PortTangent`
+contracts (`Class::Smooth`, `Send + Sync`, no `RefCell`, `#![deny(unsafe_code)]`).
+Ports: `body_force` (`FlowIn`, 3: `-v_mid_world -> F_world`), `body_torque`
+(`FlowIn`, 3: `-omega_mid_body -> tau_body`), `wind` (`FlowIn`, 3:
+`+v_wind_world -> F_world`), `heat` (`EffortIn`, 1: `T_amb -> -P_diss`),
+optional `control` (`SignalIn`, `n_controls`), optional `incident` (`SignalIn`,
+`3 * n_strips` body-frame wash), and `loads` (`SignalOut`, 4:
+`[L, D, alpha_rad, beta_rad]`).
+
+Setting `LiftingSurfaceConfig::enable_incident_power_port = true` enables
+`incident` as a `MechanicalForceVelocity` `FlowIn` power port instead of the
+prescribed `SignalIn`, independently of `enable_incident_port`. Each strip
+returns the negative of its total body-frame physical force: all of its panel
+Kutta–Joukowski forces plus its profile drag. Quarter-chord pitching moments
+remain on `body_torque`. The incident contribution to incoming mechanical power
+is `-sum_s(F_strip_body[s] dot incident[s])`, included in heat and the receipt.
+This supports reciprocal loading through a power-preserving spatial map; a
+prescribed signal does not carry this power. The power port is declared after
+`loads`, so its effort outputs begin at offset 14 while all existing force,
+torque, heat, and diagnostic offsets remain unchanged. Its input starts at
+`10 + n_controls` in both modes. Existing nonzero-global-speed, positive local
+chordwise-flow, and section Reynolds-domain admissions still apply; the new
+port does not supply a calm-wind/zero-speed aerodynamic closure.
+
+Air density `rho_kg_m3` and dynamic viscosity `mu_pa_s` are explicit constructor
+parameters. `LiftingSurfaceState` carries shadow `(position_world, orientation)`
+advanced with `fs-mbd`'s exact attitude map (`right_exp` when `tau_body == 0`,
+`right_cayley` otherwise) plus the strip circulation warm-start anchor; its
+transient `LuWorkspace` + scratch buffers are excluded from `STATE_CHARTER`,
+`PartialEq`, and checkpoint encoding so warm `propose` performs zero heap
+allocations. Stored energy is `0.0`; positive mechanical dissipation exits on
+`heat` with entropy `P_diss * dt / T_amb`; a negative remainder within
+`negative_power_tolerance_w` goes explicitly into `Receipt::numerical_loss_j`
+(never clamped), and larger negative remainders refuse. `PortTangent` (`jvp` and
+exact discrete transpose `vjp`) solves the exact implicit-function-theorem
+linearization of the nonlinear strip circulation root through the half-step
+Cayley rotation, local kinematics, Reynolds-dependent section polar, and
+Kutta–Joukowski + profile loads. Under pure lateral crosswind (`v_rel_b.x == 0`,
+`v_rel_b.z == 0`, polar singularity `beta = ±pi/2`), angle tangents/adjoints
+`(dalpha, dbeta)` are zeroed symmetrically in `jvp`/`vjp` to avoid `0/0` `NaN`.
+Non-claims: fixed body-frame straight trailing wake (no free-wake rollup or
+unsteady Wagner/Theodorsen lag), and under default `LowSpeedClosure::Refuse`
+zero airspeed (`||v_rel|| == 0`), reversed chordwise flow (`u_c <= 0`), and
+sub-domain Reynolds numbers (`Re < re_min`) refuse.
+
+### Low-speed / calm-wind separated flat-plate closure (`3gc12.11.20.10`)
+
+Opting in with `LiftingSurfaceConfig::low_speed_closure = LowSpeedClosure::SeparatedFlatPlate`
+admits zero global relative airspeed (`||v_rel|| == 0`, projecting diagnostic
+`loads` onto `wake_dir_body` with `alpha_rad = beta_rad = 0`) and classifies each
+strip without heap allocation:
+- `||v_loc|| == 0`: quiescent (`Gamma_s = 0`, `F_s = 0`, `M_{c/4} = 0`).
+- `||v_loc|| > 0` and (`u_c <= 0` or chordwise `Re_c = rho * u_c * c / mu < section.re_min(s)`): zero circulation
+  (`Gamma_s = 0`, `M_{c/4} = 0`) with the strictly passive, globally `C^1`,
+  zero-parameter sum of Rayleigh (1876) / Kirchhoff (1869) normal separated
+  flat-plate pressure drag (`C_N(alpha) = 2 pi sin(alpha) / (4 + pi |sin(alpha)|)`)
+  and Blasius (1908) double-sided laminar tangential skin friction
+  (`C_{D,f} = 8 f''(0) / sqrt(Re_c)`, `f''(0) = 0.33205733621519630`, applied
+  isotropically in the strip tangent plane with chord length `c`).
+- `u_c > 0` and `Re_c >= re_min` (guaranteeing `Re(v_eff) >= re_min`): full coupled lifting-line Newton solve
+  (bit-identical to `LowSpeedClosure::Refuse` whenever all strips are lifting
+  and `||v_rel|| > 0`; `Re > re_max` and forward `|alpha| > max_abs_alpha` still
+  refuse). Exact `jvp` and discrete transpose `vjp` differentiate all three
+  regimes with zero warm allocations. `identity_words` is unchanged for default
+  `LowSpeedClosure::Refuse` and appends tag `0x4C53_4650_0001` for
+  `LowSpeedClosure::SeparatedFlatPlate`. Non-claim: omits 2-D Oseen logarithmic
+  creeping-flow drag enhancement below `Re_c ~ 1` (`< ~7 um/s` at 2 m chord in
+  sea-level air) rather than introducing a fitted crossover threshold, and uses
+  strip chord `c` for oblique/spanwise tangential skin friction.
+
+Incident effort and incident work are included in the exact JVP and discrete
+adjoint. Per-strip force buffers and thread-local derivative workspaces are
+retained so warmed `propose`, `jvp`, and `vjp` calls do not allocate.
+`tests/incident_power.rs` checks analytic drag work, reciprocal effort signs,
+nonuniform strip wash with multiple chordwise panels, component conformance,
+finite-difference tangents, isolated heat/effort adjoints, allocation counts,
+and unchanged domain refusals.
+
+### Lifting-surface configuration identity
+
+Component identity binds the optional ground image (presence, plane normal,
+offset and flatness certificate), the complete strip-to-control CSR mapping,
+and Newton and negative-power acceptance settings. Equal panel geometry and
+flattened control gains do not make different ground conditions or different
+controlled strips interchangeable. Floating zero signs are canonicalized in
+these configuration words; the persistent-state codec is unchanged.
+The incident identity word distinguishes disabled (0), prescribed-signal (1),
+and reciprocal-power (2) modes, preserving existing identities for modes 0/1.
+`tests/lifting_surface_identity.rs` checks these distinctions against changed
+ground-effect loads and opposite rolling moments from the same flap channel.

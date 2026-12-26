@@ -28,20 +28,58 @@ use fs_query::{ConvexSeparation, ConvexSupportMap, QueryError, convex_separation
 
 /// Analytic constant-acceleration contact timing for scalar plane gaps.
 pub mod ballistic;
+/// Metric-carried compliant deformable contact and lagged Coulomb friction (K6).
+pub mod flex_passive_contact;
 /// Source-backed liquid bridge forces, surface work and explicit topology rules.
 pub mod capillary_bridge;
 /// Shared conservative spatial sweep with explicit work budgets.
 pub mod broad_phase;
+/// Canonical symmetric narrowphase pair dispatcher unifying `primitives`,
+/// `multiccd`, `heightfield` (incl. `ConvexHull`), and `sdf`.
+pub mod dispatch;
+/// Planar impulse/contact dynamics for lever escapements over `fs-contact` and `fs-tribo`.
+pub mod escapement;
+/// Penetration-spring + plastic-sink + regularized Coulomb skid/terrain contact.
+pub mod skid;
 /// Solver-independent finite-patch normal laws and their generic port embedding.
 pub mod normal_patch;
+/// Interval-certified continuous speed bounds for Hermite/SLERP rigid-body pose arcs.
+pub mod pose_bounds;
+/// Symmetric analytic primitive narrowphase (plane, sphere, capsule, ellipsoid,
+/// cylinder, box) over the shared `fs-query` primitive kernels.
+pub mod primitives;
+/// Unified `condim` 1/3/4/6 primal proximal contact solver (associated cone,
+/// 3-tier line search, Hager–Zhang CG, opt-in `primalnoslip`; bead `k6d9k.30`).
+pub mod primal_proximal;
+/// Heightfield terrain narrowphase with internal-edge normal-cone clamping and FPS cap reduction.
+pub mod heightfield;
+/// Symmetric general-convex narrowphase adapter (shrunk-core GJK/EPA + MultiCCD).
+pub mod multiccd;
+/// Strict prefix-ordered parallel narrowphase dispatcher (bit-identical across 1..=8 threads).
+pub mod parallel_narrowphase;
+/// SDF-vs-SDF/primitive (`mjc_SDF`) and mesh-vs-SDF (`mjc_MeshSDF`) narrowphase
+/// (bead `frankensim-mujoco-robotics-k6d9k.41`).
+pub mod sdf;
+/// Opt-in `Estimate`-authority rotating-link speculative rigid-body CCD
+/// (bead `frankensim-mujoco-robotics-k6d9k.21`).
+pub mod speculative;
 /// Analytic continuous contact timing for linearly moving sphere centres.
 pub mod swept_sphere;
+/// Continuous-time swept moving-solid BVH and analytic exponential-drag
+/// Lagrangian particle-solid transport (`frankensim-physika-uplift-root-0vyf4.12`).
+pub mod swept_solids;
 
 /// Frictionless single-contact impulse laws with explicit admissibility and work.
 pub mod impact;
+/// MuJoCo-class contact impedance (`solref` / `solimp` / `diagApprox`), surface
+/// material combination (`priority` / `solmix` / `<pair>`), manifold culling,
+/// and deterministic constraint-island discovery.
+pub mod impedance;
 
 /// Simultaneous normal/Coulomb events with complete contact-space coupling.
 pub mod frictional_multicontact;
+/// Persistent contact manifold cache, witness migration, and parallel transport.
+pub mod manifold_cache;
 /// Simultaneous frictionless normal impacts with assembled passivity admission.
 pub mod multicontact;
 
@@ -49,8 +87,23 @@ pub mod multicontact;
 pub mod interface_binding;
 /// Sustained contact force laws against original mechanical displacement paths.
 pub mod sustained;
+/// Davis--Yin 3-operator splitting for statically indeterminate multi-bearing
+/// support redistribution (`frankensim-physika-uplift-root-0vyf4.6`).
+pub mod support_balance;
 /// Solver-facing tangential contact adapters.
 pub mod tangential;
+/// Post-step leaf-center thin-sheet anti-tunneling sweep, multi-pass concave-corner
+/// recovery, and moving-panel static-obstruction casting (`frankensim-physika-uplift-root-0vyf4.5`).
+pub mod thin_sheet_recovery;
+/// Opt-in `[M]` Moonshot barrier-free Augmented Lagrangian IPC for flexible
+/// shells/cloth and circular 1D DER rods (explicit no-claim boundary; bead `k6d9k.39`).
+#[cfg(feature = "ipc-al")]
+pub mod ipc_al;
+/// IPC-family smooth log-barrier contact lane for body-to-body interaction
+/// with interval-checked CCD line search, conditional non-intersection
+/// certificates, lagged smoothed Coulomb friction, local sensitivity scoping,
+/// and explainable lane selection (bead `frankensim-ext-contact-ipc-lane-wmwt`).
+pub mod ipc_barrier;
 
 /// Hard bound on bodies per broad-phase call.
 pub const MAX_CONTACT_BODIES: usize = broad_phase::MAX_SWEEP_ITEMS;

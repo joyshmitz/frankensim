@@ -34,7 +34,16 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use crate::Chart;
+use crate::convert::{
+    CANONICAL_GEOMETRY_UNITS_FRAME_V1, SAMPLED_SDF_ARTIFACT_SCHEMA_V1, SampledSdf,
+};
+use fs_evidence::identity::canonical::{
+    CanonicalEncoder, CanonicalError, CanonicalLimits, CanonicalSchema, ChildSpec, EvidenceNodeId,
+    Field, FieldSpec, SemanticId, StrongIdentity, WireType,
+};
 use fs_evidence::{Certified, Evidence, NumericalCertificate, Op, ProvenanceHash};
 use fs_exec::Cx;
 
@@ -440,6 +449,48 @@ pub struct RouteRequest {
     pub max_cost_s: f64,
 }
 
+/// Registry and observed evidence in deterministic converter-name order.
+pub enum OracleSnapshotSchemaV1 {}
+
+impl CanonicalSchema for OracleSnapshotSchemaV1 {
+    const DOMAIN: &'static str = "org.frankensim.fs-geom.router.oracle.v1";
+    const NAME: &'static str = "router-oracle-snapshot";
+    const VERSION: u32 = 1;
+    const CONTEXT: &'static str =
+        "fsid rep-router-oracle-snapshot-v2, declared and observed edge models";
+    const FIELDS: &'static [FieldSpec] = &[FieldSpec::required("registry", WireType::Bytes)];
+}
+
+/// Exact oracle evidence read by planning, without any claim of origin.
+pub type OracleSnapshotIdV1 = EvidenceNodeId<OracleSnapshotSchemaV1>;
+
+/// Kind-level planning decision under the certified-first Pareto rule.
+pub enum RoutePlanSchemaV1 {}
+
+impl CanonicalSchema for RoutePlanSchemaV1 {
+    const DOMAIN: &'static str = "org.frankensim.fs-geom.router.plan.v1";
+    const NAME: &'static str = "router-plan";
+    const VERSION: u32 = 1;
+    const CONTEXT: &'static str = "chart kinds, certified-first winner, absolute error and seconds";
+    const FIELDS: &'static [FieldSpec] = &[
+        FieldSpec::child_of("oracle", &ChildSpec::for_identity::<OracleSnapshotIdV1>()),
+        FieldSpec::required("from", WireType::Utf8),
+        FieldSpec::required("to", WireType::Utf8),
+        FieldSpec::required("scale", WireType::FiniteF64),
+        FieldSpec::required("max-abs-error", WireType::FiniteF64),
+        FieldSpec::required("max-cost-s", WireType::FiniteF64),
+        FieldSpec::required("policy", WireType::Utf8),
+        FieldSpec::required("filter", WireType::Bytes),
+        FieldSpec::required("route", WireType::OrderedBytes),
+        FieldSpec::required("cost-s", WireType::FiniteF64),
+        FieldSpec::required("abs-error", WireType::FiniteF64),
+        FieldSpec::required("declared-certified", WireType::Bool),
+    ];
+}
+
+/// Identifies a planning decision, without asserting geometry or runner identity.
+pub type RoutePlanIdV1 = SemanticId<RoutePlanSchemaV1>;
+
 /// A winning conversion chain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutePlan {
@@ -450,7 +501,8 @@ pub struct RoutePlan {
     /// Exact request/budgets under which the plan was admitted.
     request: RouteRequest,
     /// Canonical identity of the one-pass oracle snapshot used to plan.
-    oracle_snapshot_root: u64,
+    oracle_snapshot_root: OracleSnapshotIdV1,
+    id: RoutePlanIdV1,
     /// Predicted total cost, seconds.
     predicted_cost_s: f64,
     /// Composed absolute error bound.
@@ -493,8 +545,14 @@ impl RoutePlan {
 
     /// Canonical root of the spec-scoped oracle snapshot used by this plan.
     #[must_use]
-    pub fn oracle_snapshot_root(&self) -> u64 {
+    pub fn oracle_snapshot_root(&self) -> OracleSnapshotIdV1 {
         self.oracle_snapshot_root
+    }
+
+    /// Request, frozen filter decisions, oracle evidence and ordered winner.
+    #[must_use]
+    pub fn id(&self) -> RoutePlanIdV1 {
+        self.id
     }
 }
 
@@ -571,6 +629,8 @@ impl core::error::Error for RouteRefusal {}
 /// infeasibility.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoutePlanError {
+    /// The bounded identity encoder refused the snapshot or decision.
+    Identity(CanonicalError),
     /// A request field is malformed or outside its finite domain.
     InvalidRequest {
         /// Rejected field.
@@ -608,6 +668,7 @@ pub enum RoutePlanError {
 impl fmt::Display for RoutePlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Identity(error) => write!(f, "route identity refused: {error}"),
             Self::InvalidRequest { field, problem } => {
                 write!(f, "invalid route request {field}: {problem}")
             }
@@ -628,6 +689,12 @@ impl fmt::Display for RoutePlanError {
 }
 
 impl core::error::Error for RoutePlanError {}
+
+impl From<CanonicalError> for RoutePlanError {
+    fn from(error: CanonicalError) -> Self {
+        Self::Identity(error)
+    }
+}
 
 impl From<RouteRefusal> for RoutePlanError {
     fn from(refusal: RouteRefusal) -> Self {
@@ -684,13 +751,74 @@ struct EffectiveEdge {
 #[derive(Debug, Clone)]
 struct OracleSnapshot {
     edges: Vec<EffectiveEdge>,
-    root: u64,
+    root: OracleSnapshotIdV1,
+}
+
+// One byte per registered converter in the same name order as the snapshot.
+// A fallback still binds the preferred set that proved infeasible.
+#[derive(Clone, Copy)]
+enum RoutePolicy<'a> {
+    Full,
+    Required(&'a [u8]),
+    Preferred(&'a [u8]),
+    Fallback(&'a [u8]),
+}
+
+impl RoutePolicy<'_> {
+    fn allows(self, index: usize) -> bool {
+        match self {
+            Self::Full | Self::Fallback(_) => true,
+            Self::Required(mask) | Self::Preferred(mask) => mask[index] != 0,
+        }
+    }
+
+    fn decision_id(
+        self,
+        req: &RouteRequest,
+        oracle: OracleSnapshotIdV1,
+        edges: &[String],
+        winner: &Label,
+    ) -> Result<RoutePlanIdV1, CanonicalError> {
+        let (policy, mask) = match self {
+            Self::Full => ("full", &[][..]),
+            Self::Required(mask) => ("required", mask),
+            Self::Preferred(mask) => ("preferred", mask),
+            Self::Fallback(mask) => ("fallback", mask),
+        };
+        // At most 256 names of 256 bytes each plus length frames and a 4096-byte mask.
+        let limits = CanonicalLimits::new(1 << 17, 1 << 17, 16, 256, 4096);
+        Ok(CanonicalEncoder::<RoutePlanIdV1, _>::new(limits, || false)?
+            .child(Field::new(0, "oracle"), oracle)?
+            .utf8(Field::new(1, "from"), &req.from)?
+            .utf8(Field::new(2, "to"), &req.to)?
+            .finite_f64(Field::new(3, "scale"), req.scale)?
+            .finite_f64(Field::new(4, "max-abs-error"), req.max_abs_error)?
+            .finite_f64(Field::new(5, "max-cost-s"), req.max_cost_s)?
+            .utf8(Field::new(6, "policy"), policy)?
+            .bytes(Field::new(7, "filter"), mask)?
+            .ordered_bytes(
+                Field::new(8, "route"),
+                edges.len() as u64,
+                edges.iter().map(String::as_bytes),
+            )?
+            .finite_f64(Field::new(9, "cost-s"), winner.cost)?
+            .finite_f64(Field::new(10, "abs-error"), winner.err)?
+            .flag(
+                Field::new(11, "declared-certified"),
+                winner.uncertified == 0,
+            )?
+            .finish()?
+            .id())
+    }
 }
 
 struct ExecutedRoute {
     receipt: Evidence<f64>,
     measured_cost_s: f64,
     observations: Vec<ValidatedEdgeObservation>,
+    destination_artifact: Option<ChartArtifact>,
+    intermediate_artifacts: Vec<ChartArtifact>,
+    witness_dag: Option<ConversionWitnessDag>,
 }
 
 impl Label {
@@ -779,7 +907,10 @@ impl Router {
 
     /// Effective cost of an edge: measured prediction when the oracle has one,
     /// else the a-priori base cost. Backend failure never aliases missing data.
-    fn edge_cost(spec: &ConverterSpec, oracle: &dyn CostOracle) -> Result<f64, RoutePlanError> {
+    fn edge_cost(
+        spec: &ConverterSpec,
+        oracle: &dyn CostOracle,
+    ) -> Result<(f64, bool), RoutePlanError> {
         let measured =
             oracle
                 .measured_cost_s(spec)
@@ -796,7 +927,7 @@ impl Router {
                 problem: "must be finite and nonnegative".to_string(),
             });
         }
-        Ok(cost)
+        Ok((cost, measured.is_some()))
     }
 
     /// Effective error model: learned observations may only INCREASE an
@@ -806,9 +937,9 @@ impl Router {
     fn edge_error(
         spec: &ConverterSpec,
         oracle: &dyn CostOracle,
-    ) -> Result<ErrorModel, RoutePlanError> {
+    ) -> Result<(ErrorModel, Option<f64>), RoutePlanError> {
         if spec.certified {
-            return Ok(spec.error);
+            return Ok((spec.error, None));
         }
         let measured =
             oracle
@@ -818,27 +949,28 @@ impl Router {
                     field: "measured_error_abs",
                     problem: error.to_string(),
                 })?;
-        match (spec.error, measured) {
-            (ErrorModel::AdditiveAbs(declared), Some(measured)) => {
-                if !measured.is_finite() || measured < 0.0 {
-                    return Err(RoutePlanError::InvalidOracle {
-                        edge: spec.name.clone(),
-                        field: "measured_error_abs",
-                        problem: "must be finite and nonnegative".to_string(),
-                    });
-                }
-                Ok(ErrorModel::AdditiveAbs(declared.max(measured)))
-            }
-            (declared, _) => Ok(declared),
+        if measured.is_some_and(|value| !value.is_finite() || value < 0.0) {
+            return Err(RoutePlanError::InvalidOracle {
+                edge: spec.name.clone(),
+                field: "measured_error_abs",
+                problem: "must be finite and nonnegative".to_string(),
+            });
         }
+        let effective = match (spec.error, measured) {
+            (ErrorModel::AdditiveAbs(declared), Some(value)) => {
+                ErrorModel::AdditiveAbs(declared.max(value))
+            }
+            (declared, _) => declared,
+        };
+        Ok((effective, measured))
     }
 
     fn oracle_snapshot(&self, oracle: &dyn CostOracle) -> Result<OracleSnapshot, RoutePlanError> {
         let mut effective = Vec::with_capacity(self.edges.len());
-        let mut identity = fs_obs::ident::IdentityBuilder::new("rep-router-oracle-snapshot-v1");
+        let mut identity = fs_obs::ident::IdentityBuilder::new("rep-router-oracle-snapshot-v2");
         for spec in &self.edges {
-            let cost = Self::edge_cost(spec, oracle)?;
-            let error = Self::edge_error(spec, oracle)?;
+            let (cost, cost_measured) = Self::edge_cost(spec, oracle)?;
+            let (error, measured_error) = Self::edge_error(spec, oracle)?;
             let (error_tag, error_value) = error.identity_fields();
             identity = identity
                 .str("edge_name", &spec.name)
@@ -848,14 +980,27 @@ impl Router {
                 .u64("declared_error_tag", spec.error.identity_fields().0)
                 .f64_bits("declared_error_value", spec.error.identity_fields().1)
                 .flag("declared_certified", spec.certified)
+                .flag("cost_measured", cost_measured)
                 .f64_bits("effective_cost_s", cost)
+                .flag("error_measured", measured_error.is_some())
+                .f64_bits("measured_error_abs", measured_error.unwrap_or(0.0))
                 .u64("effective_error_tag", error_tag)
                 .f64_bits("effective_error_value", error_value);
             effective.push(EffectiveEdge { cost, error });
         }
+        // Bind the complete framed stream, never the legacy 64-bit root.
+        // Each bounded edge contributes less than 2 KiB including field tags.
+        let limits = CanonicalLimits::new(1 << 24, 1 << 23, 1, 1, 4096);
+        let root = CanonicalEncoder::<OracleSnapshotIdV1, _>::new(limits, || false)?
+            .bytes(
+                Field::new(0, "registry"),
+                identity.finish().canonical_bytes(),
+            )?
+            .finish()?
+            .id();
         Ok(OracleSnapshot {
             edges: effective,
-            root: identity.finish().root(),
+            root,
         })
     }
 
@@ -885,9 +1030,8 @@ impl Router {
         &self,
         req: &RouteRequest,
         snapshot: &OracleSnapshot,
-        include: &dyn Fn(&ConverterSpec) -> bool,
+        policy: RoutePolicy<'_>,
     ) -> Result<Vec<Label>, RoutePlanError> {
-        Self::validate_request(req)?;
         let start = Label {
             cost: 0.0,
             err: 0.0,
@@ -907,7 +1051,10 @@ impl Router {
                 .expect("labels always have a node")
                 .clone();
             for (idx, spec) in self.edges.iter().enumerate() {
-                if !include(spec) || spec.from != at || label.nodes.iter().any(|n| n == &spec.to) {
+                if !policy.allows(idx)
+                    || spec.from != at
+                    || label.nodes.iter().any(|n| n == &spec.to)
+                {
                     continue; // not outgoing, or would revisit (simple paths)
                 }
                 expansions = expansions
@@ -1032,11 +1179,20 @@ impl Router {
         req: &RouteRequest,
         oracle: &dyn CostOracle,
     ) -> Result<RoutePlan, RoutePlanError> {
-        self.plan_with_edge_filter(req, oracle, |_| true)
+        Self::validate_request(req)?;
+        let snapshot = self.oracle_snapshot(oracle)?;
+        self.plan_from_snapshot(req, &snapshot, RoutePolicy::Full)
+    }
+
+    fn freeze_filter(&self, include: impl Fn(&ConverterSpec) -> bool) -> Vec<u8> {
+        self.edges
+            .iter()
+            .map(|spec| u8::from(include(spec)))
+            .collect()
     }
 
     /// Solve while excluding edges that do not satisfy `include`. The filter
-    /// is deterministic policy input; it does not rebuild or clone the graph.
+    /// runs once per registered edge in name order before the search.
     ///
     /// # Errors
     /// Any malformed request/oracle/arithmetic failure or an infeasible
@@ -1047,8 +1203,10 @@ impl Router {
         oracle: &dyn CostOracle,
         include: impl Fn(&ConverterSpec) -> bool,
     ) -> Result<RoutePlan, RoutePlanError> {
+        Self::validate_request(req)?;
         let snapshot = self.oracle_snapshot(oracle)?;
-        self.plan_from_snapshot(req, &snapshot, &include)
+        let mask = self.freeze_filter(include);
+        self.plan_from_snapshot(req, &snapshot, RoutePolicy::Required(&mask))
     }
 
     /// Prefer a filtered route, then fall back to the full graph only when the
@@ -1065,11 +1223,13 @@ impl Router {
         oracle: &dyn CostOracle,
         include: impl Fn(&ConverterSpec) -> bool,
     ) -> Result<RoutePlan, RoutePlanError> {
+        Self::validate_request(req)?;
         let snapshot = self.oracle_snapshot(oracle)?;
-        match self.plan_from_snapshot(req, &snapshot, &include) {
+        let mask = self.freeze_filter(include);
+        match self.plan_from_snapshot(req, &snapshot, RoutePolicy::Preferred(&mask)) {
             Ok(plan) => Ok(plan),
             Err(RoutePlanError::Infeasible(_)) => {
-                self.plan_from_snapshot(req, &snapshot, &|_| true)
+                self.plan_from_snapshot(req, &snapshot, RoutePolicy::Fallback(&mask))
             }
             Err(error) => Err(error),
         }
@@ -1079,16 +1239,18 @@ impl Router {
         &self,
         req: &RouteRequest,
         snapshot: &OracleSnapshot,
-        include: &dyn Fn(&ConverterSpec) -> bool,
+        policy: RoutePolicy<'_>,
     ) -> Result<RoutePlan, RoutePlanError> {
-        let front = self.pareto_front(req, snapshot, include)?;
+        let front = self.pareto_front(req, snapshot, policy)?;
         let admissible: Vec<&Label> = front
             .iter()
             .filter(|l| l.err <= req.max_abs_error && l.cost <= req.max_cost_s)
             .collect();
         if let Some(winner) = self.pick_winner(&admissible) {
+            let edges = self.path_names(&winner.path);
             return Ok(RoutePlan {
-                edges: self.path_names(&winner.path),
+                id: policy.decision_id(req, snapshot.root, &edges, winner)?,
+                edges,
                 planned_specs: winner
                     .path
                     .iter()
@@ -1207,8 +1369,9 @@ impl Router {
         req: &RouteRequest,
         oracle: &dyn CostOracle,
     ) -> Result<RouteExplanation, RoutePlanError> {
+        Self::validate_request(req)?;
         let snapshot = self.oracle_snapshot(oracle)?;
-        let front = self.pareto_front(req, &snapshot, &|_| true)?;
+        let front = self.pareto_front(req, &snapshot, RoutePolicy::Full)?;
         let candidates: Vec<RouteCandidate> = front
             .iter()
             .map(|l| RouteCandidate {
@@ -1274,6 +1437,272 @@ impl Router {
         self.record_and_validate(plan, executed, oracle, cx)
     }
 
+    /// Execute a planned conversion chain with mandatory end-to-end chart
+    /// artifact transport, explicit lineage node/byte budgets, and a rooted
+    /// [`ConversionWitnessDag`] verified before any oracle commit or
+    /// publication (bead `frankensim-epic-foundations-huq.10.1`).
+    ///
+    /// Unlike [`Self::execute`] (which preserves backwards compatibility for
+    /// legacy scalar-only `EdgeRunner`s), `execute_transport` **fails closed**
+    /// if any edge fails to return a digest-verified [`ChartArtifact`] of the
+    /// declared destination representation kind, or if the lineage exceeds
+    /// `lineage_budget`.
+    ///
+    /// # Errors
+    /// [`ExecuteError`] attributed to `<plan>` or the failing edge; on any
+    /// error no oracle observation is committed and no partial value is
+    /// published.
+    pub fn execute_transport(
+        &self,
+        plan: &RoutePlan,
+        source: ChartArtifact,
+        runners: &BTreeMap<String, Box<dyn TransportEdgeRunner>>,
+        oracle: &mut dyn CostOracle,
+        lineage_budget: LineageBudget,
+        cx: &Cx<'_>,
+    ) -> Result<RoutedChartValue, ExecuteError> {
+        self.validate_plan_binding(plan)?;
+        lineage_budget.validate()?;
+        if !source.verify_digest() {
+            return Err(ExecuteError {
+                edge: "<source>".to_string(),
+                kind: ExecuteErrorKind::ArtifactMismatch,
+                detail: "source chart artifact canonical bytes do not match declared content_digest"
+                    .to_string(),
+            });
+        }
+        if source.repr_kind() != plan.request.from {
+            return Err(ExecuteError {
+                edge: "<source>".to_string(),
+                kind: ExecuteErrorKind::ArtifactMismatch,
+                detail: format!(
+                    "source artifact repr_kind {:?} does not match plan source {:?}",
+                    source.repr_kind(),
+                    plan.request.from
+                ),
+            });
+        }
+        let snapshot = self.oracle_snapshot(oracle).map_err(|error| ExecuteError {
+            edge: "<plan>".to_string(),
+            kind: ExecuteErrorKind::OracleRead,
+            detail: error.to_string(),
+        })?;
+        if snapshot.root != plan.oracle_snapshot_root {
+            return Err(ExecuteError {
+                edge: "<plan>".to_string(),
+                kind: ExecuteErrorKind::InvalidPlan,
+                detail: "oracle evidence changed after this plan was admitted".to_string(),
+            });
+        }
+
+        let mut lineage_bytes = source.canonical_bytes().len();
+        if lineage_bytes > lineage_budget.max_lineage_bytes {
+            return Err(ExecuteError {
+                edge: "<source>".to_string(),
+                kind: ExecuteErrorKind::LineageBudgetExceeded,
+                detail: format!(
+                    "source artifact bytes consumed={} exceeds limit={}",
+                    lineage_bytes, lineage_budget.max_lineage_bytes
+                ),
+            });
+        }
+
+        let mut composed = Evidence::exact(
+            0.0,
+            ProvenanceHash::of_bytes(b"rep-router-identity-error-v1"),
+        );
+        let mut total_cost = 0.0;
+        let mut observations = Vec::with_capacity(plan.edges.len());
+        let mut intermediates = Vec::with_capacity(plan.edges.len().saturating_sub(1));
+        let mut witness_nodes: Vec<ConversionWitnessNode> = Vec::with_capacity(plan.edges.len());
+        let mut current = source.clone();
+
+        for (step_idx, (edge, planned_spec)) in
+            plan.edges.iter().zip(&plan.planned_specs).enumerate()
+        {
+            cx.checkpoint().map_err(|_| ExecuteError {
+                edge: edge.clone(),
+                kind: ExecuteErrorKind::Cancelled,
+                detail: "route cancellation requested before edge execution".to_string(),
+            })?;
+            let next_nodes = witness_nodes.len().checked_add(1).ok_or_else(|| ExecuteError {
+                edge: edge.clone(),
+                kind: ExecuteErrorKind::LineageBudgetExceeded,
+                detail: format!(
+                    "lineage node count overflow against limit={}",
+                    lineage_budget.max_lineage_nodes
+                ),
+            })?;
+            if next_nodes > lineage_budget.max_lineage_nodes {
+                return Err(ExecuteError {
+                    edge: edge.clone(),
+                    kind: ExecuteErrorKind::LineageBudgetExceeded,
+                    detail: format!(
+                        "lineage nodes consumed={next_nodes} exceeds limit={}",
+                        lineage_budget.max_lineage_nodes
+                    ),
+                });
+            }
+
+            let runner = runners.get(edge).ok_or_else(|| ExecuteError {
+                edge: edge.clone(),
+                kind: ExecuteErrorKind::MissingRunner,
+                detail: "no transport runner registered for this edge".to_string(),
+            })?;
+            let outcome = runner.convert(&current, cx).map_err(|detail| ExecuteError {
+                edge: edge.clone(),
+                kind: ExecuteErrorKind::Runner,
+                detail,
+            })?;
+            if planned_spec.certified && outcome.evidence_class() != EdgeEvidenceClass::Certified {
+                return Err(ExecuteError {
+                    edge: edge.clone(),
+                    kind: ExecuteErrorKind::Evidence,
+                    detail: "certified converter returned only estimated evidence".to_string(),
+                });
+            }
+            let measured_cost_s = outcome.measured_cost_s();
+            let evidence_class = outcome.evidence_class();
+            let (receipt, artifact_opt, policy_opt) = outcome.into_parts();
+            let next_artifact = artifact_opt.ok_or_else(|| ExecuteError {
+                edge: edge.clone(),
+                kind: ExecuteErrorKind::MissingArtifact,
+                detail: "transport converter returned no destination ChartArtifact".to_string(),
+            })?;
+            if !next_artifact.verify_digest() {
+                return Err(ExecuteError {
+                    edge: edge.clone(),
+                    kind: ExecuteErrorKind::ArtifactMismatch,
+                    detail: "edge destination artifact canonical bytes do not match content_digest"
+                        .to_string(),
+                });
+            }
+            if next_artifact.repr_kind() != planned_spec.to {
+                return Err(ExecuteError {
+                    edge: edge.clone(),
+                    kind: ExecuteErrorKind::ArtifactMismatch,
+                    detail: format!(
+                        "edge produced repr_kind {:?}, expected {:?}",
+                        next_artifact.repr_kind(),
+                        planned_spec.to
+                    ),
+                });
+            }
+            let next_bytes = lineage_bytes
+                .checked_add(next_artifact.canonical_bytes().len())
+                .ok_or_else(|| ExecuteError {
+                    edge: edge.clone(),
+                    kind: ExecuteErrorKind::LineageBudgetExceeded,
+                    detail: format!(
+                        "lineage byte count overflow against limit={}",
+                        lineage_budget.max_lineage_bytes
+                    ),
+                })?;
+            if next_bytes > lineage_budget.max_lineage_bytes {
+                return Err(ExecuteError {
+                    edge: edge.clone(),
+                    kind: ExecuteErrorKind::LineageBudgetExceeded,
+                    detail: format!(
+                        "lineage bytes consumed={next_bytes} exceeds limit={}",
+                        lineage_budget.max_lineage_bytes
+                    ),
+                });
+            }
+            lineage_bytes = next_bytes;
+
+            total_cost += measured_cost_s;
+            if !total_cost.is_finite() {
+                return Err(ExecuteError {
+                    edge: edge.clone(),
+                    kind: ExecuteErrorKind::Arithmetic,
+                    detail: "measured chain cost overflowed the finite domain".to_string(),
+                });
+            }
+            composed = Self::compose_actual(&composed, &receipt, planned_spec, edge)?;
+
+            let policy_digest = policy_opt.unwrap_or(receipt.provenance);
+            let ordered_inputs = if let Some(prev) = witness_nodes.last() {
+                vec![prev.node_id, current.content_digest(), policy_digest]
+            } else {
+                vec![current.content_digest(), policy_digest]
+            };
+            let witness_node = ConversionWitnessNode::new(
+                next_artifact.schema_id().to_string(),
+                edge.clone(),
+                planned_spec.from.clone(),
+                planned_spec.to.clone(),
+                next_artifact.units_frame().to_string(),
+                current.content_digest(),
+                next_artifact.content_digest(),
+                policy_digest,
+                receipt.numerical.lo,
+                receipt.qoi,
+                receipt.numerical.hi,
+                evidence_class,
+                ordered_inputs,
+            );
+            witness_nodes.push(witness_node);
+
+            observations.push(ValidatedEdgeObservation {
+                spec: planned_spec.clone(),
+                cost_s: measured_cost_s,
+                conservative_error_abs: receipt.numerical.hi,
+                evidence_class,
+                provenance: receipt.provenance,
+            });
+            if step_idx + 1 < plan.edges.len() {
+                intermediates.push(next_artifact.clone());
+            }
+            current = next_artifact;
+        }
+
+        if current.repr_kind() != plan.request.to {
+            return Err(ExecuteError {
+                edge: plan
+                    .edges
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "<identity-route>".to_string()),
+                kind: ExecuteErrorKind::ArtifactMismatch,
+                detail: format!(
+                    "final destination artifact repr_kind {:?} does not match plan destination {:?}",
+                    current.repr_kind(),
+                    plan.request.to
+                ),
+            });
+        }
+
+        let dag = ConversionWitnessDag::build(
+            plan.id,
+            plan.edges.clone(),
+            source.content_digest(),
+            current.content_digest(),
+            composed.numerical.lo,
+            composed.qoi,
+            composed.numerical.hi,
+            witness_nodes,
+            lineage_bytes,
+        );
+        dag.verify_closure(&source, &intermediates, &current)?;
+
+        let executed = ExecutedRoute {
+            receipt: composed,
+            measured_cost_s: total_cost,
+            observations,
+            destination_artifact: Some(current.clone()),
+            intermediate_artifacts: intermediates.clone(),
+            witness_dag: Some(dag.clone()),
+        };
+        let chain = self.record_and_validate(plan, executed, oracle, cx)?;
+        Ok(RoutedChartValue {
+            chain,
+            source_artifact: source,
+            intermediate_artifacts: intermediates,
+            destination_artifact: current,
+            witness_dag: dag,
+        })
+    }
+
     fn validate_plan_binding(&self, plan: &RoutePlan) -> Result<(), ExecuteError> {
         if plan.edges.len() != plan.planned_specs.len() {
             return Err(ExecuteError {
@@ -1306,13 +1735,41 @@ impl Router {
         );
         let mut total_cost = 0.0;
         let mut observations = Vec::with_capacity(plan.edges.len());
-        for (edge, planned_spec) in plan.edges.iter().zip(&plan.planned_specs) {
+        let mut artifacts: Vec<ChartArtifact> = Vec::new();
+        for (step_idx, (edge, planned_spec)) in
+            plan.edges.iter().zip(&plan.planned_specs).enumerate()
+        {
             cx.checkpoint().map_err(|_| ExecuteError {
                 edge: edge.clone(),
                 kind: ExecuteErrorKind::Cancelled,
                 detail: "route cancellation requested before edge execution".to_string(),
             })?;
-            let (receipt, observation) = Self::run_edge(edge, planned_spec, runners, cx)?;
+            let (receipt, observation, artifact_opt) =
+                Self::run_edge(edge, planned_spec, runners, cx)?;
+            if let Some(artifact) = artifact_opt {
+                if !artifact.verify_digest() {
+                    return Err(ExecuteError {
+                        edge: edge.clone(),
+                        kind: ExecuteErrorKind::ArtifactMismatch,
+                        detail: "edge artifact canonical bytes do not match declared content_digest"
+                            .to_string(),
+                    });
+                }
+                if artifact.repr_kind() != planned_spec.to {
+                    return Err(ExecuteError {
+                        edge: edge.clone(),
+                        kind: ExecuteErrorKind::ArtifactMismatch,
+                        detail: format!(
+                            "edge produced repr_kind {:?}, expected {:?}",
+                            artifact.repr_kind(),
+                            planned_spec.to
+                        ),
+                    });
+                }
+                if step_idx == artifacts.len() {
+                    artifacts.push(artifact);
+                }
+            }
             total_cost += observation.cost_s;
             if !total_cost.is_finite() {
                 return Err(ExecuteError {
@@ -1324,10 +1781,20 @@ impl Router {
             composed = Self::compose_actual(&composed, &receipt, planned_spec, edge)?;
             observations.push(observation);
         }
+        let (destination_artifact, intermediate_artifacts) =
+            if !plan.edges.is_empty() && artifacts.len() == plan.edges.len() {
+                let dst = artifacts.pop();
+                (dst, artifacts)
+            } else {
+                (None, Vec::new())
+            };
         Ok(ExecutedRoute {
             receipt: composed,
             measured_cost_s: total_cost,
             observations,
+            destination_artifact,
+            intermediate_artifacts,
+            witness_dag: None,
         })
     }
 
@@ -1336,7 +1803,7 @@ impl Router {
         planned_spec: &ConverterSpec,
         runners: &BTreeMap<String, Box<dyn EdgeRunner>>,
         cx: &Cx<'_>,
-    ) -> Result<(Evidence<f64>, ValidatedEdgeObservation), ExecuteError> {
+    ) -> Result<(Evidence<f64>, ValidatedEdgeObservation, Option<ChartArtifact>), ExecuteError> {
         let runner = runners.get(edge).ok_or_else(|| ExecuteError {
             edge: edge.to_string(),
             kind: ExecuteErrorKind::MissingRunner,
@@ -1356,7 +1823,7 @@ impl Router {
         }
         let measured_cost_s = outcome.measured_cost_s();
         let evidence_class = outcome.evidence_class();
-        let receipt = outcome.into_receipt();
+        let (receipt, artifact_opt, _) = outcome.into_parts();
         let observation = ValidatedEdgeObservation {
             spec: planned_spec.clone(),
             cost_s: measured_cost_s,
@@ -1364,7 +1831,7 @@ impl Router {
             evidence_class,
             provenance: receipt.provenance,
         };
-        Ok((receipt, observation))
+        Ok((receipt, observation, artifact_opt))
     }
 
     fn compose_actual(
@@ -1479,15 +1946,18 @@ impl Router {
         oracle: &mut dyn CostOracle,
         cx: &Cx<'_>,
     ) -> Result<ChainOutcome, ExecuteError> {
-        cx.checkpoint().map_err(|_| ExecuteError {
-            edge: plan
-                .edges
-                .last()
-                .cloned()
-                .unwrap_or_else(|| "<identity-route>".to_string()),
-            kind: ExecuteErrorKind::Cancelled,
-            detail: "route cancellation requested before evidence persistence".to_string(),
-        })?;
+        let check_publication = || {
+            cx.checkpoint().map_err(|_| ExecuteError {
+                edge: plan
+                    .edges
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "<identity-route>".to_string()),
+                kind: ExecuteErrorKind::Cancelled,
+                detail: "route cancellation requested before evidence persistence".to_string(),
+            })
+        };
+        check_publication()?;
         let current_snapshot = self.oracle_snapshot(oracle).map_err(|error| ExecuteError {
             edge: "<plan>".to_string(),
             kind: ExecuteErrorKind::OracleRead,
@@ -1522,6 +1992,8 @@ impl Router {
             kind: ExecuteErrorKind::PlanContradiction,
             detail: contradiction_details.join("; "),
         });
+        // The final snapshot can call a live backend after the previous poll.
+        check_publication()?;
         let mut record_error = None;
         if !executed.observations.is_empty()
             && let Err(error) = oracle.record_batch(&executed.observations)
@@ -1551,9 +2023,616 @@ impl Router {
             (None, None) => {}
         }
         Ok(ChainOutcome {
+            plan_id: plan.id,
             receipt: executed.receipt,
             measured_cost_s: executed.measured_cost_s,
+            destination_artifact: executed.destination_artifact,
+            intermediate_artifacts: executed.intermediate_artifacts,
+            witness_dag: executed.witness_dag,
         })
+    }
+}
+
+/// Default maximum witness nodes retained in one conversion lineage DAG.
+pub const DEFAULT_MAX_LINEAGE_NODES: usize = 1024;
+
+/// Default maximum total canonical artifact bytes retained across a routed
+/// conversion chain (`64 MiB`).
+pub const DEFAULT_MAX_LINEAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Domain separator for individual [`ConversionWitnessNode`] hashes.
+pub const CONVERSION_WITNESS_NODE_DOMAIN_V1: &str = "fs-geom/conversion-witness-node/v1";
+
+/// Domain separator for the root hash of a [`ConversionWitnessDag`].
+pub const CONVERSION_WITNESS_ROOT_DOMAIN_V1: &str = "fs-geom/conversion-witness-root/v1";
+
+/// Explicit pre-allocation capacity ceiling for routed conversion lineages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineageBudget {
+    /// Maximum conversion witness nodes admitted in one chain.
+    pub max_lineage_nodes: usize,
+    /// Maximum cumulative canonical artifact bytes (source + intermediates + destination).
+    pub max_lineage_bytes: usize,
+}
+
+impl Default for LineageBudget {
+    fn default() -> Self {
+        Self {
+            max_lineage_nodes: DEFAULT_MAX_LINEAGE_NODES,
+            max_lineage_bytes: DEFAULT_MAX_LINEAGE_BYTES,
+        }
+    }
+}
+
+impl LineageBudget {
+    fn validate(self) -> Result<(), ExecuteError> {
+        if self.max_lineage_bytes == 0 {
+            return Err(ExecuteError {
+                edge: "<plan>".to_string(),
+                kind: ExecuteErrorKind::LineageBudgetExceeded,
+                detail: "lineage budget max_lineage_bytes must be > 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Content-addressed chart representation carried through Rep Router
+/// execution: binds representation kind, schema identifier, SI units/frame,
+/// canonical artifact bytes, exact digest, and optional live [`Chart`] handle.
+#[derive(Clone)]
+pub struct ChartArtifact {
+    repr_kind: String,
+    schema_id: String,
+    units_frame: String,
+    canonical_bytes: Vec<u8>,
+    content_digest: ProvenanceHash,
+    chart: Option<Arc<dyn Chart>>,
+}
+
+impl fmt::Debug for ChartArtifact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChartArtifact")
+            .field("repr_kind", &self.repr_kind)
+            .field("schema_id", &self.schema_id)
+            .field("units_frame", &self.units_frame)
+            .field("bytes_len", &self.canonical_bytes.len())
+            .field("content_digest", &self.content_digest)
+            .field("has_live_chart", &self.chart.is_some())
+            .finish()
+    }
+}
+
+impl ChartArtifact {
+    /// Build a content-addressed artifact whose digest is computed directly
+    /// from `canonical_bytes`.
+    ///
+    /// # Errors
+    /// Refuses empty `repr_kind`, `schema_id`, `units_frame`, or empty bytes.
+    pub fn new(
+        repr_kind: impl Into<String>,
+        schema_id: impl Into<String>,
+        units_frame: impl Into<String>,
+        canonical_bytes: Vec<u8>,
+        chart: Option<Arc<dyn Chart>>,
+    ) -> Result<Self, EdgeOutcomeError> {
+        let repr_kind = repr_kind.into();
+        let schema_id = schema_id.into();
+        let units_frame = units_frame.into();
+        if repr_kind.is_empty() || schema_id.is_empty() || units_frame.is_empty() {
+            return Err(EdgeOutcomeError::InvalidEvidence(
+                "ChartArtifact requires non-empty repr_kind, schema_id, and units_frame"
+                    .to_string(),
+            ));
+        }
+        if canonical_bytes.is_empty() {
+            return Err(EdgeOutcomeError::InvalidEvidence(
+                "ChartArtifact canonical_bytes must not be empty".to_string(),
+            ));
+        }
+        let content_digest = ProvenanceHash::of_bytes(&canonical_bytes);
+        Ok(Self {
+            repr_kind,
+            schema_id,
+            units_frame,
+            canonical_bytes,
+            content_digest,
+            chart,
+        })
+    }
+
+    /// Construct an artifact carrying an externally declared digest (e.g. from
+    /// disk or storage) so downstream verification ([`Self::verify_digest`],
+    /// [`Router::execute_transport`], [`ConversionWitnessDag::verify_closure`])
+    /// can detect stale or tampered bytes.
+    pub fn from_declared_digest(
+        repr_kind: impl Into<String>,
+        schema_id: impl Into<String>,
+        units_frame: impl Into<String>,
+        canonical_bytes: Vec<u8>,
+        declared_digest: ProvenanceHash,
+        chart: Option<Arc<dyn Chart>>,
+    ) -> Result<Self, EdgeOutcomeError> {
+        let repr_kind = repr_kind.into();
+        let schema_id = schema_id.into();
+        let units_frame = units_frame.into();
+        if repr_kind.is_empty() || schema_id.is_empty() || units_frame.is_empty() {
+            return Err(EdgeOutcomeError::InvalidEvidence(
+                "ChartArtifact requires non-empty repr_kind, schema_id, and units_frame"
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
+            repr_kind,
+            schema_id,
+            units_frame,
+            canonical_bytes,
+            content_digest: declared_digest,
+            chart,
+        })
+    }
+
+    /// Wrap a [`SampledSdf`] chart as a content-addressed `"sdf"` artifact.
+    #[must_use]
+    pub fn from_sampled_sdf(sdf: SampledSdf) -> Self {
+        let canonical_bytes = sdf.canonical_bytes();
+        let content_digest = ProvenanceHash::of_bytes(&canonical_bytes);
+        Self {
+            repr_kind: "sdf".to_string(),
+            schema_id: SAMPLED_SDF_ARTIFACT_SCHEMA_V1.to_string(),
+            units_frame: CANONICAL_GEOMETRY_UNITS_FRAME_V1.to_string(),
+            canonical_bytes,
+            content_digest,
+            chart: Some(Arc::new(sdf)),
+        }
+    }
+
+    /// Declared chart representation kind (matches `ConverterSpec::{from, to}`).
+    #[must_use]
+    pub fn repr_kind(&self) -> &str {
+        &self.repr_kind
+    }
+
+    /// Canonical artifact schema identifier.
+    #[must_use]
+    pub fn schema_id(&self) -> &str {
+        &self.schema_id
+    }
+
+    /// Canonical units/coordinate-frame tag.
+    #[must_use]
+    pub fn units_frame(&self) -> &str {
+        &self.units_frame
+    }
+
+    /// Canonical serialized bytes of this chart representation.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> &[u8] {
+        &self.canonical_bytes
+    }
+
+    /// Content-addressed digest of `canonical_bytes`.
+    #[must_use]
+    pub const fn content_digest(&self) -> ProvenanceHash {
+        self.content_digest
+    }
+
+    /// Optional live in-process [`Chart`] handle for direct queries.
+    #[must_use]
+    pub fn chart(&self) -> Option<&Arc<dyn Chart>> {
+        self.chart.as_ref()
+    }
+
+    /// Re-hash `canonical_bytes` and verify it matches `content_digest` (and
+    /// that the payload is non-empty).
+    #[must_use]
+    pub fn verify_digest(&self) -> bool {
+        !self.canonical_bytes.is_empty()
+            && ProvenanceHash::of_bytes(&self.canonical_bytes) == self.content_digest
+    }
+}
+
+/// One domain-separated conversion witness node inside a [`ConversionWitnessDag`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConversionWitnessNode {
+    /// Domain-separated node digest `H(domain || schema || payload || ordered_inputs)`.
+    pub node_id: ProvenanceHash,
+    /// Destination artifact schema identifier.
+    pub schema_id: String,
+    /// Converter edge name from the admitted [`RoutePlan`].
+    pub edge_name: String,
+    /// Source representation kind.
+    pub from_repr: String,
+    /// Destination representation kind.
+    pub to_repr: String,
+    /// Units/frame identifier bound into the artifact.
+    pub units_frame: String,
+    /// Content digest of the input chart artifact.
+    pub source_digest: ProvenanceHash,
+    /// Content digest of the output chart artifact.
+    pub destination_digest: ProvenanceHash,
+    /// Content digest of the conversion policy / parameters / receipt provenance.
+    pub policy_digest: ProvenanceHash,
+    /// Local achieved error lower bound.
+    pub local_error_lo: f64,
+    /// Local achieved error QoI.
+    pub local_error_qoi: f64,
+    /// Local achieved error upper bound.
+    pub local_error_hi: f64,
+    /// Structural evidence authority class of this edge.
+    pub evidence_class: EdgeEvidenceClass,
+    /// Ordered input hashes feeding this node (previous node ID, source digest, policy digest).
+    pub ordered_inputs: Vec<ProvenanceHash>,
+}
+
+impl ConversionWitnessNode {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        schema_id: String,
+        edge_name: String,
+        from_repr: String,
+        to_repr: String,
+        units_frame: String,
+        source_digest: ProvenanceHash,
+        destination_digest: ProvenanceHash,
+        policy_digest: ProvenanceHash,
+        local_error_lo: f64,
+        local_error_qoi: f64,
+        local_error_hi: f64,
+        evidence_class: EdgeEvidenceClass,
+        ordered_inputs: Vec<ProvenanceHash>,
+    ) -> Self {
+        let mut node = Self {
+            node_id: ProvenanceHash::of_bytes(b""),
+            schema_id,
+            edge_name,
+            from_repr,
+            to_repr,
+            units_frame,
+            source_digest,
+            destination_digest,
+            policy_digest,
+            local_error_lo,
+            local_error_qoi,
+            local_error_hi,
+            evidence_class,
+            ordered_inputs,
+        };
+        node.node_id = node.recompute_id();
+        node
+    }
+
+    /// Recompute the domain-separated digest of this node from its fields.
+    #[must_use]
+    pub fn recompute_id(&self) -> ProvenanceHash {
+        let mut buf = Vec::with_capacity(256 + self.ordered_inputs.len() * 32);
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, CONVERSION_WITNESS_NODE_DOMAIN_V1);
+        push_str(&mut buf, &self.schema_id);
+        push_str(&mut buf, &self.edge_name);
+        push_str(&mut buf, &self.from_repr);
+        push_str(&mut buf, &self.to_repr);
+        push_str(&mut buf, &self.units_frame);
+        buf.extend_from_slice(&self.source_digest.0.to_le_bytes());
+        buf.extend_from_slice(&self.destination_digest.0.to_le_bytes());
+        buf.extend_from_slice(&self.policy_digest.0.to_le_bytes());
+        buf.extend_from_slice(&self.local_error_lo.to_bits().to_le_bytes());
+        buf.extend_from_slice(&self.local_error_qoi.to_bits().to_le_bytes());
+        buf.extend_from_slice(&self.local_error_hi.to_bits().to_le_bytes());
+        buf.push(match self.evidence_class {
+            EdgeEvidenceClass::Certified => 1,
+            EdgeEvidenceClass::Estimated => 0,
+        });
+        buf.extend_from_slice(&(self.ordered_inputs.len() as u64).to_le_bytes());
+        for input in &self.ordered_inputs {
+            buf.extend_from_slice(&input.0.to_le_bytes());
+        }
+        ProvenanceHash::of_bytes(&buf)
+    }
+}
+
+/// Rooted conversion-witness DAG committing to the admitted route, source
+/// geometry leaf, every intermediate edge node, composed error bounds, and
+/// exact destination artifact digest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConversionWitnessDag {
+    /// Root commitment hash over the full chain.
+    pub root_id: ProvenanceHash,
+    /// Admitted route plan identity.
+    pub plan_id: RoutePlanIdV1,
+    /// Ordered edge names in the admitted route.
+    pub route_edges: Vec<String>,
+    /// Source geometry leaf digest.
+    pub source_digest: ProvenanceHash,
+    /// Final destination chart digest.
+    pub destination_digest: ProvenanceHash,
+    /// Composed chain error lower bound.
+    pub composed_error_lo: f64,
+    /// Composed chain error QoI.
+    pub composed_error_qoi: f64,
+    /// Composed chain error upper bound.
+    pub composed_error_hi: f64,
+    /// Ordered conversion witness nodes (empty for an identity route).
+    pub nodes: Vec<ConversionWitnessNode>,
+    /// Cumulative canonical artifact bytes accounted against [`LineageBudget`].
+    pub total_lineage_bytes: usize,
+}
+
+impl ConversionWitnessDag {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        plan_id: RoutePlanIdV1,
+        route_edges: Vec<String>,
+        source_digest: ProvenanceHash,
+        destination_digest: ProvenanceHash,
+        composed_error_lo: f64,
+        composed_error_qoi: f64,
+        composed_error_hi: f64,
+        nodes: Vec<ConversionWitnessNode>,
+        total_lineage_bytes: usize,
+    ) -> Self {
+        let mut dag = Self {
+            root_id: ProvenanceHash::of_bytes(b""),
+            plan_id,
+            route_edges,
+            source_digest,
+            destination_digest,
+            composed_error_lo,
+            composed_error_qoi,
+            composed_error_hi,
+            nodes,
+            total_lineage_bytes,
+        };
+        dag.root_id = dag.recompute_root_id();
+        dag
+    }
+
+    /// Recompute the root commitment hash over the admitted route, composed
+    /// error, endpoints, and every ordered witness node ID.
+    #[must_use]
+    pub fn recompute_root_id(&self) -> ProvenanceHash {
+        let mut buf = Vec::with_capacity(256 + self.nodes.len() * 32);
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, CONVERSION_WITNESS_ROOT_DOMAIN_V1);
+        buf.extend_from_slice(self.plan_id.as_bytes());
+        buf.extend_from_slice(&(self.route_edges.len() as u64).to_le_bytes());
+        for edge in &self.route_edges {
+            push_str(&mut buf, edge);
+        }
+        buf.extend_from_slice(&self.source_digest.0.to_le_bytes());
+        buf.extend_from_slice(&self.destination_digest.0.to_le_bytes());
+        buf.extend_from_slice(&self.composed_error_lo.to_bits().to_le_bytes());
+        buf.extend_from_slice(&self.composed_error_qoi.to_bits().to_le_bytes());
+        buf.extend_from_slice(&self.composed_error_hi.to_bits().to_le_bytes());
+        buf.extend_from_slice(&(self.nodes.len() as u64).to_le_bytes());
+        for node in &self.nodes {
+            buf.extend_from_slice(&node.node_id.0.to_le_bytes());
+        }
+        ProvenanceHash::of_bytes(&buf)
+    }
+
+    /// Independently verify complete closure from `source` through
+    /// `intermediates` to `destination`: checks every byte digest, chart kind,
+    /// edge-to-edge digest chaining, cardinality (no missing/extra/duplicate
+    /// intermediates), every node digest, and the DAG root digest.
+    ///
+    /// # Errors
+    /// [`ExecuteError`] with [`ExecuteErrorKind::ArtifactMismatch`] on any
+    /// tampered, missing, extra, duplicate, or wrongly typed artifact/node.
+    pub fn verify_closure(
+        &self,
+        source: &ChartArtifact,
+        intermediates: &[ChartArtifact],
+        destination: &ChartArtifact,
+    ) -> Result<(), ExecuteError> {
+        let fail = |edge: &str, detail: String| ExecuteError {
+            edge: edge.to_string(),
+            kind: ExecuteErrorKind::ArtifactMismatch,
+            detail,
+        };
+        if !source.verify_digest() {
+            return Err(fail(
+                "<source>",
+                "source artifact bytes failed content_digest verification".to_string(),
+            ));
+        }
+        if !destination.verify_digest() {
+            return Err(fail(
+                "<destination>",
+                "destination artifact bytes failed content_digest verification".to_string(),
+            ));
+        }
+        if source.content_digest() != self.source_digest {
+            return Err(fail(
+                "<source>",
+                "source artifact digest does not match witness DAG source_digest".to_string(),
+            ));
+        }
+        if destination.content_digest() != self.destination_digest {
+            return Err(fail(
+                "<destination>",
+                "destination artifact digest does not match witness DAG destination_digest"
+                    .to_string(),
+            ));
+        }
+        if self.nodes.len() != self.route_edges.len() {
+            return Err(fail(
+                "<dag>",
+                format!(
+                    "witness node count {} does not match route edge count {}",
+                    self.nodes.len(),
+                    self.route_edges.len()
+                ),
+            ));
+        }
+        if self.nodes.is_empty() {
+            if !intermediates.is_empty() {
+                return Err(fail(
+                    "<identity-route>",
+                    format!(
+                        "identity route must have 0 intermediates, found {}",
+                        intermediates.len()
+                    ),
+                ));
+            }
+            if source.content_digest() != destination.content_digest()
+                || source.repr_kind() != destination.repr_kind()
+            {
+                return Err(fail(
+                    "<identity-route>",
+                    "identity route destination must match source digest and repr_kind".to_string(),
+                ));
+            }
+        } else {
+            let expected_intermediates = self.nodes.len() - 1;
+            if intermediates.len() != expected_intermediates {
+                return Err(fail(
+                    "<dag>",
+                    format!(
+                        "expected {expected_intermediates} intermediate artifact(s), found {}",
+                        intermediates.len()
+                    ),
+                ));
+            }
+            for (idx, inter) in intermediates.iter().enumerate() {
+                if !inter.verify_digest() {
+                    return Err(fail(
+                        &self.route_edges[idx],
+                        format!("intermediate artifact {idx} failed content_digest verification"),
+                    ));
+                }
+            }
+            let mut seen_nodes = BTreeSet::new();
+            for (i, node) in self.nodes.iter().enumerate() {
+                if node.edge_name != self.route_edges[i] {
+                    return Err(fail(
+                        &node.edge_name,
+                        format!(
+                            "witness node {i} edge {:?} does not match route edge {:?}",
+                            node.edge_name, self.route_edges[i]
+                        ),
+                    ));
+                }
+                if !seen_nodes.insert(node.node_id) {
+                    return Err(fail(
+                        &node.edge_name,
+                        format!("duplicate witness node_id at step {i}"),
+                    ));
+                }
+                let src = if i == 0 { source } else { &intermediates[i - 1] };
+                let dst = if i + 1 == self.nodes.len() {
+                    destination
+                } else {
+                    &intermediates[i]
+                };
+                if src.repr_kind() != node.from_repr || dst.repr_kind() != node.to_repr {
+                    return Err(fail(
+                        &node.edge_name,
+                        format!(
+                            "step {i} artifact repr kinds ({:?} -> {:?}) mismatch node ({:?} -> {:?})",
+                            src.repr_kind(),
+                            dst.repr_kind(),
+                            node.from_repr,
+                            node.to_repr
+                        ),
+                    ));
+                }
+                if src.content_digest() != node.source_digest
+                    || dst.content_digest() != node.destination_digest
+                {
+                    return Err(fail(
+                        &node.edge_name,
+                        format!("step {i} artifact digest chain mismatch"),
+                    ));
+                }
+                if node.recompute_id() != node.node_id {
+                    return Err(fail(
+                        &node.edge_name,
+                        format!("step {i} witness node_id failed recomputation"),
+                    ));
+                }
+            }
+        }
+        if self.recompute_root_id() != self.root_id {
+            return Err(fail(
+                "<dag>",
+                "conversion witness DAG root_id failed recomputation".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Artifact-transporting converter edge runner consumed by
+/// [`Router::execute_transport`]: receives the upstream [`ChartArtifact`] and
+/// returns an [`EdgeOutcome`] carrying the converted destination artifact.
+pub trait TransportEdgeRunner {
+    /// Convert `input` into the declared destination representation under `cx`.
+    ///
+    /// # Errors
+    /// A human/agent-readable failure description.
+    fn convert(&self, input: &ChartArtifact, cx: &Cx<'_>) -> Result<EdgeOutcome, String>;
+}
+
+/// One typed routed conversion result bundling the sealed [`ChainOutcome`],
+/// source/intermediate/destination [`ChartArtifact`]s, and the verified
+/// [`ConversionWitnessDag`] (never chart-less success or a side channel).
+#[derive(Debug, Clone)]
+pub struct RoutedChartValue {
+    chain: ChainOutcome,
+    source_artifact: ChartArtifact,
+    intermediate_artifacts: Vec<ChartArtifact>,
+    destination_artifact: ChartArtifact,
+    witness_dag: ConversionWitnessDag,
+}
+
+impl RoutedChartValue {
+    /// Sealed chain outcome (plan ID, composed error receipt, measured cost).
+    #[must_use]
+    pub const fn chain(&self) -> &ChainOutcome {
+        &self.chain
+    }
+
+    /// Source chart artifact leaf that entered the conversion route.
+    #[must_use]
+    pub const fn source_artifact(&self) -> &ChartArtifact {
+        &self.source_artifact
+    }
+
+    /// Ordered intermediate chart artifacts produced along multi-edge routes.
+    #[must_use]
+    pub fn intermediate_artifacts(&self) -> &[ChartArtifact] {
+        &self.intermediate_artifacts
+    }
+
+    /// Final converted destination chart artifact.
+    #[must_use]
+    pub const fn destination_artifact(&self) -> &ChartArtifact {
+        &self.destination_artifact
+    }
+
+    /// Rooted conversion-witness DAG committing to the full route and bytes.
+    #[must_use]
+    pub const fn witness_dag(&self) -> &ConversionWitnessDag {
+        &self.witness_dag
+    }
+
+    /// Re-verify complete DAG, digest, representation, and cardinality closure.
+    ///
+    /// # Errors
+    /// [`ExecuteError`] if any retained byte or witness digest fails verification.
+    pub fn verify(&self) -> Result<(), ExecuteError> {
+        self.witness_dag.verify_closure(
+            &self.source_artifact,
+            &self.intermediate_artifacts,
+            &self.destination_artifact,
+        )
     }
 }
 
@@ -1574,13 +2653,18 @@ enum EdgeReceipt {
     Estimated(Evidence<f64>),
 }
 
-/// One executed edge's actuals.
+/// One executed edge's actuals, optionally carrying the converted destination
+/// [`ChartArtifact`] and policy digest (mandatory for [`Router::execute_transport`]).
 #[derive(Debug, Clone)]
 pub struct EdgeOutcome {
     /// Achieved-error evidence (QoI = absolute error).
     receipt: EdgeReceipt,
     /// Measured wall cost, seconds.
     measured_cost_s: f64,
+    /// Converted destination chart artifact produced by this edge.
+    artifact: Option<ChartArtifact>,
+    /// Policy digest committed into the conversion witness node.
+    policy_digest: Option<ProvenanceHash>,
 }
 
 impl EdgeOutcome {
@@ -1603,6 +2687,8 @@ impl EdgeOutcome {
         Ok(Self {
             receipt: EdgeReceipt::Certified(receipt),
             measured_cost_s,
+            artifact: None,
+            policy_digest: None,
         })
     }
 
@@ -1636,7 +2722,41 @@ impl EdgeOutcome {
         Ok(Self {
             receipt: EdgeReceipt::Estimated(receipt),
             measured_cost_s,
+            artifact: None,
+            policy_digest: None,
         })
+    }
+
+    /// Attach the converted destination [`ChartArtifact`] and conversion policy
+    /// digest produced by this edge after verifying the artifact's byte digest.
+    ///
+    /// # Errors
+    /// Refuses an artifact whose `canonical_bytes` do not match `content_digest`.
+    pub fn with_artifact(
+        mut self,
+        artifact: ChartArtifact,
+        policy_digest: ProvenanceHash,
+    ) -> Result<Self, EdgeOutcomeError> {
+        if !artifact.verify_digest() {
+            return Err(EdgeOutcomeError::InvalidEvidence(
+                "attached ChartArtifact failed canonical-bytes digest verification".to_string(),
+            ));
+        }
+        self.artifact = Some(artifact);
+        self.policy_digest = Some(policy_digest);
+        Ok(self)
+    }
+
+    /// Borrow the converted destination chart artifact, if attached.
+    #[must_use]
+    pub const fn artifact(&self) -> Option<&ChartArtifact> {
+        self.artifact.as_ref()
+    }
+
+    /// Borrow the conversion policy digest, if attached.
+    #[must_use]
+    pub const fn policy_digest(&self) -> Option<ProvenanceHash> {
+        self.policy_digest
     }
 
     fn validate_cost(measured_cost_s: f64) -> Result<(), EdgeOutcomeError> {
@@ -1657,11 +2777,12 @@ impl EdgeOutcome {
         self.measured_cost_s
     }
 
-    fn into_receipt(self) -> Evidence<f64> {
-        match self.receipt {
+    fn into_parts(self) -> (Evidence<f64>, Option<ChartArtifact>, Option<ProvenanceHash>) {
+        let receipt = match self.receipt {
             EdgeReceipt::Certified(receipt) => receipt.into_evidence(),
             EdgeReceipt::Estimated(receipt) => receipt,
-        }
+        };
+        (receipt, self.artifact, self.policy_digest)
     }
 }
 
@@ -1685,16 +2806,30 @@ impl fmt::Display for EdgeOutcomeError {
 
 impl core::error::Error for EdgeOutcomeError {}
 
-/// A fully executed chain: the composed receipt and measured cost.
+/// A fully executed chain: the composed receipt, measured cost, and any
+/// transported destination/intermediate chart artifacts and witness DAG.
 #[derive(Debug, Clone)]
 pub struct ChainOutcome {
+    plan_id: RoutePlanIdV1,
     /// Composed achieved-error evidence for the whole chain.
     receipt: Evidence<f64>,
     /// Total measured cost, seconds.
     measured_cost_s: f64,
+    /// Destination chart artifact when produced by the route.
+    destination_artifact: Option<ChartArtifact>,
+    /// Intermediate chart artifacts produced along multi-edge routes.
+    intermediate_artifacts: Vec<ChartArtifact>,
+    /// Rooted conversion-witness DAG minted by [`Router::execute_transport`].
+    witness_dag: Option<ConversionWitnessDag>,
 }
 
 impl ChainOutcome {
+    /// Planning decision executed by this chain, separate from the achieved error.
+    #[must_use]
+    pub const fn plan_id(&self) -> RoutePlanIdV1 {
+        self.plan_id
+    }
+
     /// Immutable composed achieved-error evidence minted by router execution.
     #[must_use]
     pub const fn receipt(&self) -> &Evidence<f64> {
@@ -1705,6 +2840,25 @@ impl ChainOutcome {
     #[must_use]
     pub const fn measured_cost_s(&self) -> f64 {
         self.measured_cost_s
+    }
+
+    /// Destination chart artifact transported by this chain, when present.
+    #[must_use]
+    pub const fn destination_artifact(&self) -> Option<&ChartArtifact> {
+        self.destination_artifact.as_ref()
+    }
+
+    /// Ordered intermediate chart artifacts produced along multi-edge routes.
+    #[must_use]
+    pub fn intermediate_artifacts(&self) -> &[ChartArtifact] {
+        &self.intermediate_artifacts
+    }
+
+    /// Verified conversion-witness DAG committing to the route and bytes,
+    /// present for every chain executed through [`Router::execute_transport`].
+    #[must_use]
+    pub const fn witness_dag(&self) -> Option<&ConversionWitnessDag> {
+        self.witness_dag.as_ref()
     }
 }
 
@@ -1742,6 +2896,13 @@ pub enum ExecuteErrorKind {
     PlanContradiction,
     /// A plan contradiction occurred and the oracle also refused its evidence.
     PlanContradictionAndOracleRecord,
+    /// A transport converter edge returned no destination [`ChartArtifact`].
+    MissingArtifact,
+    /// An artifact's representation kind, byte digest, cardinality, or witness
+    /// DAG failed verification before publication.
+    ArtifactMismatch,
+    /// The conversion lineage exceeded [`LineageBudget`] node or byte limits.
+    LineageBudgetExceeded,
 }
 
 impl fmt::Display for ExecuteError {
@@ -1887,7 +3048,6 @@ mod tests {
 
     /// Brute-force oracle: every simple path by DFS, Pareto-filtered.
     fn oracle_front(r: &Router, request: &RouteRequest) -> Vec<(f64, f64, u32)> {
-        let oracle = MemoryCostOracle::new();
         let mut paths: Vec<(f64, f64, u32)> = Vec::new();
         let mut stack = vec![(
             request.from.clone(),
@@ -1907,10 +3067,8 @@ mod tests {
                     n2.push(spec.to.clone());
                     stack.push((
                         spec.to.clone(),
-                        cost + Router::edge_cost(spec, &oracle).expect("fixture oracle is valid"),
-                        Router::edge_error(spec, &oracle)
-                            .expect("fixture oracle is valid")
-                            .compose_upper(err, request.scale),
+                        cost + spec.base_cost_s,
+                        spec.error.compose_upper(err, request.scale),
                         unc + u32::from(!spec.certified),
                         n2,
                     ));
@@ -1982,6 +3140,48 @@ mod tests {
         }
         for _ in 0..25 {
             assert_eq!(r2.plan(&req("mesh", 0.06, 10.0), &oracle).unwrap(), plan);
+        }
+    }
+
+    #[test]
+    fn g3_same_route_distinguishes_budgets_and_frozen_filter_policy() {
+        let router = test_router();
+        let oracle = MemoryCostOracle::new();
+        let request = req("mesh", 0.06, 10.0);
+        let plan = router.plan(&request, &oracle).unwrap();
+        let mut scaled = request.clone();
+        scaled.scale = 2.0;
+        let calls = std::cell::Cell::new(0);
+        let fallback = router
+            .plan_prefer_edge_filter(&request, &oracle, |_| {
+                calls.set(calls.get() + 1);
+                false
+            })
+            .unwrap();
+        assert_eq!(calls.get(), router.edges().len());
+
+        let mut ids = BTreeSet::from([plan.id()]);
+        for decision in [
+            router.plan(&scaled, &oracle).unwrap(),
+            router.plan(&req("mesh", 0.07, 10.0), &oracle).unwrap(),
+            router.plan(&req("mesh", 0.06, 11.0), &oracle).unwrap(),
+            router
+                .plan_with_edge_filter(&request, &oracle, |_| true)
+                .unwrap(),
+            router
+                .plan_with_edge_filter(&request, &oracle, |s| s.certified)
+                .unwrap(),
+            router
+                .plan_prefer_edge_filter(&request, &oracle, |s| s.certified)
+                .unwrap(),
+            router
+                .plan_prefer_edge_filter(&request, &oracle, |s| s.to == "spline")
+                .unwrap(),
+            fallback,
+        ] {
+            assert_eq!(decision.edges(), plan.edges());
+            assert_eq!(decision.oracle_snapshot_root(), plan.oracle_snapshot_root());
+            assert!(ids.insert(decision.id()), "aliased decision {decision:?}");
         }
     }
 
@@ -2113,13 +3313,22 @@ mod tests {
         }
     }
 
-    struct FlippingOracle(std::cell::Cell<u64>);
+    struct FlippingOracle<'a> {
+        reads: std::cell::Cell<usize>,
+        costs: [Option<f64>; 3],
+        cancel_on_final_read: Option<&'a CancelGate>,
+    }
 
-    impl CostOracle for FlippingOracle {
+    impl CostOracle for FlippingOracle<'_> {
         fn measured_cost_s(&self, _spec: &ConverterSpec) -> Result<Option<f64>, CostOracleError> {
-            let call = self.0.get();
-            self.0.set(call + 1);
-            Ok(Some(if call == 0 { 1.0 } else { 2.0 }))
+            let call = self.reads.get();
+            self.reads.set(call + 1);
+            if call == 2
+                && let Some(gate) = self.cancel_on_final_read
+            {
+                gate.request();
+            }
+            Ok(self.costs[call])
         }
 
         fn measured_error_abs(
@@ -2133,7 +3342,7 @@ mod tests {
             &mut self,
             _observations: &[ValidatedEdgeObservation],
         ) -> Result<(), CostOracleError> {
-            Ok(())
+            panic!("a stale or cancelled plan must never publish observations")
         }
     }
 
@@ -2347,6 +3556,38 @@ mod tests {
     }
 
     #[test]
+    fn g3_missing_and_numerically_equal_oracle_evidence_are_distinct() {
+        let mut router = Router::new();
+        router
+            .register(edge(
+                "frep",
+                "mesh",
+                "direct",
+                1.0,
+                ErrorModel::AdditiveAbs(0.1),
+                false,
+            ))
+            .unwrap();
+        let request = req("mesh", 0.1, 1.0);
+        let plan = router.plan(&request, &MemoryCostOracle::new()).unwrap();
+        let mut snapshots = BTreeSet::from([plan.oracle_snapshot_root()]);
+        for (cost, error) in [(Some(1.0), None), (None, Some(0.1)), (None, Some(0.05))] {
+            let mut measured = MalformedOracle { cost, error };
+            let updated = router.plan(&request, &measured).unwrap();
+            assert_eq!(updated.predicted_cost_s(), plan.predicted_cost_s());
+            assert_eq!(updated.composed_abs_error(), plan.composed_abs_error());
+            assert!(snapshots.insert(updated.oracle_snapshot_root()));
+            assert_ne!(updated.id(), plan.id());
+            with_cx(|cx| {
+                let failure = router
+                    .execute(&plan, &BTreeMap::new(), &mut measured, cx)
+                    .unwrap_err();
+                assert_eq!(failure.kind, ExecuteErrorKind::InvalidPlan);
+            });
+        }
+    }
+
+    #[test]
     fn oracle_snapshot_rejects_read_failure_and_post_plan_drift() {
         with_cx(|cx| {
             let mut router = Router::new();
@@ -2371,8 +3612,6 @@ mod tests {
                 router.plan(&request, &ReadFailureOracle),
                 Err(RoutePlanError::InvalidOracle { .. })
             ));
-            let mut oracle = FlippingOracle(std::cell::Cell::new(0));
-            let plan = router.plan(&request, &oracle).unwrap();
             let runners: BTreeMap<String, Box<dyn EdgeRunner>> = BTreeMap::from([(
                 "a->b/snapshot".to_string(),
                 Box::new(FixedRunner {
@@ -2380,11 +3619,35 @@ mod tests {
                     cost: 1.0,
                 }) as Box<dyn EdgeRunner>,
             )]);
+            for (costs, reads) in [
+                ([Some(1.0), Some(2.0), None], 2),
+                ([None, None, Some(1.0)], 3),
+            ] {
+                let mut oracle = FlippingOracle {
+                    reads: std::cell::Cell::new(0),
+                    costs,
+                    cancel_on_final_read: None,
+                };
+                let plan = router.plan(&request, &oracle).unwrap();
+                let error = router
+                    .execute(&plan, &runners, &mut oracle, cx)
+                    .unwrap_err();
+                assert_eq!(error.kind, ExecuteErrorKind::InvalidPlan);
+                assert!(error.detail.contains("oracle evidence changed"));
+                assert_eq!(oracle.reads.get(), reads);
+            }
+
+            // G4: cancellation during the final stable read must prevent publication.
+            let mut oracle = FlippingOracle {
+                reads: std::cell::Cell::new(0),
+                costs: [None; 3],
+                cancel_on_final_read: Some(cx.cancel_gate()),
+            };
+            let plan = router.plan(&request, &oracle).unwrap();
             let error = router
                 .execute(&plan, &runners, &mut oracle, cx)
                 .unwrap_err();
-            assert_eq!(error.kind, ExecuteErrorKind::InvalidPlan);
-            assert!(error.detail.contains("oracle evidence changed"));
+            assert_eq!(error.kind, ExecuteErrorKind::Cancelled);
         });
     }
 
@@ -2828,6 +4091,7 @@ mod tests {
                 }),
             );
             let out = r.execute(&plan, &runners, &mut oracle, cx).unwrap();
+            assert_eq!(out.plan_id(), plan.id());
             // Composed receipt: errors add; the chain's measured error must
             // sit inside the plan's composed certificate (G3).
             assert!((out.receipt.qoi - 0.022).abs() < 1e-15);

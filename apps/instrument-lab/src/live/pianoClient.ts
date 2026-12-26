@@ -15,7 +15,7 @@
 
 import { LIVE_BASE_URL, LiveRefusal, createLiveSink, type LiveSink } from './liveAudio';
 
-/** MIDI velocity 127 maps to this hammer speed; linear and UNCALIBRATED (grand_piano/midi.rs). */
+/** MIDI velocity 127 maps to this hammer speed. Linear and uncalibrated (blocks/impact_strings/midi.rs). */
 export const MIDI_MAX_VELOCITY_M_S = 4.5;
 
 /** The reference's uncalibrated linear MIDI-velocity -> hammer-speed map. */
@@ -26,6 +26,17 @@ export function midiVelocityToMS(velocity: number): number {
 /** Exactly what the live model contains; produced by the engine itself. */
 export interface PianoInfo {
   model: string;
+  outputChannels?: 2;
+  secondMicrophoneM?: [number, number, number];
+  /** Distances from the key front, thumb ... little, white then black. */
+  touchStationsMm?: [number[], number[]];
+  /** The loaded worker and binary both support a driven finger. */
+  fingerAction?: boolean;
+  /** Supports a prescribed fingertip approach as well as effort. */
+  articulation?: boolean;
+  /** The engine exposes the pre-escapement trajectory and live contact. */
+  touchProbe?: boolean;
+  damperGuide?: { strokeM: number; compressionM: number; accelerationMS2: number } | null;
   sampleRate: number;
   /** Mechanical steps per second (one per audio sample; the offline default is four). */
   mechanicalRateHz: number;
@@ -50,6 +61,8 @@ export interface PianoInfo {
   hammerLaw?: string;
   /** The loaded string-loss owner; source sections use source-kelvin-voigt. */
   stringDamping?: string;
+  /** Mechanical frames covered by the enclosed spatial integral, if selected. */
+  fieldFrames?: number;
   /** Actual source-state identities and section integrals installed in every playback clone. */
   stringMaterials?: {
     model: 'bonded-core-kelvin-voigt-helical-wraps';
@@ -114,6 +127,12 @@ export interface PianoInfo {
   silentBankModes?: number;
   /** True when the complete reference string-stretching file was explicitly selected. */
   stringStretchingSelected?: boolean;
+  /** Amplitude dormancy gate (dT/T tension-shift ratio; 0 disables dormancy). */
+  stretchDormancyRatio?: number;
+  /** Count of keys running longitudinal string waves (68 plain-steel MIDI 41-108 on built-in Model D). */
+  stretchWavesKeys?: number;
+  /** Count of keys kept linear (20 wound bass MIDI 21-40 on built-in Model D when plain-steel waves are on). */
+  stretchLinearKeys?: number;
   /** True when complete per-key damper geometry/drag was supplied. */
   damperSpecificationSelected?: boolean;
 }
@@ -167,8 +186,43 @@ export interface PianoLedger {
   couplingJ: number;
 }
 
+export type PianoArticulation = 'natural' | 'legato' | 'detached';
+
+/** The most recent finger stroke. Forces and compression are maxima
+ * sampled on the accepted steps from initial contact to let-off. */
+export interface PianoTouch {
+  midi: number;
+  digit: number;
+  effort: number;
+  /** Latest digit and key motion [m, m/s, m, m/s], load [N],
+   * skin and pulp indentation [m], area [m²], flexor and extensor
+   * forces [N] and passive torque [N m]. Empty after retirement. */
+  contact?: Float32Array;
+  /** First snapshot of this press only. Each row has time from
+   * pickup [s] followed by the eleven contact fields above. */
+  attack?: Float32Array;
+  articulation?: PianoArticulation;
+  approachMS?: number;
+  hammerMS: number;
+  elapsedS: number;
+  motorMS: number;
+  normalN: number;
+  flexorN: number;
+  extensorN: number;
+  compressionM: number;
+  depthM: number;
+}
+
 export interface PianoSnapshot {
+  /** Pad and lever samples for every moving finger, oldest press first.
+   * Only the most recent attack has a history, carried by touch. */
+  contacts?: PianoTouch[];
+  touch?: PianoTouch;
   sustain: number;
+  /** Heights above the seated position in metres, indexed from MIDI 21. */
+  guides?: Float32Array;
+  /** Vertical travel at the reference key station [m], from A0. */
+  dips?: Float32Array;
   ledger: PianoLedger;
   dynamicModes: number;
   dynamicStrings: number;
@@ -219,9 +273,20 @@ export interface PianoStats {
   stretchOutOfDomain?: number;
   renderedFrames: number;
   playedFrames: number;
-  /** What the load governor currently grants (equals the requested quality unless it stepped down). */
+  /** The limits in force for keys struck now. */
   quality: PianoQuality;
-  governorSteps: number;
+}
+
+/** How much this computer holds at full detail, measured once before the first key. */
+export interface PianoLimit {
+  /** String modes that may move at once, and about how many notes that is. */
+  modes: number;
+  notes: number;
+  /** Share of real time that the silent piano and each further note cost. */
+  idle: number;
+  perNote: number;
+  /** True when even two notes cost more than this computer has: expect gaps. */
+  short: boolean;
 }
 
 export interface PianoBenchRow {
@@ -273,11 +338,13 @@ export interface PianoEngineOptions {
   /**
    * 0/undefined = the complete embedded board (32 coordinates); 1..16 = that many exact low FE modes only;
    * 48/64/96/128 = that larger reduction of the same FE slice, fetched from `live/piano/boards/`;
-   * 'auto' = the largest board this device computes `minRealtime` (default 1.4) times faster than real time.
+   * 'auto' = the keyboard's standard board, the same on every device.
    */
   boardCoordinates?: number | 'auto';
-  minRealtime?: number;
+  /** Complete gen_board file. Omit boardCoordinates or use 0. */
+  boardBytes?: ArrayBuffer | Uint8Array;
   courseModeBudget?: number;
+  /** Omitted under live keys: measured once (`LivePianoClient.limit`). */
   maxDynamicModes?: number;
   /** Pressure mapped to 1.0 [Pa] (default 10). */
   fullScalePa?: number;
@@ -288,6 +355,8 @@ export interface PianoEngineOptions {
   stretchTuning?: PianoStretchTuning;
   /** Complete reference linear/stretch/waves specification; waves require geometry-derived axial board rows. */
   stringStretching?: string;
+  /** Enable reference longitudinal string waves (10 kHz axial band) on built-in Model D plain-steel keys (MIDI 41-108; wound bass MIDI 21-40 stay linear). */
+  plainSteelWaves?: boolean;
   /** Complete reference pad/free specification in SI units; controls active and sympathetic strings. */
   damperSpecification?: string;
   /** T[K] P[Pa] RH, mixture T P mole|mass N SPECIES FRACTION…, or thermochemical with gasSources; resolved in Rust. */
@@ -299,6 +368,26 @@ export interface PianoEngineOptions {
 }
 
 export interface LivePianoOptions extends PianoEngineOptions {
+  /** Left and right Rayleigh receivers [x,y,z,x,y,z] in metres.
+   * Single-rate playback in room air, optionally on an authored scale. */
+  receiversM?: readonly [number, number, number, number, number, number];
+  /** Prepared spatial paths in delay, mode, receiver order for this board. */
+  fieldBytes?: ArrayBuffer;
+  /** Select the RT-0425 contact card on a spaced pair. */
+  publishedFelt?: boolean;
+  /** A studio may offer its embedded mono piano on an older binary.
+   * Missing outputChannels then identifies the unprepared fallback. */
+  allowEmbeddedFallback?: boolean;
+  /** During calibration keep this many simultaneous strikes at the
+   * declared detail of each key, including those left ringing by the
+   * pedal. A positive integer within both the key and mode budgets. */
+  reserveVoices?: number;
+  /** Probe the embedded four-note load after the automatic board test
+   * and reduce untouched strings if necessary. Off unless requested. */
+  adaptiveResonance?: boolean;
+  /** Explicit undriven span [0,600] Hz. For spaced receivers, or the
+   * unprepared embedded piano. Held keys stay dynamic. */
+  silentBankHz?: number;
   /** Defaults to LIVE_BASE_URL (`live/<hash>/` in a build). */
   baseUrl?: string;
   destination?: AudioNode;
@@ -306,8 +395,6 @@ export interface LivePianoOptions extends PianoEngineOptions {
   targetMs?: number;
   /** Snapshot cadence [Hz] (default 30; 0 disables). */
   snapshotHz?: number;
-  /** Lower the mode budget automatically when rendering exceeds 80 % of real time (default true). */
-  governor?: boolean;
 }
 
 interface ReadyMessage {
@@ -315,6 +402,7 @@ interface ReadyMessage {
   board: PianoBoard;
   keyGeometry: Float64Array;
   initMs: number;
+  limit?: PianoLimit;
 }
 
 interface Pending {
@@ -384,6 +472,8 @@ export class LivePianoClient {
   readonly keyGeometry: Float64Array;
   /** Time the engine took to assemble the instrument in the worker [ms]. */
   readonly initMs: number;
+  /** Measured at start; absent when `maxDynamicModes` was given. */
+  readonly limit: PianoLimit | undefined;
 
   private readonly worker: Worker;
   private readonly sink: LiveSink;
@@ -402,6 +492,7 @@ export class LivePianoClient {
     this.board = ready.board;
     this.keyGeometry = ready.keyGeometry;
     this.initMs = ready.initMs;
+    this.limit = ready.limit;
     worker.onmessage = (event: MessageEvent) => this.receive(event.data);
     worker.onerror = (event) => this.workerFailed(event);
   }
@@ -414,7 +505,7 @@ export class LivePianoClient {
   static async create(audioContext: AudioContext, options: LivePianoOptions = {}): Promise<LivePianoClient> {
     const baseUrl = options.baseUrl ?? LIVE_BASE_URL;
     const sink = await createLiveSink(audioContext, options.destination ? { baseUrl, destination: options.destination } : { baseUrl });
-    const worker = new Worker(`${baseUrl}/piano/worker.js`, { type: 'module', name: 'fs-live-piano' });
+    const worker = new Worker(`${baseUrl}/piano/worker.js`, { type: 'module', name: 'fs-impact-strings' });
     const port = sink.createProducerPort();
     let rejectStartup!: (error: LiveRefusal) => void;
     const failed = new Promise<never>((_resolve, reject) => { rejectStartup = reject; });
@@ -422,7 +513,7 @@ export class LivePianoClient {
       worker.onmessage = (event: MessageEvent) => {
         const message = event.data;
         if (message?.type === 'ready') {
-          resolve({ info: message.info, board: message.board, keyGeometry: message.keyGeometry ?? new Float64Array(0), initMs: message.initMs });
+          resolve({ info: message.info, board: message.board, keyGeometry: message.keyGeometry ?? new Float64Array(0), initMs: message.initMs, limit: message.limit });
         }
         else if (message?.type === 'error') rejectStartup(new LiveRefusal(message.code ?? 'worker_error', message.message, message.command));
       };
@@ -465,6 +556,10 @@ export class LivePianoClient {
       case 'snapshot':
         if (this.snapshotListeners.size > 0) {
           const snapshot = parsePianoSnapshot(message.data as Float32Array, message.renderedFrames as number, message.aheadMs as number);
+          if (message.guides instanceof Float32Array) snapshot.guides = message.guides;
+          if (message.dips instanceof Float32Array) snapshot.dips = message.dips;
+          if (message.touch) snapshot.touch = message.touch as PianoTouch;
+          if (Array.isArray(message.contacts)) snapshot.contacts = message.contacts as PianoTouch[];
           for (const listener of this.snapshotListeners) listener(snapshot);
         }
         break;
@@ -514,18 +609,25 @@ export class LivePianoClient {
     this.send('noteOn', midi, speedMS);
   }
 
+  /** A live press through the shared finger and key action. Effort uses
+   * the controller scale (0, 4.5], with 1 = thumb and 5 = little finger. */
+  pressKey(midi: number, digit: number, effort: number, style: PianoArticulation = 'natural'): void {
+    if (style === 'natural') this.send('pressKey', midi, digit, effort);
+    else this.send('pressKey', midi, digit, effort, style === 'legato' ? 1 : 2);
+  }
+
   /** Strike with a MIDI velocity through the reference's uncalibrated linear map (127 -> 4.5 m/s). */
   noteOnMidi(midi: number, velocity: number): void {
     if (velocity > 0) this.send('noteOn', midi, midiVelocityToMS(velocity));
     else this.send('noteOff', midi);
   }
 
-  /** Release the key: its dampers fall back unless the pedal holds them. */
-  noteOff(midi: number): void {
-    this.send('noteOff', midi);
+  /** MIDI release velocity 1..127. Zero or omitted selects a normal key return. */
+  noteOff(midi: number, releaseVelocity = 0): void {
+    this.send('noteOff', midi, releaseVelocity);
   }
 
-  /** Sustain pedal travel 0..1; damper drag scales with (1 - travel)^2. */
+  /** Sustain pedal travel 0..1 including lost travel on a guided action. */
   sustain(value: number): void {
     this.send('sustain', Math.max(0, Math.min(1, Number(value))));
   }
@@ -549,7 +651,7 @@ export class LivePianoClient {
     this.send('allNotesOff');
   }
 
-  /** Limits for keys struck afterwards. Also resets what the governor grants. */
+  /** Limits for keys struck afterwards; notes already sounding keep their detail. */
   setQuality(quality: Partial<PianoQuality>): void {
     this.send('setQuality', quality);
   }
@@ -560,10 +662,6 @@ export class LivePianoClient {
 
   setSnapshotHz(hz: number): void {
     this.send('setSnapshotHz', hz);
-  }
-
-  setGovernor(on: boolean): void {
-    this.send('setGovernor', on);
   }
 
   /** Stiff-string partial frequencies [Hz] the live model retains for a key. */

@@ -15,7 +15,10 @@ use fs_uq::{
     CorrelationModel, ParameterUncertainty, PropagationMethod, UqExecution, UqPlan, UqStatus,
 };
 
-use super::STUDY_RUN_RECEIPT_SCHEMA;
+use super::{
+    STUDY_OP_END_T, STUDY_OP_START_T, STUDY_RUN_RECEIPT_SCHEMA, record_study_wall_s,
+    resolve_study_wall_s, retained_study_receipts,
+};
 use crate::json_read::JsonValue as J;
 use crate::{CommandOutput, Diagnostic, OutputMode, exit, push_json_string, refusal};
 
@@ -23,23 +26,23 @@ use crate::{CommandOutput, Diagnostic, OutputMode, exit, push_json_string, refus
 mod compliance;
 #[path = "study_uncertainty/execution.rs"]
 mod execution;
-#[path = "study_uncertainty/qmc.rs"]
-mod qmc;
-#[path = "study_uncertainty/lhs.rs"]
-mod lhs;
-#[path = "study_uncertainty/sensitivity.rs"]
-mod sensitivity;
 #[path = "study_uncertainty/legacy.rs"]
 mod legacy;
+#[path = "study_uncertainty/lhs.rs"]
+mod lhs;
 #[path = "study_uncertainty/model.rs"]
 mod model;
+#[path = "study_uncertainty/qmc.rs"]
+mod qmc;
+#[path = "study_uncertainty/sensitivity.rs"]
+mod sensitivity;
+use execution::Execution;
 use model::{Model, Sample};
 pub(crate) use model::{PreparedStudy, StudyPins, read_input_snapshot};
-use execution::Execution;
-#[path = "study_uncertainty/mean_control.rs"]
-mod mean_control;
 #[path = "study_uncertainty/design.rs"]
 mod design;
+#[path = "study_uncertainty/mean_control.rs"]
+mod mean_control;
 
 const DRIVER: &str = "native-cooling-uncertainty-v1";
 const RECEIPT_KIND: &str = "study-run-receipt";
@@ -61,18 +64,38 @@ fn fixed_scope(model: &Model) -> String {
     } else {
         "explicitly independent uniform inputs"
     };
-    format!("Empirical propagation through the declared native numerical cooling model with {inputs}. {FIXED_SCOPE}")
+    format!(
+        "Empirical propagation through the declared native numerical cooling model with {inputs}. {FIXED_SCOPE}"
+    )
 }
 
 fn dependence_field(model: &Model) -> String {
     let study = model.bound.study();
-    let Some(matrix) = study.latent_correlation() else { return String::new(); };
-    let order = study.parameters().iter().map(|parameter| quoted(&parameter.name))
-        .collect::<Vec<_>>().join(",");
-    let rows = matrix.iter().map(|row| format!("[{}]",
-        row.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")))
-        .collect::<Vec<_>>().join(",");
-    format!(",\"dependence\":{{\"model\":\"gaussian-copula\",\"matrix_coordinates\":\"latent-standard-normal\",\"parameter_order\":[{order}],\"latent_correlation\":[{rows}],\"physical_marginals\":\"declared-uniform\"}}")
+    let Some(matrix) = study.latent_correlation() else {
+        return String::new();
+    };
+    let order = study
+        .parameters()
+        .iter()
+        .map(|parameter| quoted(&parameter.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    let rows = matrix
+        .iter()
+        .map(|row| {
+            format!(
+                "[{}]",
+                row.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        ",\"dependence\":{{\"model\":\"gaussian-copula\",\"matrix_coordinates\":\"latent-standard-normal\",\"parameter_order\":[{order}],\"latent_correlation\":[{rows}],\"physical_marginals\":\"declared-uniform\"}}"
+    )
 }
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -347,16 +370,33 @@ fn persist(
     if calibration.is_some() != model.bound.study().mean_control().is_some()
         || (n > 0 && calibration.is_some_and(|c| !c.ready()))
     {
-        return Err(fail("cli-uncertainty-mean-control", "samples require the declared frozen calibration"));
+        return Err(fail(
+            "cli-uncertainty-mean-control",
+            "samples require the declared frozen calibration",
+        ));
     }
-    let assessment = calibration.map(|c| c.assessment(execution)).transpose()?.flatten();
-    let control_field = calibration.map_or_else(String::new, |c|
-        format!(",\"mean_control\":{}", c.report(model, assessment.as_ref())));
-    let control_html = assessment.as_ref().map_or_else(String::new, mean_control::Assessment::html);
+    let assessment = calibration
+        .map(|c| c.assessment(execution))
+        .transpose()?
+        .flatten();
+    let control_field = calibration.map_or_else(String::new, |c| {
+        format!(",\"mean_control\":{}", c.report(model, assessment.as_ref()))
+    });
+    let control_html = assessment
+        .as_ref()
+        .map_or_else(String::new, mean_control::Assessment::html);
     let control_state = calibration.map(|c| c.snapshot(model));
-    let control_budget = model.bound.study().mean_control().map_or_else(String::new, |policy|
-        format!(",\"calibration_max_solves\":{},\"calibration_attempted\":{}",
-            policy.max_solves, calibration.map_or(0, |c| c.attempted)));
+    let control_budget = model
+        .bound
+        .study()
+        .mean_control()
+        .map_or_else(String::new, |policy| {
+            format!(
+                ",\"calibration_max_solves\":{},\"calibration_attempted\":{}",
+                policy.max_solves,
+                calibration.map_or(0, |c| c.attempted)
+            )
+        });
     let id = model.identity();
     let report = execution.monte_carlo().map(UqExecution::report);
     let qmc_report = execution.qmc_report();
@@ -389,19 +429,34 @@ fn persist(
     let lhs_field = lhs_report.as_ref().map_or_else(String::new, |report| {
         format!(",\"lhs\":{}", lhs::json(report, lhs::layout(model)))
     });
-    let sensitivity_field = sensitivity_report.as_ref().map(|report|
-        sensitivity::json(report, model.bound.study().parameters())
-            .map(|json| format!(",\"sensitivity\":{json}"))).transpose()?.unwrap_or_default();
-    let method = if sensitivity_report.is_some() { "sobol-sensitivity" }
-        else if qmc_report.is_some() { "quasi-monte-carlo" }
-        else if lhs_report.is_some() { "latin-hypercube" } else { "monte-carlo" };
+    let sensitivity_field = sensitivity_report
+        .as_ref()
+        .map(|report| {
+            sensitivity::json(report, model.bound.study().parameters())
+                .map(|json| format!(",\"sensitivity\":{json}"))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let method = if sensitivity_report.is_some() {
+        "sobol-sensitivity"
+    } else if qmc_report.is_some() {
+        "quasi-monte-carlo"
+    } else if lhs_report.is_some() {
+        "latin-hypercube"
+    } else {
+        "monte-carlo"
+    };
     let correlation = if model.bound.study().latent_correlation().is_some() {
         "gaussian-copula"
-    } else { "independent" };
+    } else {
+        "independent"
+    };
     let dependence_field = dependence_field(model);
     let samples = rows_json(rows);
-    let statistics = if let Some(report) = report.as_ref()
-        .filter(|_| status == "completed" && compliance.is_none()) {
+    let statistics = if let Some(report) = report
+        .as_ref()
+        .filter(|_| status == "completed" && compliance.is_none())
+    {
         let quantiles = report.percentiles.map_or_else(
             || "null".into(),
             |v| format!("[{},{},{}]", v[0], v[1], v[2]),
@@ -418,7 +473,8 @@ fn persist(
     } else {
         "null".into()
     };
-    let failure = calibration.and_then(|c| c.failure.clone())
+    let failure = calibration
+        .and_then(|c| c.failure.clone())
         .or_else(|| execution.rejection_reason())
         .as_deref()
         .map_or_else(|| "null".into(), quoted);
@@ -455,10 +511,15 @@ fn persist(
         lhs::html(report, lhs::layout(model))
     } else {
         let complete = report.as_ref().filter(|_| status == "completed");
-        format!("<p>Mean: {} K; sample standard deviation: {} K; empirical pass fraction: {}.</p>",
+        format!(
+            "<p>Mean: {} K; sample standard deviation: {} K; empirical pass fraction: {}.</p>",
             complete.map_or_else(|| "unavailable".into(), |report| optional(report.mean)),
             complete.map_or_else(|| "unavailable".into(), |report| optional(report.std_dev)),
-            complete.map_or_else(|| "unavailable".into(), |report| optional(report.probability_of_compliance)))
+            complete.map_or_else(
+                || "unavailable".into(),
+                |report| optional(report.probability_of_compliance)
+            )
+        )
     };
     let html = format!(
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Native cooling uncertainty</title><body><h1>Native cooling uncertainty</h1><p>Status: {status}; {n}/{} completed samples. Estimated.</p><p>Temperature observation: {observation}.</p>{statistics_html}{compliance_html}{control_html}<p>{scope}</p><table><tr><th>Sample</th><th>Observed maximum temperature (K)</th><th>Retained solve</th></tr>{table}</table></body></html>",
@@ -474,11 +535,19 @@ fn persist(
                 format!("{} K across {n} completed native solves; descriptive Monte Carlo standard error {} K. Result {}. {scope}",
                     optional(report.mean), report.sampling_error, hash_bytes(summary.as_bytes()).to_hex()),
                 "fixed-count-native-monte-carlo-descriptive-standard-error", report.sampling_error));
-        } else if let Some(claim) = qmc_report.as_ref()
-            .and_then(|report| qmc::claim(report, hash_bytes(summary.as_bytes()), &scope)) {
+        } else if let Some(claim) = qmc_report
+            .as_ref()
+            .and_then(|report| qmc::claim(report, hash_bytes(summary.as_bytes()), &scope))
+        {
             package = package.with_claim(claim);
-        } else if let Some(claim) = lhs_report.as_ref()
-            .and_then(|report| lhs::claim(report, lhs::layout(model), hash_bytes(summary.as_bytes()), &scope)) {
+        } else if let Some(claim) = lhs_report.as_ref().and_then(|report| {
+            lhs::claim(
+                report,
+                lhs::layout(model),
+                hash_bytes(summary.as_bytes()),
+                &scope,
+            )
+        }) {
             package = package.with_claim(claim);
         }
     }
@@ -488,8 +557,10 @@ fn persist(
     {
         package = package.with_claim(claim);
     }
-    if status == "completed" && let Some(claim) = assessment.as_ref()
-        .and_then(|a| a.claim(hash_bytes(summary.as_bytes())))
+    if status == "completed"
+        && let Some(claim) = assessment
+            .as_ref()
+            .and_then(|a| a.claim(hash_bytes(summary.as_bytes())))
     {
         package = package.with_claim(claim);
     }
@@ -507,7 +578,7 @@ fn persist(
         crate::SOLVE_DRIVER_VERSION
     );
     let budgets = format!(
-        "{{\"samples\":{},\"wall_s\":{},\"consumed_wall_s\":{used_wall}{control_budget}}}",
+        "{{\"samples\":{},\"wall_s\":{}{control_budget}}}",
         model.bound.study().samples(),
         model.bound.study().wall_seconds()
     );
@@ -516,7 +587,7 @@ fn persist(
         let op = ledger.begin_op(Some(id.as_bytes()), &op_ir(id, n), &FiveExplicits {
             seed: &seed, versions: &versions, budget: &budgets,
             capability: "{\"ops\":[\"native-project-uncertainty\"],\"physical_ops\":\"inherited-from-retained-base-project\"}",
-        }, 0)?;
+        }, STUDY_OP_START_T)?;
         let model_hash = model.retain(ledger, op)?;
         if model_hash != id {
             return Err(fail(
@@ -528,7 +599,10 @@ fn persist(
             ledger.link(op, &previous, EdgeRole::In)?;
         }
         let mut child_receipts = std::collections::BTreeSet::new();
-        for row in rows.iter().chain(calibration.into_iter().flat_map(|c| c.probes.iter())) {
+        for row in rows
+            .iter()
+            .chain(calibration.into_iter().flat_map(|c| c.probes.iter()))
+        {
             if child_receipts.insert(row.qoi_receipt) {
                 ledger.link(op, &row.qoi_receipt, EdgeRole::In)?;
             }
@@ -561,7 +635,7 @@ fn persist(
             "null".into()
         };
         let receipt = format!(
-            "{{\"schema\":{STUDY_RUN_RECEIPT_SCHEMA:?},\"driver\":{DRIVER:?},\"study_id\":{},\"model\":{},\"status\":{},\"termination\":{},\"samples_completed\":{n},\"samples_planned\":{},\"consumed_wall_s\":{used_wall},\"failure\":{failure},\"checkpoint\":{checkpoint_hash},\"predecessor\":{}{refs}}}",
+            "{{\"schema\":{STUDY_RUN_RECEIPT_SCHEMA:?},\"driver\":{DRIVER:?},\"study_id\":{},\"model\":{},\"status\":{},\"termination\":{},\"samples_completed\":{n},\"samples_planned\":{},\"failure\":{failure},\"checkpoint\":{checkpoint_hash},\"predecessor\":{}{refs}}}",
             quoted(&id.to_hex()),
             quoted(&id.to_hex()),
             quoted(status),
@@ -574,7 +648,8 @@ fn persist(
         if ledger.artifact_output_seal(&a.hash)?.is_none() {
             ledger.seal_artifact_output(&a.hash, op)?;
         }
-        ledger.finish_op(op, OpOutcome::Ok, None, 1)?;
+        record_study_wall_s(ledger, op, used_wall)?;
+        ledger.finish_op(op, OpOutcome::Ok, None, STUDY_OP_END_T)?;
         Ok(Outcome {
             pointer: format!("study-{}", a.hash.to_hex()),
             receipt,
@@ -687,6 +762,27 @@ fn load(ledger: &Ledger, pointer: &str) -> Result<Loaded> {
     Ok(Loaded { hash, value, bytes })
 }
 
+fn find_completed_run(model: &Model, ledger: &Ledger) -> Result<Option<Outcome>> {
+    for hash in retained_study_receipts(ledger, model.identity(), RECEIPT_KIND)? {
+        let pointer = format!("study-{}", hash.to_hex());
+        if let Ok(loaded) = load(ledger, &pointer)
+            && resolve_study_wall_s(ledger, &loaded.hash, &loaded.value).is_ok()
+            && loaded.value.str_field("driver") == Some(DRIVER)
+            && let Some(status @ ("completed" | "decision-reached")) =
+                loaded.value.str_field("status")
+        {
+            return Ok(Some(Outcome {
+                pointer,
+                receipt: String::from_utf8(loaded.bytes)
+                    .map_err(|e| fail("cli-uncertainty-run", e.to_string()))?,
+                status: status.into(),
+                authority: "estimated-native-model-sampling",
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn drive(
     model: &Model,
     ledger: &Ledger,
@@ -695,6 +791,14 @@ fn drive(
     started: Instant,
     prior: Option<&Loaded>,
 ) -> Result<Outcome> {
+    if prior.is_none()
+        && cap.is_none()
+        && !gate.is_requested()
+        && !ledger.in_transaction()
+        && let Some(retained) = find_completed_run(model, ledger)?
+    {
+        return Ok(retained);
+    }
     // Calibration is deterministic and kept out of the sampling stream. On
     // recovery each probe and the original coefficients are verified first.
     let mut calibration = mean_control::Calibration::recover(model, ledger, prior)?;
@@ -760,18 +864,21 @@ fn drive(
                 "checkpoint values differ from child QoIs",
             ));
         }
-        let used = old
-            .value
-            .f64_field("consumed_wall_s")
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .ok_or_else(|| fail("cli-uncertainty-resume", "invalid retained wall charge"))?;
+        let used = resolve_study_wall_s(ledger, &old.hash, &old.value)
+            .map_err(|msg| fail("cli-uncertainty-resume", msg))?;
+        if used >= model.bound.study().wall_seconds() {
+            return Err(Failure {
+                code: "cli-uncertainty-resume-budget",
+                message: format!(
+                    "retained wall consumption already exhausts the study budget; retained checkpoint: study-{}",
+                    old.hash.to_hex()
+                ),
+                exit: exit::BUDGET,
+            });
+        }
         (execution, rows, used)
     } else {
-        (
-            Execution::new(model)?,
-            Vec::new(),
-            0.0,
-        )
+        (Execution::new(model)?, Vec::new(), 0.0)
     };
     // Version 3's invocation allowance counts both calibration and random
     // evaluations. Versions 1/2 keep their original sample-only meaning.
@@ -807,7 +914,14 @@ fn drive(
         } else if interrupted {
             ("budget-exhausted", "child-budget")
         } else if cap.is_some_and(|cap| completed - start_count >= cap) {
-            ("budget-exhausted", if calibration.is_some() { "invocation-evaluation-budget" } else { "invocation-sample-budget" })
+            (
+                "budget-exhausted",
+                if calibration.is_some() {
+                    "invocation-evaluation-budget"
+                } else {
+                    "invocation-sample-budget"
+                },
+            )
         } else if calibration.as_ref().is_some_and(|c| c.pending(model)) {
             ("running", "calibrating")
         } else {
@@ -871,7 +985,8 @@ pub(crate) fn looks_like(path: &Path) -> bool {
         return false;
     }
     // This is only routing. The full typed parser owns all admission.
-    let routing = text.lines()
+    let routing = text
+        .lines()
         .map(|line| line.split(';').next().unwrap_or(""))
         .collect::<String>();
     let routing = routing.trim_start();
@@ -899,8 +1014,10 @@ pub(crate) fn owns_run(pointer: &str, path: &Path) -> bool {
     };
     artifact(&ledger, hash, RECEIPT_KIND, MAX_ARTIFACT_BYTES)
         .and_then(|bytes| parse(&bytes))
-        .is_ok_and(|value| value.str_field("driver") == Some(DRIVER)
-            || design::is_driver(value.str_field("driver")))
+        .is_ok_and(|value| {
+            value.str_field("driver") == Some(DRIVER)
+                || design::is_driver(value.str_field("driver"))
+        })
 }
 pub(crate) fn study_path(
     path: &Path,
@@ -913,7 +1030,9 @@ pub(crate) fn study_path(
         let model = Model::load(path)?;
         // Admit the entire joint law, including numerical PSD, before opening
         // a ledger. The bounded sampler is reconstructed when driving the run.
-        if model.bound.study().design().is_none() { Execution::new(&model)?; }
+        if model.bound.study().design().is_none() {
+            Execution::new(&model)?;
+        }
         let ledger = Ledger::open(
             ledger_path
                 .to_str()
@@ -961,8 +1080,10 @@ pub(crate) fn resume_path(
             .ok_or_else(|| fail("cli-uncertainty-run", "missing status"))?;
         if matches!(status, "completed" | "refused" | "decision-reached")
             || (status == "budget-exhausted"
-                && matches!(old.value.str_field("termination"),
-                    Some("lifetime-sample-budget" | "lifetime-evaluation-budget")))
+                && matches!(
+                    old.value.str_field("termination"),
+                    Some("lifetime-sample-budget" | "lifetime-evaluation-budget")
+                ))
         {
             return Ok(Outcome {
                 pointer: pointer.into(),
@@ -971,7 +1092,9 @@ pub(crate) fn resume_path(
                 status: status.into(),
                 authority: if design::is_driver(old.value.str_field("driver")) {
                     "estimated-native-design"
-                } else { "estimated-native-model-sampling" },
+                } else {
+                    "estimated-native-model-sampling"
+                },
             });
         }
         let model = Model::restore(&ledger, hash_field(&old.value, "model")?)?;
@@ -1016,8 +1139,10 @@ pub(crate) fn export(
                 ("report_html", "study-report-html", "html"),
             ]
         };
-        if command != "package" && design::is_driver(old.value.str_field("driver"))
-            && old.value.str_field("selected_project").is_some() {
+        if command != "package"
+            && design::is_driver(old.value.str_field("driver"))
+            && old.value.str_field("selected_project").is_some()
+        {
             fields.push(("selected_project", "solve-project-source", "fsim"));
         }
         let mut paths = String::new();

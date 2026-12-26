@@ -68,7 +68,7 @@ export class PianoClient {
   /**
    * @param {AudioContext} audioContext  running or suspended context (48 kHz recommended)
    * @param {object} [options] {baseUrl='/live/', destination, boardCoordinates, courseModeBudget,
-   *   maxDynamicModes, fullScalePa, targetMs, snapshotHz, governor, sinkUrl, workerUrl}
+   *   maxDynamicModes, fullScalePa, targetMs, snapshotHz, sinkUrl, workerUrl}
    */
   static async create(audioContext, options = {}) {
     const base = new URL(options.baseUrl ?? '/live/', globalThis.location?.href);
@@ -96,6 +96,7 @@ export class PianoClient {
     this.info = null;
     this.board = null;
     this.initMs = 0;
+    this.limit = undefined; // how many notes this computer holds (worker.js)
     this.lastStats = null;
     this._snapshot = new Set();
     this._stats = new Set();
@@ -118,11 +119,15 @@ export class PianoClient {
         this.info = message.info;
         this.board = message.board;
         this.initMs = message.initMs;
+        this.limit = message.limit;
         if (this._ready) { this._ready.resolve(); this._ready = null; }
         break;
       case 'snapshot':
         if (this._snapshot.size) {
           const parsed = parseSnapshot(message.data);
+          parsed.guides = message.guides;
+          parsed.dips = message.dips;
+          parsed.touch = message.touch;
           parsed.renderedFrames = message.renderedFrames;
           parsed.aheadMs = message.aheadMs;
           for (const listener of this._snapshot) listener(parsed);
@@ -161,17 +166,17 @@ export class PianoClient {
 
   /** Strike a key (MIDI 21..108) with a post-escapement hammer velocity in m/s, (0, 8]. */
   noteOn(midi, speedMS) { this._send('noteOn', midi, speedMS); }
+  pressKey(midi, digit, effort) { this._send('pressKey', midi, digit, effort); }
   /** Strike with a MIDI velocity through the reference's uncalibrated linear map (127 -> 4.5 m/s). */
   noteOnMidi(midi, velocity) { if (velocity > 0) this._send('noteOn', midi, midiVelocityToMS(velocity)); else this._send('noteOff', midi); }
-  noteOff(midi) { this._send('noteOff', midi); }
-  /** Sustain pedal travel 0..1 (damper drag scales with (1 - travel)^2). */
+  noteOff(midi, releaseVelocity = 0) { this._send('noteOff', midi, releaseVelocity); }
+  /** Sustain pedal travel 0..1 including lost travel on a guided action. */
   sustain(value) { this._send('sustain', Math.max(0, Math.min(1, Number(value)))); }
   allNotesOff() { this._send('allNotesOff'); }
   /** Limits for keys struck afterwards: {courseModeBudget, partialBandHz, maxDynamicModes}. */
   setQuality(quality) { this._send('setQuality', quality); }
   setTargetMs(ms) { this._send('setTargetMs', ms); }
   setSnapshotHz(hz) { this._send('setSnapshotHz', hz); }
-  setGovernor(on) { this._send('setGovernor', Boolean(on)); }
   /** Stiff-string partial frequencies [Hz] the live model retains for a key. */
   partials(midi) { return this._request('partials', midi); }
   /** Offline speed test on a separate engine instance: real-time factor vs sounding keys. */

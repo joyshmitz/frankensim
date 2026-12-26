@@ -13,17 +13,19 @@ layer = "L0"
 [dependencies]
 fs-alloc = { path = "../fs-alloc" }
 fs-blake3 = { path = "../fs-blake3" }
+fs-detaudit = { path = "../fs-detaudit" }
 fs-obs = { path = "../fs-obs" }
 fs-substrate = { path = "../fs-substrate" }
 
 [dev-dependencies]
+fs-rand = { path = "../fs-rand" }
 fs-propcheck = { path = "../fs-propcheck" }
 
 [lints]
 workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-asupersync = { path = "../../../asupersync" }
+asupersync = { version = "0.7.0", path = "../../../asupersync" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-asupersync = { path = "../../../asupersync", default-features = false, features = ["wasm-browser-prod", "runtime-core", "proc-macros", "nightly-outcome-try"] }
+asupersync = { version = "0.7.0", path = "../../../asupersync", default-features = false, features = ["wasm-browser-prod", "runtime-core", "proc-macros", "nightly-outcome-try"] }

@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<meta name="theme-color" content="#0a1416">
+<title>Pipe Organ · Bach’s Trio Sonata in E-flat, BWV 525 · FrankenSim</title>
+<link rel="canonical" href="https://frankensim.org/organ/">
+<meta name="description" content="Hear Bach’s first trio sonata on 164 simulated organ pipes. Follow the air from key to pipe, watch standing waves form and compare tin with 14K gold.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="FrankenSim">
+<meta property="og:url" content="https://frankensim.org/organ/">
+<meta property="og:title" content="Inside the Pipe Organ · J. S. Bach, BWV 525">
+<meta property="og:description" content="Hear the opening Allegro on 164 simulated pipes. Follow the air from key to pipe, watch standing waves form and compare tin with 14K gold.">
+<meta property="og:image" content="https://frankensim.org/organ/share/opengraph-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="FrankenSim’s pipe organ with polished tin pipes, gilded arches and the three voices of Bach’s BWV 525 drawn as pressure waves.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Inside the Pipe Organ · J. S. Bach, BWV 525">
+<meta name="twitter:description" content="Hear the opening Allegro on 164 simulated pipes. Follow the air from key to pipe, watch standing waves form and compare tin with 14K gold.">
+<meta name="twitter:image" content="https://frankensim.org/organ/share/twitter-image.png">
+<meta name="twitter:image:alt" content="FrankenSim’s pipe organ with polished tin pipes, gilded arches and the three voices of Bach’s BWV 525 drawn as pressure waves.">
+<script>
+// Start the selected performance while the renderer and studio modules
+// download. The player still checks every digest before using a buffer.
+{
+  const initial=new URLSearchParams(location.search).get("gold")==="1"?"gold":"tin";
+  const controller=new AbortController(),files=new Map();
+  window.organOpening={controller,files};
+  const defer=matchMedia("(pointer: coarse), (max-width: 680px)").matches || navigator.connection?.saveData;
+  for(const file of defer?[]:["take.json","overview.bin","loft.flac"]){
+    const url="./"+initial+"/"+file;
+    const request=fetch(url,{signal:controller.signal});
+    request.catch(()=>{}); // verified() reports errors after the studio mounts
+    files.set(url,request);
+  }
+}
+</script>
+</head>
+<body>
+<main>
+<header>
+  <div>
+    <div class="eyebrow"><svg width="25" height="20" viewBox="0 0 25 20" fill="currentColor" aria-hidden="true"><path d="M1 19V7h3v12zm5 0V4h3v15zm5 0V0h3v19zm5 0V4h3v15zm5 0V7h3v12z"/></svg> <span><a href="https://frankensim.org/#studios" target="_top" title="All the instruments" style="color:inherit">FrankenSim</a> &nbsp; / &nbsp; Pipe organ</span></div>
+    <h1>Organ Sonata No. 1 <i>in E-flat</i></h1>
+    <div class="byline">Johann Sebastian Bach <span>·</span> BWV 525 <span>·</span> I. Allegro</div>
+    <a class="console-link" href="/organ/play/" target="_top">Play the organ ↗</a>
+  </div>
+  <aside>
+    <label>Listen from<select id="room">
+      <optgroup label="Seven ranks"><option value="loft">Organ loft · stereo</option><option value="nave">Church nave · stereo</option><option value="chamber">Recital room</option><option value="direct">Direct path</option></optgroup>
+      <optgroup label="Voices in the loft"><option value="left">Left hand</option><option value="right">Right hand</option><option value="pedal">Pedal alone</option></optgroup>
+      <optgroup label="Registration in the loft"><option value="foundation">8′ foundations</option><option value="octaves">2′ double octaves</option><option value="trio">Without 4′ and 1⅓′</option></optgroup>
+      <optgroup label="One stop in the loft">
+        <option value="stop0">Right 8′</option><option value="stop3">Right 2′</option><option value="larigot">Right 1⅓′ Larigot</option>
+        <option value="stop1">Left 8′</option><option value="stop4">Left 2′</option>
+        <option value="stop2">Pedal 8′ stopped</option><option value="flute">Pedal 4′ flute</option>
+      </optgroup>
+    </select></label>
+    <label>Pipe walls &amp; air<select id="air">
+      <optgroup label="Flexible barrels"><option value="tin">Tin · 20 °C</option><option value="gold">14K gold · 20 °C</option></optgroup>
+      <optgroup label="Rigid controls"><option value="warm">Rigid · 20 °C</option><option value="cold">Rigid · 0 °C</option></optgroup>
+    </select></label>
+    <button type="button" id="gold" disabled aria-pressed="false" aria-controls="alloy">
+      <span aria-hidden="true">Au</span><b>Switch all 164 pipe barrels to 14K gold</b>
+    </button>
+  </aside>
+</header>
+<section id="alloy" hidden aria-label="Tin and gold pipe barrels">
+  <div><strong id="weight"></strong><span id="stock"></span> barrels</div>
+  <div><strong id="change"></strong>Gold vs tin · RMS</div>
+  <div class="scope">
+    <details><summary>Why do two metals sound so alike?</summary>
+      <p>Pressure stretches each circular wall. The moving wall takes air from the wave and gives it back.
+        Gold is heavier and stiffer here. Both walls move only nanometres, so the air column still sets the pitch.
+        Pause and compare the same pipe’s two traces on one scale.</p>
+      <p>Pure tin weighs 7,300 kg/m³ and has a Young’s modulus of 50 GPa.
+        For 14K yellow gold (PX 0314) the values are 13,600 kg/m³ and 80 GPa.
+        The gold stiffness is an estimate. Both metals use an assumed loss factor of 0.001.</p>
+      <p id="limits"></p>
+      <p>Only the cylindrical barrels change. The wind, keys, feet, lips, stoppers and room stay fixed.
+        The model omits case vibration, direct wall radiation, bending, sag and failure.
+        Use the rigid controls to compare air temperatures without wall motion.</p>
+    </details>
+  </div>
+  <button id="shell">Compare wall motion</button>
+</section>
+<section class="deck" aria-label="Play and follow the score">
+  <div class="transport"><button id="play" aria-label="Play" disabled><svg viewBox="0 0 32 32"><path d="M8 4L28 16 8 28Z"/></svg></button>
+    <div><strong id="elapsed">0:00</strong><small id="duration">3:02</small></div></div>
+  <div class="scroll">
+    <canvas id="roll" aria-hidden="true"></canvas>
+    <span id="needle"></span>
+    <input aria-label="Position in seconds" type="range" min="0" max="182" value="0" step=".01" id="seek">
+  </div>
+  <div class="measures" role="group" aria-label="Follow the score">
+    <button id="prevBar" aria-label="Previous bar">‹</button>
+    <select id="bars" aria-label="Go to bar"></select>
+    <button id="nextBar" aria-label="Next bar">›</button>
+  </div>
+</section>
+<nav id="lenses" aria-label="Explore how the organ works">
+  <button data-lens="organ" aria-pressed="true">The organ</button>
+  <button data-lens="keys" aria-pressed="false">Console</button>
+  <button data-lens="wind" aria-pressed="false">Wind</button>
+  <button data-lens="jet" aria-pressed="false">Air jet</button>
+  <button data-lens="bore" aria-pressed="false">Standing waves</button>
+  <button data-lens="work" aria-pressed="false">Power</button>
+  <button data-lens="air" aria-pressed="false">Radiation</button>
+  <button data-lens="spectrum" aria-pressed="false">Spectrum</button>
+  <button id="recital" aria-label="Expand for listening" title="Expand for listening" aria-pressed="false">
+    <svg width="18" height="18" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" aria-hidden="true"><path d="M3 9V3H9 M15 3H21V9 M21 15V21H15 M9 21H3V15"/></svg>
+  </button>
+</nav>
+<section class="gallery">
+  <article>
+    <canvas id="organ" aria-busy="true" data-lens="organ" aria-label="Drag to orbit, pinch or scroll to zoom into the seven ranks"></canvas>
+    <p id="no3d" role="status" hidden>3D needs WebGPU or WebGL 2. You can still play the music, open Spectrum and inspect the measurements below.</p>
+    <div class="topline"><button id="home">↺ &nbsp;Full organ</button><button id="maker" aria-pressed="false">Maker’s mark</button><button id="field" aria-pressed="false">Show signed pressure</button></div>
+    <div id="layers" aria-label="Choose what to show" role="group" hidden></div>
+    <div class="zoom"><button id="plus" aria-label="Zoom in">+</button><button id="minus" aria-label="Zoom out">−</button><button id="reset" aria-label="Reset view">↺</button></div>
+    <div id="pin"><span>Tap a pipe to follow it</span><button id="focusPipe" hidden>Close up</button><button id="attack" hidden>Next attack →</button><button id="unpin" hidden>Release</button></div>
+    <div class="legend"><span id="key">Colour · bore RMS</span><span id="gpu">Starting 3D…</span></div>
+    <canvas id="spectrum" hidden aria-label="Peak pressure spectra of the microphones and the last three seconds of their strongest channel at each frequency"></canvas>
+  </article>
+  <section class="inspector">
+    <div class="cap"><span id="focus">Follow a voice</span><button id="rank" aria-pressed="false">8′ · switch to 2′</button></div>
+    <div id="voices">
+      <button><span>Right hand</span><b></b><em></em></button>
+      <button><span>Left hand</span><b></b><em></em></button>
+      <button><span>Pedal</span><b></b><em></em></button>
+    </div>
+    <div id="loop" hidden>
+      <div class="cap">Sampled attack <span id="when"></span></div>
+      <select id="sample" aria-label="Inspect an attack"></select>
+      <div class="speed">
+        <button id="slow">Slow motion</button>
+        <select id="rate" aria-label="Inspection speed"><option value="48">1 ms / s</option><option selected value="240">5 ms / s</option><option value="1200">25 ms / s</option></select>
+      </div>
+      <div class="axis"><span id="traceLabel">Mouth flow</span><button id="repeatAttack" aria-pressed="false">Loop attack</button></div>
+      <div class="waveform"><canvas id="strip" aria-label="Mouth flow around this attack"></canvas></div>
+      <input id="sampletime" aria-label="Position in the attack" type="range" min="0" step="1">
+      <div class="cap"><button id="prev" aria-label="Previous sample">‹</button><span id="stamp"></span><button id="after" aria-label="Next sample">›</button></div>
+      <div id="metrics"></div>
+      <div id="excursion" hidden aria-label="Largest change of radius at the middle of this pipe">
+        <button id="outward">Widest</button>
+        <button id="inward">Narrowest</button>
+      </div>
+      <button id="hear">Hear this attack in Bach ↗</button>
+    </div>
+    <div class="probe">
+      <div class="cap">Inside the pipe <span class="stepper"><button id="back" aria-label="Back 10 milliseconds">‹</button><span id="step"></span><button id="next" aria-label="Forward 10 milliseconds">›</button></span></div>
+      <div class="measure"><strong id="note"></strong><span id="size"></span></div>
+      <svg id="plot" viewBox="0 0 300 120" role="img" aria-label="Air jet deflection relative to the lip and signed bore pressure from mouth to open end">
+        <g fill="none" stroke="#47575b">
+          <path d="M3 20V96H77V20M40 20V96M97 20V96H297V20M97 58H297" stroke-dasharray="3 3"/>
+          <path d="M97 20H297M97 96H297M4 96H35M45 96H76"/>
+        </g>
+        <path id="lip" fill="#edc080"/>
+        <path id="jet" stroke-width="3.5" fill="none" stroke-linejoin="round"/>
+        <path id="wave" stroke-width="2" fill-opacity=".17"/>
+        <g fill="#a4b7b8" font-size="10" font-family="monospace">
+          <text x="3" y="12">Jet · mm</text><text x="97" y="12">Bore · Pa</text>
+          <text id="neg" x="3" y="112">−48</text><text id="pos" x="58" y="112">+48</text>
+          <text x="97" y="112">Mouth</text><text id="far" x="249" y="112">Open end</text>
+          <text x="274" y="12">±500</text>
+        </g>
+      </svg>
+      <dl><div><dt>Foot</dt><dd id="wind"></dd></div><div><dt>Jet force</dt><dd id="force"></dd></div><div><dt>Bore RMS</dt><dd id="rms"></dd></div>
+      <div><dt>Jet speed</dt><dd id="speed"></dd></div><div><dt>Mouth flow</dt><dd id="mouth"></dd></div><div><dt>End flow</dt><dd id="end"></dd></div></dl>
+      <button id="study">Inspect an attack on this pipe ↗</button>
+      <div id="supply" hidden>
+        <div class="cap">All seven ranks <output id="demand"></output></div>
+        <div id="shares"></div>
+        <div class="cap"><span id="draw"></span><span>Total <output id="inputPower"></output></span></div>
+        <button id="leadIn">Hear the lead-in</button>
+      </div>
+    </div>
+  </section>
+</section>
+<section id="phrase" hidden aria-label="Keyboard score">
+  <div class="read-head"><h2>On the keyboards</h2><span id="measure"></span></div>
+  <canvas id="detail" aria-label="Scrolling score showing all three parts. Select a key stroke to follow its pipe."></canvas>
+  <p><span id="knobHint">Tap a stop knob to hear one rank in the loft. Tap again for the ensemble. </span>Select a stroke below the keys to follow its pipe. Gaps are the player’s releases. The pipes can still be ringing.</p>
+</section>
+<section id="response" hidden aria-label="Two pipes answering the same key">
+  <div class="read-head"><h2>One key, two starts</h2><span id="delay"></span></div>
+  <div class="axis" role="group" aria-label="Compare the two pipes">
+    <div><button id="jetStarts" aria-pressed="false">Wind through the slit</button>
+    <button id="boreStarts" aria-pressed="true">Pressure in the bore</button></div>
+    <span id="quantity"></span>
+  </div>
+  <div class="pair">
+    <div id="arrivals"></div>
+    <div class="waveform"><canvas id="rises" aria-label="Mid-bore RMS of both pipes at the same pressure scale. Tap to inspect a sample."></canvas></div>
+  </div>
+  <p><strong id="startGaps"></strong> Both pipes get the same key command. The dots mark when each first reaches half its own peak while the key is down. Switch from wind to pressure. Does the pipe that draws air first also speak first? Tap a time or a curve to stop the wave there.</p>
+</section>
+<div class="lesson">
+  <div><strong id="question"></strong> <span id="explain"></span></div>
+  <button id="try"></button>
+</div>
+<footer>
+  <span id="status" role="status">Loading pipe measurements…</span>
+  <button type="button" id="retry" hidden>Retry loading</button>
+  <div class="jumps"><button data-at="0">Opening</button><button data-at="21">Turn</button><button data-at="64">Duet</button><button data-at="96">Answer</button><button data-at="167">Cadence</button><button id="again" aria-pressed="false">Loop 4 bars</button></div>
+</footer>
+<section class="readings" aria-label="Measurements over time">
+  <div class="read-head"><h2 id="traceHead">Wind to sound</h2><span id="period"></span></div>
+  <div class="plots">
+    <div><span></span><output></output><canvas></canvas></div>
+    <div><span></span><output></output><canvas></canvas></div>
+    <div><span></span><output></output><canvas></canvas></div>
+  </div>
+  <p id="readHelp"></p>
+</section>
+<section class="tour">
+  <div><span class="eyebrow">Listening guide</span><h2>Three voices, one player</h2></div>
+  <button data-guide="left"><b>01 &nbsp; The left hand starts</b><span>Three ascending notes on two stops. Hear the little pipe above each one.</span></button>
+  <button data-guide="right"><b>02 &nbsp; A second entrance</b><span>The right hand takes up the melody while the left keeps moving.</span></button>
+  <button data-guide="pedal"><b>03 &nbsp; Beneath the hands</b><span>The feet play their own line. Watch the pedalboard at the first leap.</span></button>
+  <button data-guide="loft"><b>04 &nbsp; Hear them meet</b><span>Listen for the pedal flute under the final chords.</span></button>
+</section>
+<details>
+  <summary>About this performance &amp; the physics</summary>
+  <div class="notes">
+    <div><h2>One key, several pipes</h2>
+      <p>Both keyboards draw an 8′ and a 2′ rank. The small pipe sounds two octaves above the long one. The right hand adds a Larigot at six times the written frequency. In Standing waves, switch ranks to compare the two shorter pipes with their shared foundation.</p>
+      <p>The pedal draws a stopped 8′ and an open 4′ flute. Look at their lengths. The open pipe can be longer even though it sounds an octave higher. Listen at 2:52. The stopped rank drops out and the flute plays the last pedal E♭ alone.</p>
+      <p>Each isolation plays a subset of the original pipe sources in the loft. The case still shows every sounding pipe. All listeners use the same scale of 2 Pa full scale.</p>
+      <p>The console shows the commands. Key travel and the carved case are illustrations. The pipes have independent wind supplies. Both metal versions solve radial wall vibration. The rigid controls use the same dimensions.</p>
+    </div>
+    <div><h2>How air makes a note</h2>
+      <p>Wind accelerates through the narrow flue. A moving sheet of air splits on the lip. The sound in the pipe deflects the next part of the sheet. The delay and the returning wave can sustain the oscillation.</p>
+      <p>The manual pipes and the 4′ pedal flute are open at both ends. A stopper forces the flow to zero at the top of each 8′ pedal pipe. Pressure can be large there. This lets a shorter air column carry a low note.</p>
+      <p>At 0 °C the wave travels more slowly. The pipes keep their lengths and the player keeps the same gestures. Temperature changes the gas throughout the solve. The model keeps the same approximate atmospheric absorption.</p>
+    </div>
+    <div><h2>Read the experiment</h2>
+      <p>Each construction and temperature has its own offline performance. Switch views while listening to follow the same performance in 10 ms steps. RMS is the quadratic mean of mid-bore pressure over that interval. For slow motion, pause and inspect a representative attack on the selected pipe at 48,000 readings per second. Its own time appears above the sample picker.</p>
+      <p>The loft has a stereo pair 2.8 m from the central plane. The nave pair and the mono direct and recital-room microphones sit 6 m away. Rectangular walls reflect the waves. The source moves first, then the sound reaches the microphones.</p>
+      <p>Spectrum analyses the selected recording. The lines show peak pressure in a centred 85 ms Hann window. Labels give interpolated peaks and the nearest note at A440. A peak can be an overtone or a neighbour even when the note is silent. The history shows the stronger channel per bin from −82 to 0 dB relative to 1 Pa.</p>
+      <p>Listen to the left hand at 0:23. Each quick turn settles on a long note while the right hand runs down the scale. The hands exchange roles at 1:38. The first figure returns at 2:43.</p>
+      <p>Notes from <a href="https://suzumidi.com/en/bach3.htm">Kaoru Suzuki’s score</a>. <a href="https://www.youtube.com/watch?v=5IEdxxGA8Nk">Marie-Claire Alain’s performance</a> guided the pace, shorter turns and choice of stops. The instrument, touch and room are independent designs. Take <code id="digest"></code>.</p>
+    </div>
+  </div>
+</details>
+<details>
+  <summary>Six experiments to try</summary>
+  <div class="notes experiments">
+    <div><h2>Find the extra fifth</h2><p>Loop the right hand in bars 3 to 6. On B♭4 the 8′ and 2′ pipes give two B-flats. The little Larigot adds F. In Spectrum, isolate that pipe, then listen for it again when all three return.</p>
+      <button data-lab="quint">Start at the answer</button></div>
+    <div><h2>Follow a puff of wind</h2><p>Choose Speed profile. Follow the centre of the sheet as it crosses the lip. Pause and step one sample at a time. Does the mouth pressure reach its maximum at the instant of crossing?</p>
+      <button data-lab="jet">Find a crossing</button></div>
+    <div><h2>Follow a new entrance</h2><p>Find the largest increase in wind demand while a second part holds. Step back five clicks for the start, then hear the lead-in. Which part draws the most air?</p>
+      <button data-lab="wind">Find the biggest draw</button></div>
+    <div><h2>Where does the hiss come from?</h2><p>Small swirls at the lip push the air in the mouth. Even the strongest push can oppose the regular jet drive. Look for a change of sign in the two traces.</p>
+      <button data-lab="burst">Find a turbulent burst</button></div>
+    <div><h2>Look for the reflection</h2><p>The returning pressure wave changes sign at an ideal open end. A stopper reflects the pressure with the same sign. Compare the two pedal pipes as you run the clock slowly. Real open ends also radiate energy.</p>
+      <button data-lab="bore">Compare the pedal pair</button></div>
+    <div><h2>Listen for the weather</h2><p>In colder air the waves travel more slowly. Use the temperature menu in Spectrum. Watch the peaks of the last chord slide lower while the lengths and the key times stay fixed.</p>
+      <button data-lab="ice">Hold the final chord</button></div>
+  </div>
+</details>
+</main>
+<script type="module" src="./src/organ/main.ts"></script>
+</body></html>

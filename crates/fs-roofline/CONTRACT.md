@@ -1,5 +1,22 @@
 # CONTRACT: fs-roofline
 
+## Coupled-workload receipts (bead `frankensim-rc-1109-root-3gc12.15.4`)
+
+`coupled_bench` parses and adjudicates `frankensim.coupled-bench-receipt.v1`
+JSONL rows against `frankensim.coupled-bench-bands.v1` manifests across the
+five fixed workloads (`gas_piston_lumped`, `fe_thermal_contact_field`,
+`drum_strike_audio`, `instrument_note_reed`, `cooling_cht_voxel`). Every row
+binds a 16-hex `fs-substrate` machine fingerprint, 64-hex plan/audio/scene
+hash, build profile, thread count, positive wall time, peak RSS, optional
+in-process allocations/step, and per-block wall fractions summing to `1.0`.
+`roofline axes` emits one `MachineAxes::probe()` JSONL row and
+`roofline check-coupled` exits nonzero on any missing workload, slowdown,
+memory/allocation regression, plan-hash drift between repeats, or noise-band
+violation, and on any candidate whose machine fingerprint or build profile is
+not the bands' `reference_host` (verdict `Invalid`).
+No-claim: regression bands compare same-host/same-profile measurements and do
+not certify cross-machine speedups or replace attested hardware baselines.
+
 > Status: ACTIVE (ledger row v4, production protocol v3). Owns the roofline measurement discipline of
 > plan §14: measured axes, intensity-derived limits, dispersion-reported
 > attainment, fingerprint-and-baseline-keyed ledger rows, staleness detection.
@@ -775,3 +792,20 @@ queries per kernel:
   or unrelated-version flood can therefore make sealing/probing refuse early;
   an exact machine/prefix query and compaction are future work and must preserve
   tombstone permanence.
+
+## Phase E6 `ScaleQualification` Matched-QoI Program (`e6.scale_qualification`, bead `frankensim-ext-scale-qualification-0h2j`)
+
+- `scale_qualification::ScaleQualificationReceipt` records hardware/ISA/partition-pinned
+  matched-QoI workload rows (DOFs/cells, active couplings, memory/checkpoint
+  footprints, strong scaling, deterministic-mode overhead, moving-boundary
+  overhead, cancellation drain, restart cost, fallback disclosure) with canonical
+  BLAKE3 transport round-tripping and permutation-invariant digests.
+- Naked throughput exceeding `matched_qoi_ceiling`, foreign production FFI
+  (`franken_native_ffi_free == false`), HIL/real-time claims missing
+  `HilTailMetrics` (`p99`, `max_jitter`, `wcet`), tampered transport bytes, and
+  cooperative cancellation all refuse fail-closed.
+- `scale_qualification::evaluate_scale_regression_gate` wires nightly histories
+  directly through `regress::gate`, failing seeded regressions with phase-level
+  attribution while staying Green on thermal jitter.
+- Canonical Phase E6 release gate: `crates/fs-roofline/tests/scale_qualification_e6.rs`
+  (`e6_scale_qualification_end_to_end_gate`, manifest `tests/e2e/new_domains/contributions/0h2j/e6.toml`).

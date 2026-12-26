@@ -13,6 +13,7 @@ layer = "L3"
 [dependencies]
 fs-blake3 = { path = "../fs-blake3" }
 fs-casebook = { path = "../fs-casebook" }
+fs-evidence = { path = "../fs-evidence" }
 fs-exec = { path = "../fs-exec" }
 fs-fft = { path = "../fs-fft" }
 fs-math = { path = "../fs-math" }
@@ -24,11 +25,12 @@ fs-ivl = { path = "../fs-ivl" }
 fs-la = { path = "../fs-la" }
 fs-material = { path = "../fs-material" }
 fs-rep-mesh = { path = "../fs-rep-mesh" }
-fs-solver = { path = "../fs-solver" }
+fs-solver = { path = "../fs-solver", default-features = false }
 fs-vfit = { path = "../fs-vfit" }
 fs-vpm = { path = "../fs-vpm" }
 
 [dev-dependencies]
+fs-alloc = { path = "../fs-alloc" }
 fs-duct = { path = "../fs-duct" }
 fs-mms = { path = "../fs-mms" }
 

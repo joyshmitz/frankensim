@@ -9,14 +9,15 @@ Two tracks, always labelled:
   examples in `crates/fs-couple/examples`, with every clip's command, render time and energy
   closure parsed from its own log. One fixed playback gain per comparison; nothing is
   normalized, equalized or reverberated.
-- **Live** — WebAssembly engines that compute sound in the browser: `engine-kit` (the
-  `fs-vkplate` drum-kit solver itself on a coarser grid, one Worker per piece) and
-  `engine-piano` (a lean kernel that steps the grand piano's own equations for the sounding
-  keys only, validated against the reference `Instrument`). `engine-drum` is the earlier modal
-  drum (FE heads, eigen-solver, prepared linear impact engine), no longer on the page. A
+- **Live** runs the physical models in WebAssembly. `fs-surface-live` uses
+  `fs-vkplate` on a coarser grid with one Worker per piece.
+  `fs-impact-strings` steps the interacting impactors, strings, pads and board
+  for the active keys, validated against the reference `Instrument`.
+  `fs-diaphragm-live` models gas-coupled diaphragms using finite-element modes
+  and a prepared linear impact engine. A
   native build with the cargo feature `kernel` and `"mechanics":"kernel"` steps the same
   description as a graph on the composition kernel (fs-couple's `ImpactGraph` on fs-system;
-  no contact loss), held to the prepared engine's pressure by `engine-drum/tests/kernel_engine.rs`.
+  no contact loss), held to the prepared engine's pressure by `../../crates/fs-diaphragm-live/tests/kernel_engine.rs`.
 
 ## Where each part's behaviour comes from
 
@@ -32,10 +33,12 @@ The classes match the other demos:
 | Offline kit renders (five drums, hi-hats, crash, ride, splash) | core solve. The drums are built from sourced material cards by default. `--preset-heads` gives the recording-fitted heads | `crates/fs-vkplate`, `kit` example | fs-vkplate |
 | Offline grand piano | core solve: a composition of FrankenSim owners. Its geometry is derived from sources and approximate, not a measured specimen | `crates/fs-couple/examples/grand_piano` | fs-couple and the owners it calls |
 | Native wind, resolved-flow, string, lip, voice and mesh-plate renders | core solve | fs-couple binaries `music_render`, `material_strings`, `finite_gas_string` | fs-couple |
-| Live kit | core solve on a grid 2.5 to 8 times coarser than the offline renders. Without imported material packs, the drums are the recording-fitted presets of 96ccf8f1b, and the engine reports "head loss: FITTED" for them. The presets fix the head tensions, the strike point, the stick loss (0.05 s/m) and the kick's felt crown and pillow; the snare wires are plain fitted strings | `engine-kit/src/lib.rs`, wrapping `fs_vkplate::live` | fs-vkplate |
-| Live piano | in-app model: a reduced re-implementation of the grand piano's equations. Only the sounding keys' strings move, unless the silent bank is enabled. Partials are capped per key. There is one mechanical step per sample, where the reference default is four, and the dampers are a K-point pad | `engine-piano/src/kernel.rs` | fs-couple (exact zero-order-hold modal maps, baffled radiation, air path), fs-material (`WoolFelt`, gas), fs-modal, fs-nlmodal, fs-matdb |
-| Modal drum (`engine-drum`, not on the page) | core solve: fs-couple's prepared linear impact engine on finite-element heads; the native `kernel` feature steps it as a graph on the composition kernel | `engine-drum/src/engine.rs`, `instrument.rs` | fs-couple, fs-plate, fs-modal, fs-dcontact, fs-la, fs-exec |
-| GPU kit renders | the fs-vkplate step ported to CUDA; the CPU solver stays the reference. The equations changed after the last CPU/GPU comparison (see its README) | `render-gpu/src/kernel.cu` | fs-vkplate (`Instrument::image`) |
+| Live kit | Core solve on a grid 2.5 to 8 times coarser than the offline renders. Without imported material packs, the drums use the recording-fitted presets of 96ccf8f1b, and the engine reports "head loss: FITTED" for them. The presets fix head tensions, strike point, stick loss (0.05 s/m) and the kick's felt crown and pillow. The snare wires are plain fitted strings. | `../../crates/fs-surface-live/src/lib.rs`, wrapping `fs_vkplate::live` | fs-vkplate |
+| Live piano | Reduced model. Only the sounding keys' strings move unless the silent bank is enabled. Partials are capped per key. The default is one mechanical step per sample. The reference defaults to four. A K-point pad models the damper. | `../../crates/fs-impact-strings/src/kernel.rs` | fs-couple (exact zero-order-hold modal maps, baffled radiation, air path), fs-material (`WoolFelt`, gas), fs-modal, fs-nlmodal, fs-matdb |
+| Modal drum (earlier model) | The prepared linear impact engine on finite-element heads. The native `kernel` feature steps it as a graph on the composition kernel. | `../../crates/fs-diaphragm-live/src/engine.rs`, `instrument.rs` | fs-couple, fs-plate, fs-modal, fs-dcontact, fs-la, fs-exec |
+| Live drum via generic assembly binding (`?engine=assembly`) | core solve: loads `examples/assemblies/drum_strike.fsim` and its three material packs directly through the generic `fs-runtime-wasm` binding with dynamic `SnapshotDescriptor` offsets and no app engine crate | `src/live/assemblyRuntime.mjs`, `src/live/assemblyDrumClient.ts`, `public/live/assembly/worker.js` | fs-runtime-wasm, fs-runtime, fs-fsim, fs-system |
+| Assembly explorer (`assemblies.html`) | core solve: interactive scalar inputs, deterministic stepping and native probe/ledger readouts for admitted assemblies | `src/assemblyExplorer.ts`, `public/live/assembly/explorer-worker.js` | fs-runtime-wasm, fs-runtime, fs-system |
+| GPU kit renders | the fs-vkplate grid update ported to CUDA. The CPU solver remains the reference. The equations changed after the last CPU/GPU comparison (see its README) | [accelerator kernel](../../crates/fs-surface-accelerator/src/kernel.cu) | fs-vkplate (`Instrument::image`) |
 | Piece levels and the Strandbar mix | scripted. Each live piece has one gain, matched on the 5x grid to the Salamander overheads' loudness. Strandbar's three parts are balanced against the recording's band energies | `public/live/kit/levels.js`, `engine_levels.json`, `tools/strandbar.py` | — |
 | Hi-hat pedal, MIDI articulations, player-piano arrangement | scripted performer input. The pedal is 0 to 80 N with a 120 ms ramp. The General MIDI interpretation is not a measured foot trajectory | `src/player/`, `src/midi/` | — |
 | Grades | measured against recordings, beside a real-vs-real ruler | `tools/kitgrade.py`, `tools/verisim.py` | — |
@@ -47,8 +50,9 @@ The classes match the other demos:
 | `index.html`, `src/` | the page (Vite, TypeScript, three.js; no framework) |
 | `src/live/` | live section UIs and typed clients for the engine workers |
 | `public/live/` | engine wasm + module workers + the AudioWorklet sink (static, unbundled; a build serves them under `live/<hash>/`, see Rebuilding) |
-| `engine-kit/`, `engine-piano/`, `engine-drum/` | the live engines (standalone cargo workspaces) |
-| `render-gpu/` | offline kit renders on an NVIDIA GPU when one is present (one persistent CUDA kernel stepping the exported fs-vkplate instrument; batches, chunks, both GPUs), on the CPU otherwise; see its README for the measured agreement and speed |
+| `../../crates/fs-surface-live/`, `../../crates/fs-impact-strings/`, `../../crates/fs-diaphragm-live/` | Standalone Cargo workspaces for live impact simulations |
+| [Moving friction contacts](../../crates/fs-sliding-spans/CONTRACT.md) | Live violin build, control descriptions, physical units and model limits |
+| [Surface accelerator](../../crates/fs-surface-accelerator/) | Offline grid renders use the exported fs-vkplate state on CUDA or the CPU. Its README covers batches, chunks and CPU comparisons. |
 | `public/live/mix-worklet.js`, `lane.js` | `fs-live-mix`: sums frame-stamped lanes from several engine Workers in lock-step with the AudioContext clock |
 | `tools/strandbar.py` | builds the Strandbar studio loop and the live engines' score and levels (`data/strandbar.json`) |
 | `tools/build_data.py` | turns a render campaign into `public/{audio,img,data,viz}` |
@@ -57,6 +61,193 @@ The classes match the other demos:
 | `tools/percussion-viz-export.patch` | inert-unless-`FSIM_VIZ_DIR` export of mode shapes and modal coordinates used by the solver-state replays |
 
 `public/{audio,img,data,viz}` and `public/live/*/engine*` are generated and not committed.
+
+## Live assembly explorer
+
+Open `assemblies.html` for the explorer or `?engine=assembly#live-drum` for the
+two-head impact experiment. Both pages use the same `fs-runtime-wasm` module.
+Vite first looks for the web binding under `public/live/assembly`. If absent,
+it uses the default-feature runtime listed in [the WASM manifest](../wasm-manifest.json)
+at `apps/pocket-watch/public/assembly`. The JavaScript glue and WASM must come
+from the same directory. A partial pair fails explicitly. For a checkout
+without either generated pair, build the module below before starting Vite.
+
+Choose the forced oscillator, two-body thermal example, open diaphragm,
+opposing microphones, sealed gas spring, coupled diaphragms or two-head drum. You can also select
+your own `.fsim` file and material or interface packs. Vite bundles the
+examples and their packs. Custom files stay in the browser. Loading uses the same native
+admission, material catalog and lowering path as the generic drum.
+
+**Pressure step on a diaphragm** loads [the assembly](../../examples/assemblies/diaphragm_pressure_step.fsim)
+and the same PET film pack as the drum. A uniform 1 Pa pressure difference
+over a 10 cm radius gives the default thrust of about 0.03142 N. Run with the
+supplied step duration. The two microphones sample at 48 kHz, once every four
+mechanical steps. Pressure reaches the nearer microphone first. After reset,
+negate the thrust to reverse the pressure at each receiver or set it to zero
+to keep the film at rest. This example retains only the fundamental mode.
+
+**Gas spring** adds a sealed 10 cm deep nitrogen chamber behind the same film.
+Leave the exterior load at its balancing value and compare the spacing of
+the peaks. The gas now resists the film’s motion. The one-mode film and
+lumped gas omit spatial cavity resonances.
+
+**Two diaphragms coupled by gas** puts [identical films](../../examples/assemblies/pneumatic_coupling.fsim)
+at opposite ends of the nitrogen cell. Only A is driven at first. The second
+microphone hears B through its own motion. Each face radiates into its own
+baffled half-space. Both drive forces use the same positive axis.
+
+Reset between runs, keep `drive_a` at 0.03 N and compare the following.
+
+| `drive_b` | Motion | What to check |
+|---|---|---|
+| 0 N | Gas transfers the load to B | Both microphones respond |
+| 0.03 N | The films move together | `cell_pressure` stays flat and the microphones have opposite signs |
+| −0.03 N | The films move apart and back | Pressure oscillates and both microphones agree |
+
+Choose **side_a** to compare pitch. A mono mix can cancel the equal-drive
+case. Each film retains one mode. The gas has uniform pressure, so this
+example cannot resolve travel time inside the cell.
+
+**Two drumheads and a hickory strike** loads the live panel’s
+[drum assembly](../../examples/assemblies/drum_strike.fsim). The tip drives
+one film. Pressure in the sealed gas drives the other. Pause within the
+first simulated second to hear the attack on the struck side (`mb`) and
+the opposite side (`mr`). The clock emits one pressure frame per step.
+
+Pause and move the cursor, then switch **Graph** between the microphones,
+chamber pressure and volume. The cursor stays on the same accepted step.
+The graph retains 8,192 readings for up to eight probes, starting with the
+microphones. For a vector it shows the first component. All declared values
+remain in the table. Only microphone probes feed live audio, even when
+other quantities share their units.
+
+**Two microphones facing opposite ways** uses [five ideal pickups](../../examples/assemblies/diaphragm_pickups.fsim)
+at one point 75 cm above the film. The left cardioid faces the film and
+the right one faces away. Pause and add their signed readings to recover
+`pressure`. Subtract the right reading from the left to recover
+`figure_eight`. Air moving close to the source can produce a signal in
+the rear channel even when an on-axis plane wave would cancel there.
+The supercardioid combines 37% pressure and 63% figure-eight.
+In a custom assembly use `:pattern cardioid :direction (0 0 -1)` to point
+toward the film. The solver normalizes this nonzero vector. Directional
+readings are equivalent Pa for ideal receivers.
+
+**Step once**, **Run**, **Pause** and **Reset** operate on one persistent runtime.
+Run requests eight intervals per batch, or 128 with a native microphone clock.
+Pause finishes the pending batch. Reset restores the native initial checkpoint
+and input defaults, and clears the graph and recording. A microphone fixes
+the step duration even on a custom assembly.
+
+**Play microphones** after pausing to hear up to the last second of emitted
+pressure samples. The first two microphones sharing a clock feed left and
+right. Use **Listen to** to hear any graphed microphone on that clock in mono.
+For example, compare the front and rear cardioids separately, then listen
+to the figure-eight from the same take. Full scale starts at 500 Pa for
+the drum and 1 Pa for the other examples.
+Use the same setting for comparisons. Peaks above the chosen scale refuse
+playback. Moving the cursor or playing the recording leaves the solver alone.
+Older bindings without `microphone_clock` can step and plot assemblies
+whose packs they can read. Rebuild for listening and automatic timing.
+
+Input controls come from the native descriptors, and each probe is read using
+its declared offset, width and unit. The page also shows accepted simulation
+time, step count, energy residual, dissipation and generated entropy. A native
+refusal stops the run and displays its accepted endpoint. Browser playback
+never sets the simulation clock.
+
+```bash
+node --test apps/instrument-lab/tests/assembly-explorer-worker.test.mjs
+```
+
+## Compare the two harpsichord engines
+
+Use a [fixed-support K.208 export](../../data/instruments/phrases/k208.md#reproduce)
+with its `catalog.json` and a `wasm-bindgen --target web` build of
+[`fs-runtime-wasm`](../../crates/fs-runtime-wasm/CONTRACT.md#fixed-support-instrument)
+with the `performance` feature. From the repo root, point `K208_DATA` and
+`K208_BINDING` at those directories and `K208_SITE` at a fresh output path.
+
+```bash
+node apps/instrument-lab/tools/k208_build.mjs "$K208_DATA" "$K208_SITE" --kernel "$K208_BINDING"
+node apps/instrument-lab/tools/k208_build.mjs --play "$K208_SITE"
+```
+
+Open **Render the score on the playable instrument**. Try the first eight
+seconds with each engine. Both follow the same key events on the same pair
+of registers. Switch between the two players or save the stereo WAVs
+(48 kHz, 3 Pa full scale). Changing the wood clears both results. The
+concert recording uses a more detailed model. The live keys still use
+the specialized engine. The comparison runs in a separate worker on demand.
+
+## Generic assembly drum
+
+To generate a fresh web binding, run this from the repository root with the
+pinned sibling checkouts, Rust WASM target and matching `wasm-bindgen` CLI installed.
+
+```bash
+bash apps/instrument-lab/tools/build-runtime-wasm.sh web
+```
+
+This stages the module, session adapter, assembly and material packs together.
+A custom `OUT_DIR` also receives the worker scripts. The dev server serves the
+adapter, `drum_strike.fsim` and its three material packs directly from their
+current sources. The production build includes them and the selected runtime
+in the same content hash as their workers. The standalone development URL
+`live-drum-dev.html?engine=assembly` also remains available.
+
+To preview a new material reader alongside the installed one, set
+`FS_RUNTIME_WASM_WEB` to the absolute path of a separate web build's
+`OUT_DIR`. Both Vite and `tests/drum-assembly-runtime.test.mjs` use the
+`fs_runtime_wasm.js` and `fs_runtime_wasm_bg.wasm` pair from that directory
+with the current assemblies and packs. A missing file stops the preview.
+Without an override the integration test uses `crates/fs-runtime-wasm/pkg`
+if built, then the lab’s own web pair under `public/live/assembly`.
+If a new material tag is refused, rebuild the reader against the current
+source. Keep the material uncertainty intact.
+
+The worker reads microphone offsets and interactive inputs from the runtime's
+descriptors and sends 48 kHz pressure samples to the existing AudioWorklet sink.
+The drum takes one mechanical step per sample. The worker queries each
+receiver and rejects conflicting clocks before playback. For older bindings,
+pass the mechanical rate divided by 48 kHz as `substeps` to
+`AssemblyDrumClient.create`. Both selected microphones must emit at 48 kHz. The pressure
+actuator above uses `substeps: 4` and probes `near` and `far`. The native
+receivers filter the pressure. The worker samples both after the last step
+of each frame and silences both channels if that frame cannot finish.
+
+The assembly panel uses 500 Pa per full
+scale for both outputs. The original 50 Pa setting remains selectable. On the
+default assembly strike the top microphone reached 446 Pa and 16 of its first
+48,000 samples exceeded 50 Pa. Changing playback scale leaves the microphone
+readings and energy ledger unchanged. There is no limiter, resampling or
+synthesized decay. The drawing triggers the assembly's fixed impact. Only the
+interactive diaphragm view at `#live-drum` displays a moving mesh.
+
+A strike restores the runtime's initial checkpoint and plays the assembly's
+declared strike. Reset restores that checkpoint and stays silent until the next
+strike. Input changes use the runtime's existing per-step latching and remain selected
+across strikes. Reset also returns inputs to their declared defaults. Rendering
+has a bounded queue and bounded work per worker turn; suspended playback cannot
+create an unlimited backlog. A solver refusal stops further rendering and is
+reported to the client.
+
+After Start, **Assembly inputs** exposes the declared scalar sources with their
+native units and target ports. Enter a value and press Enter or leave the field
+to apply it; the field reports acceptance or restores the last accepted value
+on refusal. These controls update the running assembly without rebuilding it.
+
+The focused worker protocol tests run without generated WASM:
+
+```bash
+node --test apps/instrument-lab/tests/assembly-worker.test.mjs
+node --test apps/instrument-lab/tests/assembly-inputs.test.mjs
+```
+
+Native/WASM physics parity remains covered separately by
+`tests/drum-assembly-runtime.test.mjs` with a built Node WASM package.
+With Playwright installed, run `node tests/percussion-live-browser.mjs http://localhost:5199/`
+from this app to exercise both views against the dev server. The same test
+accepts a production preview URL including its deployment base path.
 
 ## Shared live hi-hat
 
@@ -85,10 +276,26 @@ General MIDI articulations, not a measured foot trajectory. Fast gestures may
 not reach their requested gap before the next event. Seeking restores the
 appropriate pedal target without replaying earlier strikes.
 
-Rebuild `engine-kit` together with the frontend for the `prepareHiHatPedal`
+Rebuild `fs-surface-live` together with the frontend for the `prepareHiHatPedal`
 export. An older engine is refused rather than silently replacing the shared
 pair with independent open/closed presets. The shared pair currently has no
 grid-specific loudness table; its declared gain is left unscaled.
+
+## Live snare
+
+Select **Wires on** or **Wires off** and tap the snare or press **S**.
+The choice applies to the next strike, including strokes from MIDI snare
+pads. Both versions use the same stick speed and strike coordinates for the
+same gesture. Each has its own worker, so an earlier stroke can ring out.
+The drawing shows the most recently struck version. No mechanical change
+of wire tension during a stroke is modeled.
+
+The two workers share atmosphere and material inputs. Each chooses a grid at
+startup and uses its own playback gain. The loaded snare must reach the
+solver's quiet state within 8.4 simulated seconds before joining the mix.
+The level generator uses the same preparation. Earlier tables leave the
+wires-on gain uncorrected. For pressure comparisons use the same grid and a
+common pressure scale before playback gain.
 
 ## Live MIDI controllers
 
@@ -96,8 +303,9 @@ Start the live kit, open **MIDI drum controller**, and choose **Connect MIDI**.
 Select an input and channel; channel 10 is the drum default. Supported General
 MIDI pads play the existing physical pieces, with velocity setting stick speed
 and the same strike locations used by the MIDI-file player. Hardware hits are
-not thinned or randomized. Unsupported notes, including the separate wires-off
-snare, are reported instead of silently substituted.
+not thinned or randomized. As in the file player, timbale notes 65 and 66 always
+use the wires-off snare. They leave the wire buttons unchanged. The kit reports
+unsupported notes.
 
 CC4 maps 0–127 to 0–80 N of hi-hat pull-rod force. After a channel supplies CC4,
 notes 42/46 preserve its continuous pedal position, and note 44 adds no second
@@ -143,10 +351,79 @@ batter and resonant head source bands, temperature, and the native statement
 that edge, hoop, shell and mount losses remain unknown. Cymbals and the hi-hat
 retain their existing loss laws under this drum-head selection.
 
-Rebuild `engine-kit` with the frontend for `withMaterialFilmLossCurve` and
+Rebuild `fs-surface-live` with the frontend for `withMaterialFilmLossCurve` and
 `withMaterialFilmLossCurveAndGasSources`. An older engine refuses the requested
 curve explicitly. This exposes the existing native model; it does not establish
 new acoustic-fidelity or real-time performance measurements.
+
+## Live piano longitudinal string waves
+
+The live piano offers an opt-in **Longitudinal string waves (plain-steel keys)**
+toggle (`plainSteelWaves: true`). When enabled, `Engine.plainSteelWavesSpec()`
+runs the reference `waves` longitudinal-stretching law (10 kHz axial band,
+0.01 axial damping, 0.05 coupling scale) on the 68 plain-steel keys
+(MIDI 41–108, F2–C8) whose axial stiffness $EA$ comes directly from the scale's
+own steel modulus and wire area; the 20 wound bass keys (MIDI 21–40, A0–E2)
+remain linear until wound-string axial stiffness $EA$ is measured.
+
+The browser engine sets an amplitude dormancy gate (`stretchDormancyRatio = 1e-6`
+on the geometric transverse tension shift $EA\,\overline{u_x^2}/(2T_0)$) so
+silent-bank and decayed plain-steel strings sleep while preserving energy-ledger
+closure on sleep and wake. Even with that gate, measured V8 WASM cost on the
+`FSLPBRD2` total-loss POD boards (a sustained comping pattern, 600 Hz silent bank) adds
+`+42.1` to `+45.8 us/step` (`r32`: `69.0` vs `26.2 us/step`; `r128`: `99.3` vs
+`53.8 us/step`), which is more than stepping the soundboard from `r32` to `r128`
+(`+27.6 us/step`). The browser page therefore leaves longitudinal waves off by
+default so they do not displace soundboard coordinates on slower hosts.
+
+## Declarative duct editor
+
+`tin-whistle.html` loads a .fsim description into a pressure-driven jet and
+duct model. The same editor accepts the two whistle descriptions and a flue
+pipe. To compare a new solver against the bundled module, build the Rust
+archive and link its ten device functions. The standalone editor and its
+worklet use an import-free module. Linking a browser executable can pull
+in unrelated JavaScript imports from the geometry dependencies.
+
+From the repository root with an absolute `CARGO_TARGET_DIR` set, use a
+fresh output path for each candidate.
+
+```sh
+cargo build --locked --lib --manifest-path tools/aeroacoustic/Cargo.toml \
+  --release --target wasm32-unknown-unknown
+export AEROACOUSTIC_WASM="$CARGO_TARGET_DIR/aeroacoustic.wasm"
+sh tools/aeroacoustic/build-wasm.sh \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/libaeroacoustic.a" \
+  "$AEROACOUSTIC_WASM"
+```
+
+Build the page with this environment. Vite verifies the exported interface
+and bundles the module under its content hash. Leave the variable unset
+to build the control.
+The output comes from the pressure probe. The WAV download uses the captured
+frames from the live solve.
+
+For a performance with a separate pressure supply, build a second module.
+The supply advances the inlet, sets a fraction for each side opening and
+receives the signed duct flow. The host declares its opening count on
+load, so the same duct interface can accept a regulator with no valves
+or a supply that actuates several ports.
+
+```sh
+cargo build --locked --lib --manifest-path tools/aeroacoustic/Cargo.toml \
+  --release --target wasm32-unknown-unknown --features pressure-source,full-rate
+export AEROACOUSTIC_SUPPLY_WASM="$CARGO_TARGET_DIR/duct-supply.wasm"
+sh tools/aeroacoustic/build-wasm.sh \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/libaeroacoustic.a" \
+  "$AEROACOUSTIC_SUPPLY_WASM" apps/instrument-lab/src/windContact.wasm --trace
+```
+
+The linker checks the three calls against the supplied WebAssembly instance.
+The performance tools package that companion with the solver. Playback and
+inspection use identical memory layouts so they can exchange checkpoints
+for the same assembly and build. Calling `device_observe_block` requests
+all 128 rows of the next step. Read them after the step succeeds. Leave
+`AEROACOUSTIC_SUPPLY_WASM` unset to reproduce the archived performance.
 
 ## Rebuilding
 
@@ -157,9 +434,9 @@ checkouts have drifted, build from an export with pinned siblings beside it
 1. Build the examples (release) with the viz patch applied in the export, then render the
    campaign; the exact command of every clip is in its "Run evidence" drawer on the page.
 2. `npm run data -- <campaign-dir> public`
-3. `engine-kit/build-wasm.sh` (it also writes `engine_levels.json`), `engine-piano/build-wasm.sh`
+3. `../../crates/fs-surface-live/build-wasm.sh` (it also writes `engine_levels.json`), `engine-piano/build-wasm.sh`
    (run it in the export: it links fs-couple by path) and, for the older drum section,
-   `engine-drum/build-wasm.sh`; they install into `public/live/`.
+   `../../crates/fs-diaphragm-live/build-wasm.sh`. They install into `public/live/`.
 4. `npm run build`, then `vercel deploy --prod --yes` (prebuilt `dist/`; see `vercel.json`).
 
 The live files are never bundled, and each Worker loads its glue, wasm and data relative to its own
@@ -285,7 +562,7 @@ the native model's explicit limitations.
 
 ### String starters with their original material sources
 
-The ten **Strings** starters include their original material manifests and
+The **Strings** starters include their original material manifests and
 tables. Required body and stop profiles are loaded and selected with them.
 Configure the existing `xtask matdb-pack` compiler as well as the string renderer:
 
@@ -303,6 +580,22 @@ change a regional atmosphere or a performance gesture, and render again to
 compare the resulting physical pressure. **Save experiment** retains the
 editable originals and their bindings. Loading a different starter replaces the
 complete input set; a failed source load leaves the current experiment intact.
+
+Under **Double bass · open strings**, choose E1, A1, D2 or G2. Each opens the
+[original bowed performance and its own bridge point](../../data/instruments/descriptions/double-bass/description.tsv)
+on the same [mapped shell](../../data/instruments/geometry/double-bass-johannsson-shell/README.md).
+These are offline studies. When the renderer reports retained dry modes, the
+Lab shows their count and range before coupling. The 5 kHz search limit and
+the highest retained mode do not establish the receiver bandwidth.
+
+Select **Record string connection forces on render** or open a saved
+`--bridge-force` TSV with its matching card. Choose a connection and **First
+150 ms** to measure the attack. Any complete 150 ms selection shows the
+Hann-windowed RMS and high-frequency share on the solver clock. Check the
+connection order before comparing runs. For paired native renders, **Match
+receiver frequency limits** restricts both spectra to the common observation
+band when that band is narrower. A larger share can result from less
+low-frequency energy, so compare the high-band RMS too.
 
 These are the existing native examples: pluck/bow, measured cello-G coefficients,
 nonlinear preload with or without a stop, tensor body memory, plate microphone,
@@ -533,6 +826,19 @@ by the launcher or editor. Source-backed gases retain every original
 `--gas-component SPECIES NASA9 TRANSPORT` triple and require explicit
 `--gas-water none|ID` and `--gas-phase frozen|liquid-water` choices for export.
 `--lab-experiment` saves the packet alongside a normal native audio render.
+
+For a captured bow stroke, add `--bow-card STROKE.performance --string-index 0`
+and choose the contact geometry. `--bow-station-motion 0.25 0.00001` follows
+the measured distance from the bridge with a travel limit of 0.25 m/s and a
+maximum path error of 10 µm. These are example numerical limits. The launcher
+converts speaking-length fractions to positions on the complete string, checks
+every ramp on the mechanical clock and refuses paths needing over 128 knots.
+The native solver also limits the work per moving contact. For a fixed-contact
+comparison, `--bow-mean-station` uses the time average through the start of the
+lift. This keeps the original speed, load and release and works with exact
+static bow flexibility. The launcher never switches between the two models
+on failure. If the native log reports clipping, increase `--full-scale-pa`
+equally for both runs and use fresh output directories.
 
 Choose `--decimate` explicitly when the performance's mechanical clock is above
 48 kHz. This reaches the existing native downsampler and leaves the mechanical
@@ -1094,18 +1400,21 @@ the cymbal-shimmer experiment on the kit's crash.
 ## Larger live soundboards
 
 The live piano embeds a 32-coordinate board; `public/live/piano/boards/` holds 48/64/96/128-coordinate
-boards (not committed, ~17 MB) that the browser fetches only when its timing probe says it can afford
-them (`boards.js`). The score lanes (Strandbar, the player) choose board and mode cap together on a
-sustained probe (`chooseQuality`); the keyboard section chooses the largest board whose 12-key probe runs
-1.4x faster than real time (`chooseBoard`) and leaves the mode budget to its load governor. For the lanes,
-a Chromium desktop (8+ logical cores, `userAgentData.mobile` false, no data saving) starts fetching board 96,
-their usual pick there, while the embedded board is timed, so the fetch is off the start-up path. Each board the probe times is built once: the Worker keeps a copy
-(`PianoEngine.copy()`) from before the timing and plays the chosen board's copy, which renders the same
-samples as a new engine (building board 96 takes ~0.9 s, a copy under a millisecond); an engine that cannot
-copy (a wasm from an older build) builds the chosen board again. On a device too slow for even the
-embedded board at the 700-mode start floor, the piano falls back to its 16 exact low modes, started at
-the mode cap its own timing predicts (not below 700) rather than the full 2,400; the load governor takes
-it lower from there. The boards are the offline
+boards (not committed, ~17 MB) that the browser fetches when a page asks for them (`boards.js`). A page
+plays the same detail on every computer: 48 coordinates under live keys and 96 for a score, or 32 and 48
+when the visitor chooses Light (`src/live/detail.ts`). The speed of the computer never chooses, and nothing
+changes the detail while music plays.
+
+- **A score** is computed ahead. The page measures how fast the lanes run, says how long the wait is, and
+  starts once enough is ready for the music to play to its end without a gap (`src/live/ahead.ts`). No
+  note is skipped or thinned.
+- **Live keys** cannot wait. The Worker measures once, before the first note, how many string modes the
+  computer can keep moving at full detail (`liveLimit`), and the page shows it as a number of notes. When
+  one more key would pass that limit, the quietest note that is dying away ends; every other note keeps
+  all its modes.
+
+The Worker keeps a copy of the engine (`PianoEngine.copy()`) from before that measurement and plays the
+copy, which renders the same samples as a new engine. The boards are the offline
 binary's POD reductions of the same FE slice of the 16-division board the graded renders use
 (`board-rt16.fsb`); generate them natively with the engine's `gen_board` example:
 
@@ -1139,7 +1448,7 @@ decay than with every silent partial to 2.4 kHz moving; a 1200 Hz band (1,473 mo
 1.0 dB and 0 dB/s, but costs up to 25 % more per sample (V8, Strandbar; 14 % on 128 coordinates),
 and it moves the 128-coordinate error only from 0.20 to 0.15 dB. In V8 the 600 Hz bank costs
 1.31-1.36x per sample on the sustained probe on every board (its gather and kick per course are
-board-length); `boards.js`'s cost model includes it.
+board-length).
 
 The browser plays RT-0425's published laws (`wasm.rs`): its string losses, its hammer stiffness K_H on
 each unison string and its rate loss R_H in place of the estimated crush and Prony terms
@@ -1275,37 +1584,36 @@ older WASM refuse instead of substituting air.
 
 ## The live kit
 
-`engine-kit/build-wasm.sh` compiles `fs_vkplate::live` (wasm-bindgen) into `public/live/kit/`. Each
-piece gets its own Worker (`public/live/kit/worker.js`), which times a stroke at grid scales 2.5-8
-(the snare's 6-8: its 5x and 4x sound no closer to the 1x grid than 6x; the hats' also 4.5x: on 5x
-they ring a tonal line near 558 Hz, which 4.5x weakens or drops; the kick's 6-8, the rack tom's 5-6
-and the floor tom's 4-6, the grids past which they sound no closer to the 1x grid, so their CPU
-goes to the pieces that do) and keeps the finest that
-runs 1.7x faster than real time on the device. It times from the coarse
-end and stops at the first grid that is too slow, so the costly fine grids are never built. It builds
-each grid once and keeps a copy from before the timing stroke, and the chosen grid's copy plays: a
-snare's or hi-hat's build is almost all its settle (wire preload, pedal; 0.05-0.9 s), a copy takes
-under a millisecond and plays the same samples. An engine that cannot copy (a wasm from an older
-build) gets the chosen grid built again, which plays the same samples. Each
-grid is timed over the first 112 ms of a stroke, the snare's over 450 ms: its wires touch the head
-from ~85 ms on and its steps then cost ~1.6x as much, so the short test promised ~1.5x the speed it
-kept under rapid tapping, and the snare dropped audio. The player (`src/player/`) times its snare
-the same way, at 6x or else 8x, against 1.5 (its lanes render a second ahead). A silent piece is not stepped. Strokes land where the head or cymbal is touched; the Worker sends
+`../../crates/fs-surface-live/build-wasm.sh` compiles `fs_vkplate::live` (wasm-bindgen) into `public/live/kit/`. Each
+piece gets its own Worker (`public/live/kit/worker.js`), which builds the grid that `src/live/detail.ts`
+declares for the piece: the same one on every computer. The list there also says why. The kick, the
+snare and the rack tom sound no closer to the 1x grid on finer grids than on the declared one, the hats
+skip 5x and 8x because a closed stroke keeps a false tone ringing there, and the cymbals gain at every
+step down to 3x, which only a score computed ahead can afford. Light plays coarser grids. A coarser grid
+is also the fallback when the engine refuses a material or load on the declared one. The Worker times the
+chosen piece once and the page says so if it is too slow to play live; it does not change the grid. A silent piece is not stepped. Strokes land where the head or cymbal is touched; the Worker sends
 the surface velocity at ~45 Hz and, after each stroke, the first 8 ms every 0.25 ms, which the
 page replays 60x slower.
 Levels: one gain per piece, set on the 5x grid: its 50 ms loudness matched to the Salamander
 overheads, capped so a standard stroke peaks at 0.55 (the live cymbals' attacks are too sharp to
 match their loudness). A stroke's loudness moves with the grid, by piece and not monotonically (the
 crash is 5 dB louder at 4x than at 5x, the closed hi-hat 5 dB quieter; the drums move by under
-2 dB, the snare by up to 2.9 dB at 2x), so `build-wasm.sh` also writes `engine_levels.json`: each
-piece's standard stroke per grid 2-10x, its loudness (largest 400 ms RMS, so a cymbal's wash counts)
-and peak, measured with that wasm by `tools/kit_levels.mjs` and stamped with its SHA-256. The
+2 dB, the snare by up to 2.9 dB at 2x). Before installing the binding, `build-wasm.sh` runs
+`tools/kit_levels.mjs KIT_DIR --monitor` on the grids used by the mixed pages and their 5x
+references. For each successful one-second stroke, `engine_levels.json` records the largest
+400 ms RMS (so a cymbal's wash counts) and peak in Pa. The table carries the wasm's SHA-256. The
 Worker scales the page's gain so the stroke on the grid it picked is as loud as on 5x
 (`public/live/kit/levels.js`): a cut always, a boost only while the stroke still peaks at or under
 0.55. So the closed hi-hat stays up to 3 dB quiet at 3.5-4x, and the hats and cymbals at 6x and
 coarser, whose strokes already peak over 0.55, are not raised (up to 4.3 dB quiet). Beside any
 other wasm the table is ignored and the gain is used as given. The same applies wherever a kit Worker plays
 (Strandbar's gains are also measured on 5x).
+
+A refused preload or contact step leaves a reason in `refused` and no measurement for that grid.
+The Worker keeps the original fader there, without interpolating across a failed strike. A missing
+5x reference or timeout stops installation. Set `FSIM_LIVE_KIT_OUT` to stage the files separately.
+Omit `--monitor` for the wider diagnostic, including the moving hi-hat. Its two plates share one
+fader while the pedal moves. Raw-pressure playback always bypasses level correction.
 
 ### Custom gas sources in the live kit
 
@@ -1362,7 +1670,7 @@ adiabatic cavities and its existing loading/radiation approximations. This adds
 neither chemical reactions nor evolving gas temperature. Imported solid sources
 and gas sources compose, including sourced bending viscosity. Source-dependent
 playback keeps the declared pressure gain; the standard-material grid level
-table is not applied. Rebuild through `engine-kit/build-wasm.sh` to expose the
+table is not applied. Rebuild through `../../crates/fs-surface-live/build-wasm.sh` to expose the
 new source constructors; an older bundle or refused source cannot fall back to
 ordinary air or discard a selected solid-material model.
 
@@ -1384,13 +1692,11 @@ tail onto the loop's start, writes `audio/strandbar-studio.flac` and `data/stran
 same score for the live piano and kit lanes), and gives each live part the RMS of its studio part
 by running the live engines' WebAssembly in Node (`tools/strandbar_live_rms.mjs`, board 32 and the 5x
 grid). One master level serves both versions: the studio loop peaks at -1 dBFS at most and the live
-parts' sum at -2 dBFS, so the boards and grids a device picks stay under full scale.
+parts' sum at -2 dBFS, so every board and grid stays under full scale.
 
-On the page the live lanes render two seconds ahead in 512-frame messages. Each drum keeps the finest
-grid whose timing reaches 1.4x real time (`src/strandbar.ts`): the kick from 2-8x, the hi-hat from
-2.5-4.5x (4.5x drops the 558 Hz line 5x rings), 6x and then 8x; 5x is skipped, where a closed stroke
-keeps a 250 Hz component ringing ~4 s even with the rims' friction. Strandbar does not restart
-a lane on a coarser grid while it plays, so the lists end at 8x for slow devices.
+On the page the live lanes play the declared score detail (`SCORE_BOARDS` and `SCORE_GRIDS` in
+`src/live/detail.ts`) in 512-frame messages. The page computes ahead, shows the wait, and starts when the
+loop can play without a gap.
 
 ## Player piano
 

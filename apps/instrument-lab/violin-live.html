@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e1619">
+<title>Play Il Cannone · FrankenSim</title>
+<style>@@STYLE@@</style>
+</head><body>
+<header><a href="@@STUDIO@@"><svg width="30" height="24" viewBox="0 0 34 28" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 14h4l4-9 6 19 6-21 5 18 3-7h4"/></svg> FrankenSim <span> / Instrument Lab</span></a>
+<a href="@@STUDIO@@" class="back">Chaconne studio ↗</a></header>
+<main>
+<div id="heading">
+<div><div class="eyebrow">Live violin · @@ORIGIN@@</div>
+<h1>Play <em>Il Cannone</em></h1></div>
+<div id="transport">
+<button id="tour" aria-pressed="false">▶ Hear seven strokes</button>
+<button id="midi" hidden>Connect MIDI</button><button id="start">Enable sound</button><button id="stop" title="Release all notes (Escape)">All off <kbd>Esc</kbd></button>
+</div>
+</div>
+<div id="message" role="status">Hold a key or touch a string to begin. Start with a comfortable volume.</div>
+<div id="devices"><span id="ports" role="status" hidden></span><span id="performer" hidden></span></div>
+<section id="stage" aria-label="Bowed violin and live controls">
+<div id="stageLeft">
+<div id="angles" role="group" aria-label="Violin view">
+<button data-view="-1" aria-pressed="true">2D play</button>
+<button data-view="0" aria-pressed="false">3D violin</button>
+<button data-view="1" aria-pressed="false">Bow</button>
+<button data-view="5" aria-pressed="false">Fingers</button>
+<button data-view="7" aria-pressed="false">Player</button>
+<button data-view="8" aria-pressed="false">Bow grip</button>
+<button data-view="9" aria-pressed="false">Left hand</button>
+<span id="renderState" role="status"></span>
+</div>
+<div id="tissue" role="group" aria-label="Anatomy layer" hidden>
+<button data-layer="skin" aria-pressed="false">Skin</button>
+<button data-layer="tendons" aria-pressed="true">Tendons</button>
+<button data-layer="bones" aria-pressed="false">Bones</button>
+<div id="followPad" hidden>
+<select id="digit" aria-label="Inspect a finger">
+<option value="-1">Follow load</option><option value="0">Index</option><option value="1">Middle</option>
+<option value="2">Ring</option><option value="3">Little</option><option value="4">Thumb</option>
+</select>
+<span id="bearing"></span>
+</div>
+<div id="pulls" role="group" aria-label="Tendon tensions" hidden>
+<span>Deep <b></b></span><span>Short <b></b></span><span>Extend <b></b></span><span>Oppose <b></b></span>
+</div>
+</div>
+<div id="picture" title="Drag right for more bow speed, up for more pressure">
+<canvas id="instrument" hidden aria-label="3D violin. Drag to orbit, scroll or pinch to zoom."></canvas>
+<svg viewBox="-293 -125 631 250" aria-label="Il Cannone with live finger and bow positions" role="img">
+<defs>
+<linearGradient id="hair"><stop stop-color="#b89c6b"/><stop offset=".17" stop-color="#e4d69e"/><stop offset=".48" stop-color="#fff3c7"/><stop offset=".86" stop-color="#ead7a4"/><stop offset="1" stop-color="#b28a53"/></linearGradient>
+<linearGradient id="silver"><stop stop-color="#877d74"/><stop offset=".36" stop-color="#fffbe7"/><stop offset=".74" stop-color="#c0c1c4"/><stop offset="1" stop-color="#60554a"/></linearGradient>
+</defs>
+<g stroke-linejoin="round">
+<image href="data:image/webp;base64,@@BODY@@" x="-293" y="-125" width="631" height="250">
+<title>Il Cannone · brass wolf suppressor on G · 0.220 g</title></image>
+<g id="strings" data-lengths='@@LENGTHS@@' data-setup='@@SETUP@@'></g>
+<g id="bow">
+<path d="M-88 -325h10V325h-10Z" fill="url(#hair)" opacity=".86"/>
+<path d="M-85 -325V325M-82 -325V325" stroke="#fff6d0" stroke-width=".5" opacity=".58"/>
+<path d="M-68 -327Q-78 0 -68 351" stroke="#411e13" stroke-width="7" fill="none"/>
+<path d="M-69 -327Q-79 0 -69 351" stroke="#ad5031" stroke-width="4" fill="none"/>
+<path d="M-70 -327Q-80 0 -70 351" stroke="#fdab64" stroke-width="1.2" fill="none"/>
+<path d="M-88 311h19v39h-18q7-16-1-23Z" fill="#211e22" stroke="#664a35"/>
+<path d="M-88 307h14v7h-14ZM-72 348h9v13h-9Z" fill="url(#silver)"/>
+<circle cx="-78" cy="337" r="3.3" fill="url(#silver)"/>
+<path d="M-89 -330h24l-3 26q-4-18-21-19Z" fill="#a54b2a" stroke="#6c321d"/>
+<path d="M-89 -330h24" stroke="#ffecbd" stroke-width="2"/>
+</g>
+<g id="fingers"></g></g>
+</svg>
+<canvas id="hud" aria-hidden="true"></canvas>
+<span id="heard">—</span><span class="caption" id="where">Four strings · G D A E</span>
+<span id="guide">Drag ↔ dynamics &nbsp; ↕ pressure</span><span id="nowBowing" hidden></span><i id="gesture" hidden></i>
+</div>
+<div id="meter"><canvas id="trace" aria-label="Stereo mix, left pressure waveform"></canvas>
+<div><small id="bowWay">Bow speed</small><output id="speed">0.00 m/s</output></div>
+<div><small>Hand load</small><output id="load">0.00 N</output></div>
+<div><small>Rosin rise</small><output id="heat">0.0 K</output></div>
+</div>
+<div id="bowTrail">
+<div><span>To tip</span><span>To frog</span></div>
+<canvas id="draws" width="1500" height="112" aria-label="Last two seconds of bowing. Height shows speed, thickness shows load. Gaps indicate a lift."></canvas>
+<div><span>2 sec</span><span>Width = load</span></div>
+</div></div>
+<div id="controls"><div class="row"><h2>Bow hand</h2><button id="reset">Reset</button></div>
+<div id="articulation" role="group" aria-label="Bow stroke" aria-describedby="strokeHint">
+<button data-stroke="legato" aria-pressed="true" title="Overlap notes in a single bow"><svg viewBox="0 0 38 12" aria-hidden="true"><path d="M3 10Q19 -6 35 10"/></svg>Legato</button>
+<button data-stroke="detache" aria-pressed="false" title="Give each new note its own bow"><svg viewBox="0 0 38 12" aria-hidden="true"><path d="M4 10V2H15V10M23 2L28.5 10L34 2"/></svg>Détaché</button>
+<button data-stroke="martele" aria-pressed="false" title="Catch with the hair, release the weight and draw"><svg viewBox="0 0 38 12" aria-hidden="true"><path d="M6 10L10 2L14 10M24 10L28 2L32 10"/></svg>Martelé</button>
+<button data-stroke="staccato" aria-pressed="false" title="Brake the hand and lift the bow after a short draw"><svg viewBox="0 0 38 12" aria-hidden="true"><path stroke-width="4" d="M6 6h.01M19 6h.01M32 6h.01"/></svg>Staccato</button>
+<button data-stroke="portato" aria-pressed="false" title="Swell each note on the same bow"><svg viewBox="0 0 38 12" aria-hidden="true"><path d="M3 6Q19 -3 35 6M5 10H11M16 10H22M27 10H33"/></svg>Portato</button>
+<button data-stroke="tremolo" aria-pressed="false" title="Alternate short up and down strokes on a held note"><svg viewBox="0 0 38 12" aria-hidden="true"><path stroke-width="3" d="M7 10L15 2M15 10L23 2M23 10L31 2"/></svg>Tremolo</button>
+<button data-stroke="spiccato" aria-pressed="false" title="Let the bow bounce off the string once per note"><svg viewBox="0 0 38 12" aria-hidden="true"><path d="M1 2Q4 3 6 10Q12 -7 19 10Q26 -7 32 10Q34 3 37 2"/><path stroke-width="3" d="M6 10h.01M19 10h.01M32 10h.01"/></svg>Spiccato</button>
+</div>
+<label for="tremoloRate" hidden>Bow changes <output id="tremoloValue"></output><input id="tremoloRate" type="range" min="5" max="13" step="0.5" value="8"></label>
+<label for="dynamic">Dynamics <output id="dval"></output><input id="dynamic" type="range" value="58"></label>
+<label for="pressure">Pressure <output id="pval"></output><input id="pressure" type="range" min="65" max="130" value="100"></label>
+<label for="vibrato">Vibrato <output id="vval"></output><input id="vibrato" type="range" value="64"></label>
+<div id="contactControl">
+<div><label for="contactPoint">From bridge</label><output id="distance" for="contactPoint" aria-live="off">26 mm</output><button id="autoContact" aria-pressed="true" title="Follow the natural path of the bow">Auto</button></div>
+<input id="contactPoint" type="range" min="20" max="42" value="26" aria-describedby="pointHelp">
+</div>
+<div class="row"><span>Slide between notes</span><button class="switch" id="glide" aria-label="Slide between notes" aria-pressed="false">Off</button></div>
+</div>
+</section>
+<section id="play" aria-label="Play notes">
+<div class="row"><h2 id="layoutName">G major</h2>
+<div id="toggle" role="group" aria-label="Playing surface"><button aria-pressed="true" id="showMelody">Melody</button><button aria-pressed="false" id="showStrings">Strings</button><button aria-pressed="false" id="showKeys">Piano keys</button></div></div>
+<div id="playHelp" class="row">
+<p id="tip"></p>
+<div id="voices" role="group" aria-label="Voices" hidden><button id="chords" aria-pressed="true">Chords</button><button id="solo" aria-pressed="false">Solo</button></div>
+</div>
+<div id="melody" aria-label="G major in two octaves"></div>
+<div id="lesson" class="row"><button id="example" aria-pressed="false">Play a phrase</button><span id="strokeHint">Overlap notes for one stroke. Play any note to take over.</span></div>
+<div id="board" hidden aria-label="Four violin strings"></div>
+<div id="keys" hidden aria-label="Keyboard"></div>
+<div class="hints"><span><kbd>Z</kbd> to <kbd>,</kbd> G3 – G4 &nbsp; <kbd>Q</kbd> to <kbd>\</kbd> G4 – E6</span><span>Sharps &nbsp; <kbd>S D G H K</kbd> &nbsp; <kbd>2 3 5 6 8 9 0 - =</kbd></span></div>
+<div id="midiHelp" hidden>
+<p>In Melody or Solo, use the seven keys just below G3 to choose the next stroke. C3 through F♯3 (MIDI 48–54) follow the buttons in reading order. Hold a note and try a change with your other hand. Chords plays up to four strings.</p>
+<p>Play harder for a faster, heavier bow. Release gently to linger. Aftertouch adds weight, the pitch wheel slides the finger and the mod wheel adds vibrato. Close expression (CC 11) or breath (CC 2) to stop the bow under a held key. Open it again to keep playing. CC 74 moves the hair toward or away from the bridge. Try CC 92 for tremolo and CC 68 for legato. MPE and pedal controllers need no setup.</p>
+</div>
+<p id="noMidi" hidden>Web MIDI is unavailable here. Play by touch, mouse or computer keyboard.</p>
+<p id="colour">Try <kbd>B</kbd> for open D, then <kbd>Shift</kbd> + <kbd>B</kbd> for the same pitch on G. Use Strings or Piano keys for chords.</p>
+</section>
+<section id="player" aria-label="Player mechanics">
+<div class="row"><h2>Under the skin</h2>
+<button id="physical" aria-pressed="true" class="switch">One bow</button></div>
+<p id="teach"><span id="handGuide">Hold <kbd>X</kbd> for A on G. Change finger pressure and watch the pad compress.
+<span id="soloGuide">Keep holding and press <kbd>C</kbd> to change fingers.</span>
+<span id="pairGuide" hidden>Add <kbd>B</kbd> for open D.</span></span>
+<span id="independentGuide" hidden>Each string has its own draw. Switch back to One bow to play with the hand and arm.</span></p>
+<div id="anatomy" data-rest='@@REST@@' data-bones='@@BONES@@'>
+<div class="study">
+<div class="row"><small>Stopping hand</small><output id="digits"></output></div>
+<div id="watch" role="group" aria-label="Follow a finger"></div>
+<canvas id="fingerStudy" width="1080" height="448" aria-label="Selected finger in section with skin, cushion, bones, tendon and joint ligaments"></canvas>
+<div class="row readings"><span>Pad <output id="pad"></output></span><span>Deep pull <output id="tension"></output></span><span>Indent <output id="indent"></output></span></div>
+<label for="firm">Finger pressure <output id="firmValue"></output></label>
+<input id="firm" type="range" min="20" max="180" value="100">
+<p id="layers"></p>
+<div class="row" id="history"><small>Tendon pull · 2 s</small><output id="pullScale"></output></div>
+<canvas id="pullHistory" width="1080" height="296" aria-label="Deep flexor, superficial flexor, extensor and lumbrical tension over two seconds"></canvas>
+<p>Try a trill with <kbd>X</kbd> and <kbd>C</kbd>. Select Index, then Middle. Each line shows one tendon. The highest pull in the two-second window appears at right. The plot holds the last lift until another finger moves.</p>
+</div>
+<div class="study">
+<div class="row"><small>Bow arm</small><output id="onHair"></output></div>
+<canvas id="armStudy" width="1080" height="448" aria-label="Arm and bow in the plane of the stroke with a separate view of contact across the strings"></canvas>
+<div id="flightStudy" hidden>
+<div class="row"><small>Spiccato · 320 ms</small><output id="rebound">Tap a note</output></div>
+<canvas id="flightPlot" width="960" height="192" aria-label="Hair clearance above the line and force on the string below it. Each division spans 40 milliseconds."></canvas>
+<div class="row readings"><span>Highest gap <output id="airPeak">—</output></span><span>Peak force <output id="impact">—</output></span><span>On string <output id="dwell">—</output></span></div>
+<p>Each division spans 40 ms. Mint follows the gap above the string. Gold shows the force as the hair bends. The peaks and contact time use samples about 2.7 ms apart. Try the same note with a heavier hand.</p>
+</div>
+<div class="row readings"><span>Shoulder <output id="shoulder"></output></span><span>Elbow <output id="elbow"></output></span><span>Wrist <output id="wrist"></output></span></div>
+<div class="row readings"><span>Bridge side <output id="nearHair"></output></span><span>Fingerboard side <output id="farHair"></output></span></div>
+<div class="row readings"><span>Bow index <output id="bowIndex"></output></span><span>Bow thumb <output id="bowThumb"></output></span><span>Neck thumb <output id="neckThumb"></output></span></div>
+<p>Try Bow grip and choose Tendons. Follow load marks the hardest pressing finger. Choose Thumb to see what supports it. The first three fingers curl around the stick and press with their middle segments. The little finger balances on its tip.</p>
+<p>In red, the deep flexor passes between the two gold slips of the superficial flexor. On the back of the finger the teal extensor splits, then rejoins near the tip. Pink shows the lumbrical joining the hood. The thumb has its own long and short flexors, extensor and opposing muscle.</p>
+<p>Switch to Left hand. Play a stopped note and select the finger that presses it. Watch how the deep and superficial flexors share the pull. When you lift, the extensor takes up slack as the pad leaves the string. Follow load shows dashes while the fingers are clear.</p>
+<p>Choose Strings and hold <kbd>Z</kbd> <kbd>B</kbd> <kbd>W</kbd> <kbd>Y</kbd> together. Follow the bow from G across the bridge to the upper pair.</p>
+<p>In Strings, hold <kbd>X</kbd> and <kbd>K</kbd>. Select Index or Middle to compare the two loads. Auto follows the last active finger.</p>
+</div>
+</div>
+</section>
+<details><summary>Inside the live violin</summary>
+<p>Melody plays the last note you hold. Select Solo on the fingerboard or piano to play the same strokes over the full range. In One bow, choose Legato and overlap keys to change fingers without changing bow. Strike a held pitch again for a new stroke, even with the sustain pedal down. Slide asks the same finger to travel between stops when it can reach.</p>
+<p>Hear seven strokes opens with D and F on one bow. Listen for three short strokes, four bounces and the tremolo on C♯. Watch the last D in Fingertips. One finger stops the G string while the open D rings beside it. Play any note to take over. To compare strokes on the same melody, select a stroke and use Play a phrase.</p>
+<p>Détaché changes bow on each fresh note. In martelé the hand first stops the hair under extra weight, then releases the weight as it accelerates. Staccato brakes the hand and unloads the hair even if the finger stays down. Watch the bow direction and load.</p>
+<p>Compare staccato with spiccato on a held D. In spiccato the thumb acts as a pivot. The index tips the bow down, the hair stretches against the string and the bow springs back. In Bow arm, watch the gap close and the two sides of the ribbon take the load. Tap again to reverse the draw.</p>
+<p>For portato, overlap notes to feel the bow hand lean into each one along the same draw. For tremolo, hold a single note and watch the arm alternate short strokes. Adjust Bow changes as you play. Eight strokes a second gives sixteenth notes at 120 beats per minute. Change the pressure or slide a fingertip while the bow keeps moving.</p>
+<p>In Melody or Solo with One bow, send CC 92 before a note for tremolo. Values 1–127 move from 5 to 13 strokes a second. Vary the rate while holding the note. Zero returns the next attack to the panel setting. The legato pedal (CC 68) takes priority on new attacks. Bending a pitch or returning to a key underneath keeps the stroke.</p>
+<p>Compare Portato and Détaché on the same repeated note. Watch the two-second trace under the violin. Height shows speed and the line gets thicker as the bow bears down. A reversal crosses the centre line. A lift leaves a gap. Hold one note in Tremolo and count the reversals between the half-second marks.</p>
+<p>The phrase plays the live instrument. Try changing pressure or vibrato while it plays, or press a note to take over. Switch from Solo to Chords to feel the arm divide the load between two strings.</p>
+<p>In Solo, play open D and then hold high E. Watch the middle finger touch D to quiet its ring while the bow stays on E. Return to D to see the finger lift.</p>
+<p>Release a stopped note in One bow. The finger holds the pitch as the bow lifts, then eases off. Play again to interrupt the release. After three seconds of rest the player touches the strings lightly to quiet them. The solver allows twelve seconds for the strings to settle, then the room finishes ringing.</p>
+<p>Play a note and drag on the violin. Move right to draw faster and up to press harder. The arrow keys do the same while playing. Try a light, fast stroke, then add weight until the string catches. Reset returns the bow controls to their starting values. A quick tap requests 60 ms at the new note. Another press or All off can interrupt it.</p>
+<p>Each gesture moves a finger and drives the bow. WebAssembly solves travelling waves, twist, heating and stick–slip on four strings at 96 kHz. All four strings can ring through the same bridge. The player reverses at the ends of each stroke. Slide bends the pitch continuously. Vibrato applies to stopped notes.</p>
+<p id="pointHelp">Hold an A and move From bridge. The hair travels from 20 mm near the bridge to 42 mm toward the fingerboard. Watch the distance the arm reaches. Auto follows pressure and bow travel. On a MIDI controller, moving CC 74 overrides your choice until you centre it again.</p>
+<p>Play uses a fixed view of the Il Cannone model. Choose 3D violin, Bow or Fingers to explore the same assembly in franken_threed. Drag to turn, pinch or scroll to zoom, and choose the view again to reset. The light dots on the strings show bow contact. Coloured dots show stops. The numbered dots in Play identify the stopping fingers. Independent mode shows the bow on the most recent string. The side views are schematic. The trace shows the left microphone.</p>
+<p>In One bow, four tendons act on three linked finger bones against joint resistance. The skin and fatty pad compress together. The bow waits for the string to reach the board. The orange line under a finger name shows contact. When one pad covers two strings, Pad shows the force per string. Deep pull shows the tension in the red tendon for the whole finger. The player uses simplified joint mechanics. The measurements describe the model.</p>
+<p>The bow arm works against the friction of all the strings it touches. The highlighted strings show where the hand aims the bow. Bridge side and Fingerboard side show how hard each side of the hair actually presses across all strings, averaged over the latest audio block. Watch the balance change as you increase pressure. One side can lift while the other still grips.</p>
+<p>One bow shares up to 2.3 N between adjacent strings. It rolls wider chords and shifts when a pair exceeds the hand’s reach. The keys show requests. The arm view shows which strings the bow has reached. Switch to Independent for the previous four separate draws. Switching releases the notes.</p>
+<p>Player opens on the tendons. Follow the extensor muscles toward the knuckles. Their tendons pass under the pale band at the wrist, the extensor retinaculum. The number adds the loads on the four bow fingers. A ring marks each loaded fingertip on the other hand. G·1 means index finger on G. Select either close-up to follow a hand, then choose Thumb to look underneath. Return to 2D play to bow by dragging.</p>
+<p>Watch the bow shoulder move forward as the hand reaches the tip. The upper trapezius runs down to the collarbone. The two heads of the sternocleidomastoid run up behind the ear. Choose Bones to see the shoulder blades and the spine beneath them.</p>
+<p>The joints, fingertip loads and tendon pulls come from the hand model. The short red muscles between the palm bones help spread the fingers. The muscle shapes, neck and wrist ligaments illustrate the pose. Only the finger drives report tendon forces.</p>
+<p>The bow responds to the moment of the fingers about the thumb. Each stopping pad indents against the string. The 3D arms reconstruct one possible posture from those contacts. The arm diagram measures angles in the stroke plane. Tendons are enlarged for visibility. The head and clothing illustrate the posture. The face is adapted from Blender Studio’s Human Base Meshes 1.2.0 (CC0).</p>
+<p>Try increasing pressure on a sustained note. The player moves closer to the bridge and lays the hair flatter. Two points across the ribbon can grip or slip separately. Rosin rise averages their warming according to how the hand divides its load. When the string springs away from the hair, the force on it can drop to zero even while the hand is pressing.</p>
+<p>In One bow, pressing one string bends the same hair that bears on its neighbour. Behind the bridge the four strings pull on a common swinging tailpiece. A brass sleeve on G changes how the whole bridge responds, even when you play C♯ on A. Its mass of 0.220 g was calculated to target the repeated C♯ in bar 99 of the simulated Chaconne. Listening trials set its position 34 mm behind the bridge. Neither value was measured on Il Cannone.</p>
+<p>@@PLATES@@Both the sideways pull and the downward push at each notch drive the same @@MODES@@ body and air modes. Web Audio carries those eight forces to a stereo pair 1.6 m away, using a second of calculated room response. No recorded notes are used. The live model simplifies string losses, hair stretch and tailpiece motion. The studio performance resolves more of the waves along the strings and bow.</p>
+</details>
+<footer>FrankenSim · WebAssembly + Web Audio <a href="@@STUDIO@@">Hear Bach’s Chaconne ↗</a></footer>
+</main>
+<script id="model" type="application/octet-stream">@@MODEL@@</script>
+<script id="wasm" type="application/octet-stream">@@WASM@@</script>
+<script id="worklet" type="text/plain">@@WORKLET@@</script>
+<script id="stageCode" type="application/octet-stream">@@STAGE@@</script>
+<script>@@MIDI@@</script>
+<script>@@PLAYER@@</script>
+</body></html>

@@ -8,12 +8,14 @@
 //! Ambiguous points (inside a hull box after bounded exact subdivision)
 //! are honestly `Boundary`, never a guessed in/out.
 
-use crate::NurbsError;
 use crate::curve::{
     AdmittedNurbsCurve, BezierConversionPlan, CurveAdmissionRun, CurveCloneRun, CurveEvaluationRun,
     NurbsCurve, SpanBox,
 };
 use crate::rat::Rat;
+use crate::{NurbsError, reserve_geometry_bytes};
+use core::cmp::Ordering;
+use fs_alloc::{LeaseCharge, OperationMemoryLease};
 use fs_exec::Cx;
 
 /// Defensive work ceiling for one exact trim classification across all loops.
@@ -26,6 +28,7 @@ pub(crate) const TRIM_CLASSIFY_MAX_WORK_UNITS: u128 = 1_048_576;
 /// offending-interval phases of one exact trim classification.
 pub(crate) const TRIM_CLASSIFY_MAX_RETAINED_BYTES: u128 = 64 * 1024 * 1024;
 const TRIM_SPAN_BOX_WORK_PER_CONTROL: u128 = 16;
+const TRIM_LINEAR_WORK_PER_CONTROL: u128 = 2 * TRIM_SPAN_BOX_WORK_PER_CONTROL;
 const TRIM_WINDING_WORK_PER_CONTROL: u128 = 128;
 const TRIM_EXACT_MIDPOINT_WORK_UNITS: u128 = 1_024;
 const TRIM_CANCELLATION_STRIDE: usize = 64;
@@ -54,6 +57,12 @@ struct TrimClassificationQuery {
     max: [Rat; 2],
     witness: [Rat; 2],
     max_depth: u32,
+    exclude_empty_interior: bool,
+}
+
+struct TrimGeneration {
+    curve: NurbsCurve<Rat, 2>,
+    memory: Option<LeaseCharge>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,22 +268,27 @@ impl TrimLoop {
         &'a self,
         cx: &Cx<'_>,
     ) -> Result<TrimLoopAdmissionRun<'a>, NurbsError> {
-        let curve = match self.curve.admit_with_cx(cx)? {
+        self.admit_with_poll(&mut || cx.checkpoint().is_err())
+    }
+
+    fn admit_with_poll(
+        &self,
+        should_cancel: &mut impl FnMut() -> bool,
+    ) -> Result<TrimLoopAdmissionRun<'_>, NurbsError> {
+        let curve = match self.curve.admit_with_poll(should_cancel)? {
             CurveAdmissionRun::Complete { admitted } => admitted,
             CurveAdmissionRun::Cancelled => return Ok(TrimLoopAdmissionRun::Cancelled),
         };
         let (lo, hi) = curve.knots().domain();
-        let start = match curve.eval_with_cx(lo, cx)? {
+        let start = match curve.eval_with_poll(lo, should_cancel)? {
             CurveEvaluationRun::Complete { point } => point,
             CurveEvaluationRun::Cancelled => return Ok(TrimLoopAdmissionRun::Cancelled),
         };
-        let end = match curve.eval_with_cx(hi, cx)? {
+        let end = match curve.eval_with_poll(hi, should_cancel)? {
             CurveEvaluationRun::Complete { point } => point,
             CurveEvaluationRun::Cancelled => return Ok(TrimLoopAdmissionRun::Cancelled),
         };
-        match validate_trim_loop_after_endpoints_with_poll(curve, start, end, || {
-            cx.checkpoint().is_err()
-        })? {
+        match validate_trim_loop_after_endpoints_with_poll(curve, start, end, should_cancel)? {
             TrimLoopValidationOutcome::Complete => Ok(TrimLoopAdmissionRun::Complete {
                 admitted: AdmittedTrimLoop { inner: self },
             }),
@@ -699,11 +713,23 @@ fn preflight_trimmed_patch_copy_with_poll(
 }
 
 impl TrimmedPatch {
-    pub(crate) fn validate_live_with_budget(
+    /// Give a compound caller one checkpoint and the admitted exact-work
+    /// charge before opening any of the patch's loop views.
+    pub(crate) fn admit_with_shared_validation_budget(
         &self,
         work_remaining: &mut u128,
-    ) -> Result<(), NurbsError> {
-        self.admit_with_budget(work_remaining).map(|_| ())
+        checkpoint: &mut impl FnMut(Option<u64>) -> bool,
+    ) -> Result<TrimmedPatchAdmissionRun<'_>, NurbsError> {
+        self.admit_with_control(
+            work_remaining,
+            checkpoint,
+            &mut |trim_loop, poll| match trim_loop.admit_with_poll(&mut || poll())? {
+                TrimLoopAdmissionRun::Complete { .. } => {
+                    Ok(TrimmedPatchValidationOutcome::Complete)
+                }
+                TrimLoopAdmissionRun::Cancelled => Ok(TrimmedPatchValidationOutcome::Cancelled),
+            },
+        )
     }
 
     fn admit_with_budget<'a>(
@@ -729,6 +755,22 @@ impl TrimmedPatch {
         should_cancel: &mut impl FnMut() -> bool,
         admit_loop: &mut impl FnMut(&TrimLoop) -> Result<TrimmedPatchValidationOutcome, NurbsError>,
     ) -> Result<TrimmedPatchAdmissionRun<'a>, NurbsError> {
+        self.admit_with_control(
+            work_remaining,
+            &mut |_| should_cancel(),
+            &mut |trim_loop, _| admit_loop(trim_loop),
+        )
+    }
+
+    fn admit_with_control<'a>(
+        &'a self,
+        work_remaining: &mut u128,
+        checkpoint: &mut impl FnMut(Option<u64>) -> bool,
+        admit_loop: &mut impl FnMut(
+            &TrimLoop,
+            &mut dyn FnMut() -> bool,
+        ) -> Result<TrimmedPatchValidationOutcome, NurbsError>,
+    ) -> Result<TrimmedPatchAdmissionRun<'a>, NurbsError> {
         let minimum_work = (self.loops.len() as u128)
             .checked_mul(TRIM_MIN_LOOP_VALIDATION_WORK_UNITS)
             .ok_or_else(|| NurbsError::Domain {
@@ -742,7 +784,7 @@ impl TrimmedPatch {
                 ),
             });
         }
-        if should_cancel() {
+        if checkpoint(None) {
             return Ok(TrimmedPatchAdmissionRun::Cancelled);
         }
         let mut validation_work = 0u128;
@@ -753,27 +795,30 @@ impl TrimmedPatch {
                 .ok_or_else(|| NurbsError::Domain {
                     what: "trim live-validation accounting overflows u128".to_string(),
                 })?;
-            if trim_poll_due(&mut operations_since_poll, should_cancel) {
+            if trim_poll_due(&mut operations_since_poll, &mut || checkpoint(None)) {
                 return Ok(TrimmedPatchAdmissionRun::Cancelled);
             }
         }
         spend_trim_work(work_remaining, validation_work, "live validation")?;
-        if should_cancel() {
+        let planned = u64::try_from(validation_work).map_err(|_| NurbsError::Domain {
+            what: "trim live validation exceeds u64 work accounting".to_string(),
+        })?;
+        if checkpoint(Some(planned)) {
             return Ok(TrimmedPatchAdmissionRun::Cancelled);
         }
         operations_since_poll = 0;
         for trim_loop in &self.loops {
-            match admit_loop(trim_loop)? {
+            match admit_loop(trim_loop, &mut || checkpoint(None))? {
                 TrimmedPatchValidationOutcome::Complete => {}
                 TrimmedPatchValidationOutcome::Cancelled => {
                     return Ok(TrimmedPatchAdmissionRun::Cancelled);
                 }
             }
-            if trim_poll_due(&mut operations_since_poll, should_cancel) {
+            if trim_poll_due(&mut operations_since_poll, &mut || checkpoint(None)) {
                 return Ok(TrimmedPatchAdmissionRun::Cancelled);
             }
         }
-        if should_cancel() {
+        if checkpoint(None) {
             return Ok(TrimmedPatchAdmissionRun::Cancelled);
         }
         Ok(TrimmedPatchAdmissionRun::Complete {
@@ -929,12 +974,9 @@ impl TrimmedPatch {
         cx: &Cx<'_>,
     ) -> Result<TrimmedPatchAdmissionRun<'a>, NurbsError> {
         let mut work_remaining = TRIM_CLASSIFY_MAX_WORK_UNITS;
-        let mut should_cancel = || cx.checkpoint().is_err();
-        let mut admit_loop = |trim_loop: &TrimLoop| match trim_loop.admit_with_cx(cx)? {
-            TrimLoopAdmissionRun::Complete { .. } => Ok(TrimmedPatchValidationOutcome::Complete),
-            TrimLoopAdmissionRun::Cancelled => Ok(TrimmedPatchValidationOutcome::Cancelled),
-        };
-        self.admit_with_budget_and_poll(&mut work_remaining, &mut should_cancel, &mut admit_loop)
+        self.admit_with_shared_validation_budget(&mut work_remaining, &mut |_| {
+            cx.checkpoint().is_err()
+        })
     }
 
     /// Certified classification of a parameter-space point.
@@ -1001,15 +1043,9 @@ impl TrimmedPatch {
         validate_classification_box(min, max)?;
         let mut work_remaining = TRIM_CLASSIFY_MAX_WORK_UNITS;
         let mut should_cancel = || cx.checkpoint().is_err();
-        let mut admit_loop = |trim_loop: &TrimLoop| match trim_loop.admit_with_cx(cx)? {
-            TrimLoopAdmissionRun::Complete { .. } => Ok(TrimmedPatchValidationOutcome::Complete),
-            TrimLoopAdmissionRun::Cancelled => Ok(TrimmedPatchValidationOutcome::Cancelled),
-        };
-        let admitted = match self.admit_with_budget_and_poll(
-            &mut work_remaining,
-            &mut should_cancel,
-            &mut admit_loop,
-        )? {
+        let admitted = match self
+            .admit_with_shared_validation_budget(&mut work_remaining, &mut |_| should_cancel())?
+        {
             TrimmedPatchAdmissionRun::Complete { admitted } => admitted,
             TrimmedPatchAdmissionRun::Cancelled => return Ok(TrimClassificationRun::Cancelled),
         };
@@ -1132,24 +1168,27 @@ impl<'a> AdmittedTrimmedPatch<'a> {
         work_remaining: &mut u128,
         should_cancel: &mut impl FnMut() -> bool,
     ) -> Result<TrimClassificationRun, NurbsError> {
-        self.classify_box_with_depth_budget_and_poll(
-            min,
-            max,
+        self.classify_box_with_resources(
+            [min, max],
             self.max_subdivision(),
             work_remaining,
+            None,
+            false,
             should_cancel,
         )
     }
 
-    /// A compound surface search may stop trim refinement earlier and retain
-    /// `Boundary`, then refine the surface cell instead. The cap can only
-    /// weaken classification; it never exceeds the immutable trim policy.
-    pub(crate) fn classify_box_with_depth_budget_and_poll(
+    /// Surface searches can exclude a positive-area cell with only axis-aligned
+    /// boundary contacts if its entire interior has zero winding. A kept point
+    /// disjoint from the trim has an open neighborhood, so any such point on
+    /// a cell edge would imply a kept point in its interior as well.
+    pub(crate) fn classify_box_with_resources(
         &self,
-        min: [Rat; 2],
-        max: [Rat; 2],
+        [min, max]: [[Rat; 2]; 2],
         max_depth: u32,
         work_remaining: &mut u128,
+        lease: Option<&OperationMemoryLease>,
+        exclude_empty_interior: bool,
         should_cancel: &mut impl FnMut() -> bool,
     ) -> Result<TrimClassificationRun, NurbsError> {
         let (persistent_source_bytes, witness) = match prepare_trim_classification_with_poll(
@@ -1163,12 +1202,14 @@ impl<'a> AdmittedTrimmedPatch<'a> {
             TrimWorkRun::Cancelled => return Ok(TrimClassificationRun::Cancelled),
         };
         let mut winding = 0i64;
+        let mut touches_boundary = false;
         let mut operations_since_poll = 0usize;
         let query = TrimClassificationQuery {
             min,
             max,
             witness,
             max_depth: self.max_subdivision().min(max_depth),
+            exclude_empty_interior: exclude_empty_interior && min[0] < max[0] && min[1] < max[1],
         };
         for trim_loop in self.admitted_loops() {
             match loop_winding_box_with_poll(
@@ -1176,6 +1217,8 @@ impl<'a> AdmittedTrimmedPatch<'a> {
                 &query,
                 persistent_source_bytes,
                 work_remaining,
+                lease,
+                &mut touches_boundary,
                 should_cancel,
             )? {
                 TrimWorkRun::Complete(Some(loop_winding)) => {
@@ -1200,10 +1243,12 @@ impl<'a> AdmittedTrimmedPatch<'a> {
                 return Ok(TrimClassificationRun::Cancelled);
             }
         }
-        let classification = if winding != 0 {
-            Classification::Inside
-        } else {
+        let classification = if winding == 0 {
             Classification::Outside
+        } else if touches_boundary {
+            Classification::Boundary
+        } else {
+            Classification::Inside
         };
         if should_cancel() {
             return Ok(TrimClassificationRun::Cancelled);
@@ -1228,9 +1273,11 @@ fn prepare_trim_classification_with_poll(
         return Ok(TrimWorkRun::Cancelled);
     }
     let mut persistent_source_bytes = 0u128;
+    let mut needs_midpoint = patch.loops().is_empty();
     let mut operations_since_poll = 0usize;
     for trim_loop in patch.admitted_loops() {
         let curve = trim_loop.curve();
+        needs_midpoint |= curve.knots().degree() != 1;
         let curve_bytes = trim_curve_storage_bytes(
             curve.knots().knots().len(),
             curve.homogeneous_control_points().len(),
@@ -1248,6 +1295,11 @@ fn prepare_trim_classification_with_poll(
         return Ok(TrimWorkRun::Cancelled);
     }
     enforce_trim_retained_bytes(persistent_source_bytes, "persistent source")?;
+    // A separated box has constant winding. The linear predicate can use a
+    // corner directly, so it never constructs a rational midpoint.
+    if !needs_midpoint {
+        return Ok(TrimWorkRun::Complete((persistent_source_bytes, min)));
+    }
     spend_trim_work(
         work_remaining,
         TRIM_EXACT_MIDPOINT_WORK_UNITS * 2,
@@ -1637,7 +1689,7 @@ fn trim_classification_pass_work(control_count: usize, degree: usize) -> Result<
 fn preflight_trim_span_scratch(
     curve: AdmittedNurbsCurve<'_, Rat, 2>,
     persistent_source_bytes: u128,
-) -> Result<usize, NurbsError> {
+) -> Result<(usize, u128), NurbsError> {
     let knots = curve.knots();
     let control_count = curve.homogeneous_control_points().len();
     let span_capacity =
@@ -1657,16 +1709,20 @@ fn preflight_trim_span_scratch(
         .ok_or_else(|| NurbsError::Domain {
             what: "trim offending-interval retained-byte accounting overflows u128".to_string(),
         })?;
+    let scratch = box_bytes
+        .checked_add(interval_bytes)
+        .ok_or_else(|| NurbsError::Domain {
+            what: "trim span-classification scratch accounting overflows u128".to_string(),
+        })?;
     let peak = curve_bytes
-        .checked_add(box_bytes)
-        .and_then(|bytes| bytes.checked_add(interval_bytes))
+        .checked_add(scratch)
         .and_then(|bytes| bytes.checked_add(persistent_source_bytes))
         .ok_or_else(|| NurbsError::Domain {
             what: "trim span-classification peak retained-byte accounting overflows u128"
                 .to_string(),
         })?;
     enforce_trim_retained_bytes(peak, "span classification")?;
-    Ok(span_capacity)
+    Ok((span_capacity, scratch))
 }
 
 fn projected_subdivision_work(
@@ -1718,7 +1774,7 @@ fn preflight_trim_subdivision_retained(
     offending_count: usize,
     interval_capacity: usize,
     persistent_source_bytes: u128,
-) -> Result<(), NurbsError> {
+) -> Result<(u128, u128), NurbsError> {
     let knots = curve.knots();
     let growth_per_span = knots.degree().max(1);
     let final_growth = offending_count
@@ -1800,10 +1856,9 @@ fn preflight_trim_subdivision_retained(
         .ok_or_else(|| NurbsError::Domain {
             what: "trim projected classification bytes overflow u128".to_string(),
         })?;
-    enforce_trim_retained_bytes(
-        insertion_peak.max(conversion_peak).max(classification_peak),
-        "subdivision/conversion",
-    )
+    let peak = insertion_peak.max(conversion_peak).max(classification_peak);
+    enforce_trim_retained_bytes(peak, "subdivision/conversion")?;
+    Ok((final_bytes, peak - persistent_source_bytes))
 }
 
 fn collect_offending_intervals_with_poll(
@@ -1845,14 +1900,14 @@ fn collect_offending_intervals_with_poll(
 }
 
 fn subdivide_offending_intervals_with_poll(
-    mut work: NurbsCurve<Rat, 2>,
-    boxes: Vec<SpanBox<Rat, 2>>,
+    previous: TrimGeneration,
     offending: Vec<(Rat, Rat)>,
     persistent_source_bytes: u128,
     work_remaining: &mut u128,
+    lease: Option<&OperationMemoryLease>,
     should_cancel: &mut impl FnMut() -> bool,
-) -> Result<TrimWorkRun<NurbsCurve<Rat, 2>>, NurbsError> {
-    let admitted_work = work.admitted_after_validation();
+) -> Result<TrimWorkRun<TrimGeneration>, NurbsError> {
+    let admitted_work = previous.curve.admitted_after_validation();
     let (future_work, next_span_work, expected_conversion_insertions) =
         projected_subdivision_work(admitted_work, offending.len())?;
     require_trim_work(
@@ -1870,18 +1925,32 @@ fn subdivide_offending_intervals_with_poll(
         "midpoint subdivision and Bezier reconversion",
     )?;
     let interval_capacity = offending.capacity();
-    preflight_trim_subdivision_retained(
+    let (final_bytes, peak) = preflight_trim_subdivision_retained(
         admitted_work,
         offending.len(),
         interval_capacity,
         persistent_source_bytes,
     )?;
-    drop(boxes);
     if should_cancel() {
         return Ok(TrimWorkRun::Cancelled);
     }
+    let memory = reserve_geometry_bytes(lease, "nurbs-trim-generation", final_bytes)?;
+    // The old generation and the interval buffer are already held against
+    // this lease. Keep both charges until the new generation is ready.
+    let already_held = u128::from(previous.memory.as_ref().map_or(0, LeaseCharge::bytes))
+        + (interval_capacity as u128) * (core::mem::size_of::<(Rat, Rat)>() as u128);
+    let _scratch = reserve_geometry_bytes(
+        lease,
+        "nurbs-trim-subdivision",
+        peak.saturating_sub(already_held + final_bytes),
+    )?;
+    let _previous_memory = previous.memory;
+    let mut work = TrimGeneration {
+        curve: previous.curve,
+        memory,
+    };
     for (t0, t1) in offending {
-        let admitted_work = work.admitted_after_validation();
+        let admitted_work = work.curve.admitted_after_validation();
         if should_cancel() {
             return Ok(TrimWorkRun::Cancelled);
         }
@@ -1890,7 +1959,7 @@ fn subdivide_offending_intervals_with_poll(
             return Ok(TrimWorkRun::Cancelled);
         }
         // Exact midpoint insertion splits the offending span.
-        work = match admitted_work.insert_knot_with_poll(mid, should_cancel)? {
+        work.curve = match admitted_work.insert_knot_with_poll(mid, should_cancel)? {
             crate::curve::CurveInsertionRun::Complete { curve } => curve,
             crate::curve::CurveInsertionRun::Cancelled => return Ok(TrimWorkRun::Cancelled),
         };
@@ -1900,7 +1969,7 @@ fn subdivide_offending_intervals_with_poll(
             return Ok(TrimWorkRun::Cancelled);
         }
     }
-    let admitted_work = work.admitted_after_validation();
+    let admitted_work = work.curve.admitted_after_validation();
     // The aggregate refinement charge was consumed before the first midpoint
     // insertion and includes this external plan scan.
     let conversion_plan = match trim_bezier_conversion_plan_with_poll(
@@ -1920,7 +1989,7 @@ fn subdivide_offending_intervals_with_poll(
             ),
         });
     }
-    work = match admitted_work.to_bezier_form_with_poll(should_cancel)? {
+    work.curve = match admitted_work.to_bezier_form_with_poll(should_cancel)? {
         crate::curve::CurveBezierRun::Complete { curve } => curve,
         crate::curve::CurveBezierRun::Cancelled => return Ok(TrimWorkRun::Cancelled),
     };
@@ -1935,8 +2004,9 @@ fn initialize_trim_bezier_work_with_poll(
     curve: AdmittedNurbsCurve<'_, Rat, 2>,
     persistent_source_bytes: u128,
     work_remaining: &mut u128,
+    lease: Option<&OperationMemoryLease>,
     should_cancel: &mut impl FnMut() -> bool,
-) -> Result<TrimWorkRun<NurbsCurve<Rat, 2>>, NurbsError> {
+) -> Result<TrimWorkRun<TrimGeneration>, NurbsError> {
     let (initial_plan, initial_conversion_work) = match preflight_trim_bezier_conversion_with_poll(
         curve,
         persistent_source_bytes,
@@ -1966,17 +2036,26 @@ fn initialize_trim_bezier_work_with_poll(
     if should_cancel() {
         return Ok(TrimWorkRun::Cancelled);
     }
-    let work = match curve.to_bezier_form_with_poll(should_cancel)? {
+    let memory =
+        reserve_geometry_bytes(lease, "nurbs-trim-generation", initial_plan.converted_bytes)?;
+    let _scratch = reserve_geometry_bytes(
+        lease,
+        "nurbs-trim-conversion",
+        initial_plan
+            .peak_allocated_bytes
+            .saturating_sub(initial_plan.converted_bytes),
+    )?;
+    let curve = match curve.to_bezier_form_with_poll(should_cancel)? {
         crate::curve::CurveBezierRun::Complete { curve } => curve,
         crate::curve::CurveBezierRun::Cancelled => return Ok(TrimWorkRun::Cancelled),
     };
     if should_cancel() {
         return Ok(TrimWorkRun::Cancelled);
     }
-    Ok(TrimWorkRun::Complete(work))
+    Ok(TrimWorkRun::Complete(TrimGeneration { curve, memory }))
 }
 
-/// Certified winding number of one closed rational curve about `q`, or
+/// Certified winding number of one closed rational curve about the witness, or
 /// `None` when `q` cannot be separated from the curve within the
 /// subdivision budget. Cancellation drops every partial derived generation,
 /// span table, and offending-interval table before returning.
@@ -1985,13 +2064,25 @@ fn loop_winding_box_with_poll(
     query: &TrimClassificationQuery,
     persistent_source_bytes: u128,
     work_remaining: &mut u128,
+    lease: Option<&OperationMemoryLease>,
+    touches_boundary: &mut bool,
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Result<TrimWorkRun<Option<i64>>, NurbsError> {
+    if curve.knots().degree() == 1 {
+        return linear_trim_winding_with_poll(
+            curve.homogeneous_control_points(),
+            query,
+            work_remaining,
+            touches_boundary,
+            should_cancel,
+        );
+    }
     // Work in Bézier form so each span's control hull tightly bounds it.
     let mut work = match initialize_trim_bezier_work_with_poll(
         curve,
         persistent_source_bytes,
         work_remaining,
+        lease,
         should_cancel,
     )? {
         TrimWorkRun::Complete(work) => work,
@@ -1999,7 +2090,7 @@ fn loop_winding_box_with_poll(
     };
     let mut depth = 0u32;
     loop {
-        let admitted_work = work.admitted_after_validation();
+        let admitted_work = work.curve.admitted_after_validation();
         spend_trim_work(
             work_remaining,
             trim_classification_pass_work(
@@ -2008,7 +2099,9 @@ fn loop_winding_box_with_poll(
             )?,
             "span-box construction",
         )?;
-        let span_capacity = preflight_trim_span_scratch(admitted_work, persistent_source_bytes)?;
+        let (span_capacity, span_bytes) =
+            preflight_trim_span_scratch(admitted_work, persistent_source_bytes)?;
+        let _span_memory = reserve_geometry_bytes(lease, "nurbs-trim-span-scratch", span_bytes)?;
         let boxes = match admitted_work.span_boxes_with_poll(should_cancel)? {
             crate::curve::CurveSpanBoxesRun::Complete { boxes } => boxes,
             crate::curve::CurveSpanBoxesRun::Cancelled => return Ok(TrimWorkRun::Cancelled),
@@ -2051,12 +2144,13 @@ fn loop_winding_box_with_poll(
             }
             return Ok(TrimWorkRun::Complete(None));
         }
+        drop(boxes);
         work = match subdivide_offending_intervals_with_poll(
             work,
-            boxes,
             offending,
             persistent_source_bytes,
             work_remaining,
+            lease,
             should_cancel,
         )? {
             TrimWorkRun::Complete(work) => work,
@@ -2086,6 +2180,140 @@ fn spend_trim_work(remaining: &mut u128, requested: u128, stage: &str) -> Result
     require_trim_work(remaining, requested, stage)?;
     *remaining -= requested;
     Ok(())
+}
+
+fn linear_trim_winding_with_poll(
+    controls: &[[Rat; 4]],
+    query: &TrimClassificationQuery,
+    work_remaining: &mut u128,
+    touches_boundary: &mut bool,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<TrimWorkRun<Option<i64>>, NurbsError> {
+    spend_trim_work(
+        work_remaining,
+        (controls.len() as u128) * TRIM_LINEAR_WORK_PER_CONTROL,
+        "straight-trim projection and edge scan",
+    )?;
+    if should_cancel() {
+        return Ok(TrimWorkRun::Cancelled);
+    }
+    // Positive rational weights reparameterize each linear span without
+    // changing its segment. Trim admission proves exact closure and equality
+    // of the two limits at full breaks, which contribute only zero edges.
+    let mut start = trim_cartesian(controls[0])?;
+    let mut winding = Some(0);
+    let mut operations_since_poll = 0usize;
+    for &control in &controls[1..] {
+        let end = trim_cartesian(control)?;
+        let effect = linear_trim_edge(start, end, query, work_remaining, touches_boundary)?;
+        winding = winding.zip(effect).map(|(total, edge)| total + edge);
+        if winding.is_none() {
+            break;
+        }
+        start = end;
+        if trim_poll_due(&mut operations_since_poll, should_cancel) {
+            return Ok(TrimWorkRun::Cancelled);
+        }
+    }
+    if should_cancel() {
+        return Ok(TrimWorkRun::Cancelled);
+    }
+    Ok(TrimWorkRun::Complete(winding))
+}
+
+fn trim_cartesian(control: [Rat; 4]) -> Result<[Rat; 2], NurbsError> {
+    if control[3] == Rat::int(1) {
+        return Ok([control[0], control[1]]);
+    }
+    let coordinate = |axis: usize| {
+        control[axis]
+            .checked_div(control[3])
+            .ok_or_else(|| NurbsError::Exactness {
+                what: "straight trim control is outside the exact rational projection domain"
+                    .to_string(),
+            })
+    };
+    Ok([coordinate(0)?, coordinate(1)?])
+}
+
+/// A closed-box contact or unresolved determinant has no winding claim.
+/// Otherwise this edge supplies its half-open ray-crossing contribution.
+fn linear_trim_edge(
+    start: [Rat; 2],
+    end: [Rat; 2],
+    query: &TrimClassificationQuery,
+    work_remaining: &mut u128,
+    touches_boundary: &mut bool,
+) -> Result<Option<i64>, NurbsError> {
+    let x_lo = start[0].min(end[0]);
+    let x_hi = start[0].max(end[0]);
+    let y_lo = start[1].min(end[1]);
+    let y_hi = start[1].max(end[1]);
+    if x_lo <= query.max[0] && x_hi >= query.min[0] && y_lo <= query.max[1] && y_hi >= query.min[1]
+    {
+        // Axis-aligned edges occupy their entire bounding box. For a
+        // diagonal the remaining separating axis is normal to the edge.
+        if x_lo == x_hi || y_lo == y_hi {
+            let intersects_interior = x_lo < query.max[0]
+                && x_hi > query.min[0]
+                && y_lo < query.max[1]
+                && y_hi > query.min[1];
+            if intersects_interior || !query.exclude_empty_interior {
+                return Ok(None);
+            }
+            *touches_boundary = true;
+        } else {
+            spend_trim_work(
+                work_remaining,
+                2 * TRIM_WINDING_WORK_PER_CONTROL,
+                "straight-trim diagonal box predicate",
+            )?;
+            let x_side = usize::from(end[1] > start[1]);
+            let y_side = usize::from(end[0] < start[0]);
+            let bounds = [query.min, query.max];
+            let low = [bounds[x_side][0], bounds[y_side][1]];
+            let high = [bounds[1 - x_side][0], bounds[1 - y_side][1]];
+            if trim_orientation(start, end, low) != Some(Ordering::Greater)
+                && trim_orientation(start, end, high) != Some(Ordering::Less)
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    // With a corner witness, evaluate winding just inside the lower corner.
+    // The half-open Y comparison and strict X crossing already implement
+    // this limit for axis-aligned edges. A diagonal must be disjoint from
+    // the entire closed box before it can contribute.
+    let [x, y] = query.witness;
+    if y < y_lo || y >= y_hi || x >= x_hi {
+        return Ok(Some(0));
+    }
+    let upstream = start[1] < end[1];
+    let direction = if upstream { 1 } else { -1 };
+    if x < x_lo {
+        return Ok(Some(direction));
+    }
+    spend_trim_work(
+        work_remaining,
+        TRIM_WINDING_WORK_PER_CONTROL,
+        "straight-trim winding predicate",
+    )?;
+    let crossing_side = if upstream {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    };
+    Ok(trim_orientation(start, end, query.witness)
+        .map(|side| if side == crossing_side { direction } else { 0 }))
+}
+
+fn trim_orientation(start: [Rat; 2], end: [Rat; 2], point: [Rat; 2]) -> Option<Ordering> {
+    let dx = end[0].checked_sub(start[0])?;
+    let dy = end[1].checked_sub(start[1])?;
+    let px = point[0].checked_sub(start[0])?;
+    let py = point[1].checked_sub(start[1])?;
+    Some(dx.checked_mul(py)?.cmp(&dy.checked_mul(px)?))
 }
 
 /// EXACT winding number of the Cartesian control polygon without allocating
@@ -2817,6 +3045,120 @@ mod tests {
     }
 
     #[test]
+    fn straight_weighted_trim_resolves_diagonals_and_closed_contact_without_subdivision() {
+        let knots = [0, 0, 1, 1, 2, 2, 3, 3].map(|knot| Rat::new(knot, 3));
+        let weights = [2, 3, 5, 7, 11, 13].map(Rat::int);
+        for x_sign in [1, -1] {
+            let points = [[0, 0], [4, 0], [4, 0], [0, 4], [0, 4], [0, 0]]
+                .map(|[x, y]| [Rat::int(x_sign * x), Rat::int(y)]);
+            let curve = NurbsCurve::new(
+                KnotVector::new(knots.to_vec(), 1).expect("full linear knot breaks"),
+                &points,
+                &weights,
+            )
+            .expect("weighted triangle");
+            let patch = TrimmedPatch::with_max_subdivision(
+                vec![TrimLoop::new(curve).expect("continuous closed triangle")],
+                0,
+            );
+            // The outside box overlaps the diagonal's coordinate ranges.
+            // The touching box is on the outside and meets only its corner.
+            for (lo, hi, expected) in [
+                ([1, 1], [1, 2], Classification::Inside),
+                ([3, 3], [4, 4], Classification::Outside),
+                ([2, 2], [3, 3], Classification::Boundary),
+                ([1, 2], [3, 3], Classification::Boundary),
+                ([0, 1], [0, 2], Classification::Boundary),
+            ] {
+                let left = Rat::int(lo[0] * x_sign);
+                let right = Rat::int(hi[0] * x_sign);
+                assert_eq!(
+                    patch
+                        .classify_box(
+                            [left.min(right), Rat::int(lo[1])],
+                            [left.max(right), Rat::int(hi[1])],
+                        )
+                        .expect("exact linear classification"),
+                    expected,
+                    "{lo:?}..{hi:?}, x reflection {x_sign}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn straight_trim_scan_reserves_work_and_cancels_at_the_edge_stride() {
+        let loop_ = long_trim_loop();
+        let curve = loop_.admit().expect("closed long trim").curve();
+        let controls = curve.homogeneous_control_points();
+        let point = [Rat::int(2); 2];
+        let query = TrimClassificationQuery {
+            min: point,
+            max: point,
+            witness: point,
+            max_depth: 0,
+            exclude_empty_interior: false,
+        };
+        let required = controls.len() as u128 * TRIM_LINEAR_WORK_PER_CONTROL;
+        let mut short = required - 1;
+        assert!(matches!(
+            linear_trim_winding_with_poll(controls, &query, &mut short, &mut false, &mut || false),
+            Err(NurbsError::Domain { what }) if what.contains("straight-trim")
+        ));
+        assert_eq!(short, required - 1);
+
+        let mut exact = required;
+        let mut polls = 0;
+        let stopped =
+            linear_trim_winding_with_poll(controls, &query, &mut exact, &mut false, &mut || {
+                polls += 1;
+                polls == 2
+            })
+            .expect("straight trim cancellation");
+        assert_eq!(stopped, TrimWorkRun::Cancelled);
+        assert_eq!(polls, 2);
+        assert_eq!(exact, 0);
+    }
+
+    #[test]
+    fn trim_search_excludes_contact_only_hole_cells_and_preserves_boundary_witnesses() {
+        let patch = TrimmedPatch::new(vec![
+            poly_trim_loop(&[[0, 0], [8, 0], [8, 8], [0, 8]]),
+            poly_trim_loop(&[[2, 2], [2, 6], [6, 6], [6, 2]]),
+        ]);
+        let admitted = patch.admit().expect("square with a hole");
+        for (bounds, expected) in [
+            ([[2, 2], [6, 6]], Classification::Outside),
+            ([[0, 2], [2, 6]], Classification::Boundary),
+            ([[1, 1], [3, 3]], Classification::Boundary),
+            ([[2, 3], [2, 4]], Classification::Boundary),
+            ([[2, 3], [2, 3]], Classification::Boundary),
+        ] {
+            let [min, max] = bounds.map(|point| point.map(Rat::int));
+            assert_eq!(
+                patch.classify_box(min, max).expect("closed API"),
+                Classification::Boundary
+            );
+            let mut budget = TRIM_CLASSIFY_MAX_WORK_UNITS;
+            assert_eq!(
+                admitted
+                    .classify_box_with_resources(
+                        [min, max],
+                        0,
+                        &mut budget,
+                        None,
+                        true,
+                        &mut || false
+                    )
+                    .expect("search classification"),
+                TrimClassificationRun::Complete {
+                    classification: expected
+                },
+            );
+        }
+    }
+
+    #[test]
     fn trim_offending_and_winding_scans_cancel_at_replayable_strides() {
         let boxes: Vec<SpanBox<Rat, 2>> = (0..130)
             .map(|index| {
@@ -2915,6 +3257,7 @@ mod tests {
                 max: query,
                 witness: query,
                 max_depth: 0,
+                exclude_empty_interior: false,
             };
             let mut healthy_work = TRIM_CLASSIFY_MAX_WORK_UNITS;
             let mut total_polls = 0usize;
@@ -2923,6 +3266,8 @@ mod tests {
                 &request,
                 persistent_source_bytes,
                 &mut healthy_work,
+                None,
+                &mut false,
                 &mut || {
                     total_polls += 1;
                     false
@@ -2939,6 +3284,8 @@ mod tests {
                 &request,
                 persistent_source_bytes,
                 &mut replay_work,
+                None,
+                &mut false,
                 &mut || {
                     replay_polls += 1;
                     replay_polls == total_polls

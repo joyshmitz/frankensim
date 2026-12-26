@@ -15,6 +15,102 @@
 >   check that `git diff --stat` shows no large deletion here before you commit.
 > - The ten required sections are in the parts named under their headings at the end of this file.
 
+## Single-grid in-place AA-pattern D3Q19 duct (`d3q19::AaDuct`)
+
+`d3q19::AaDuct` provides an opt-in single-buffer AA-pattern D3Q19 BGK + Guo
+axial-force duct with halfway bounce-back `x`/`y` walls and periodic `z`
+boundaries, cutting population heap memory by 50% compared to two-grid
+`d3q19::Duct` while keeping `Duct` and its frozen `D3Q19_BIT_SEMANTICS_VERSION`
+golden completely untouched. Even steps execute cell-local collide-and-swap in
+place; odd steps execute fused disjoint gather-collide-scatter over the exact
+same 19 slots per cell. Parity-aware `density` and `velocity` match two-grid
+`Duct` to `< 1e-14` on both odd and even steps and match `duct_analytic`
+within `< 3%` while conserving total mass. No-claim: SIMD vectorization of the
+odd fused scatter pass and general curved/immersed boundary grids remain scoped
+to `Duct`/`BoundaryGrid3`.
+
+## Component v1 bridge for validated laminar CHT (`conjugate::component`)
+
+Under feature `component`, `fs_lbm::conjugate::component::VoxelChtDomain`
+wraps the validated steady laminar SIMPLEC flow solver (`simple_flow`) and
+conservative voxel energy solver (`solve_energy` / `energy_step`) behind the
+frozen `fs_ports::Component` v1 and `fs_ports::PortTangent` contracts (bead
+`frankensim-rc-1109-root-3gc12.11.19`).
+
+- Construction (`VoxelChtDomain::from_laminar_flow`) solves the steady laminar
+  velocity field once under the caller's `Cx` and refuses out-of-domain
+  Reynolds numbers (`re_inlet > MAX_LAMINAR_FLAT_FIN_RE = 2000.0`) or
+  non-finite/non-positive fluid or solid thermal properties.
+- Three scalar thermal ports (`base_heat`, `convection_sink`, `source_heat`)
+  couple a 3-D voxel temperature state (`VoxelChtState`, with explicit
+  `STATE_CHARTER`, `encode_state`/`decode_state`, and `identity_words`) via
+  implicit backward-Euler steps (`energy_step`) with exact sparse-linear
+  boundary flow closure and exact finite-difference JVP/VJP `PortTangent`.
+- `VoxelChtDomain::solve_steady` invokes `solve_energy` directly and matches
+  standalone `cooling-cht` to `<= 1e-10` across all four laminar
+  Pires-Fonseca & Carrasco-Altemani (2024) Model 2 flat-strip aluminum fin
+  points (`Re = 820, 1200, 1600, 2000`), preserving the Level-4 experimental
+  envelope (`<= 9.81%` max error on Rung 2 `27x(9+3)x15`, `<= 9.98%` on
+  Rung 0 `12x(4+2)x8`).
+- **No-claim boundary:** L4 experimental validation remains strictly scoped to
+  laminar flat-strip aluminum fins at `Re in [820, 2000]`. Turbulent
+  transition (`Re > 2000`), temperature-coupled buoyancy/variable-property
+  flow recomputation per step, micro-pin-fin arrays, and two-phase boiling are
+  explicitly out of scope and refused.
+
+## Component v1 adapter for 2-D D2Q9 channel FSI (`core2::component`)
+
+Under feature `component`, `fs_lbm::core2::component::ChannelFsi2d` wraps
+`core2::Grid`'s Noble-Torczynski partial-saturation collision
+(`collide_into_with_partial_saturation`), halfway bounce-back streaming, and
+regularized parabolic velocity-inlet / constant-pressure-outlet operators behind
+frozen `fs_ports::Component` v1 and `fs_ports::PortTangent` (bead
+`frankensim-rc-1109-root-3gc12.11.18`, Gap #7 `turek_hron_fsi`).
+
+- Exposes three power/heat ports (`structure` `MechanicalForceVelocity` FlowIn
+  taking generalized tip velocity `v_tip` and emitting `-F_fluid_on_flag`,
+  `channel_pump` `FluidPressureFlux` FlowIn taking `Q_in = U_bar*H*W_z` and
+  emitting measured pressure drop `p_in - p_out`, and `heat` `Carrier::Heat`
+  EffortIn taking fluid temperature `T` and emitting measured viscous shear
+  dissipation `-P_visc` with `entropy_generated = dissipated / T >= 0`), plus
+  four diagnostic signal outputs and explicit `STATE_CHARTER` / `encode_state` /
+  `decode_state` / `identity_words`.
+- Enforces low-Mach (`|u_lu| < 0.15`), relaxation (`tau in [0.505, 2.0]`),
+  positive finite fluid property, and channel-wall flag-clearance refusals.
+- Verified in `owner_component_oracles::turek_hron_fsi_poiseuille_and_two_way_coupling_oracle`:
+  2nd-order Poiseuille spatial convergence (`observed_order = 2.145968`,
+  order-3 refused, viscous dissipation within `0.18%` of `12 mu U^2 L / H`) and
+  Turek-Hron FSI-1 asymmetric cylinder+flag deflection (`6.942e-5 m` vs
+  centered-cylinder symmetry ablation `1.655e-17 m`, energy residual
+  `-4.609e-17 J`).
+- **No-claim boundary:** Single-mode transverse flag kinematics and low-Mach
+  isothermal Newtonian laminar flow; large-rotation geometrically exact shell
+  remeshing, turbulent wakes, and cavitation are out of scope.
+
+## Canonical scalar diffusion operator on voxel hybrid finite volumes (`conjugate::diffusion`)
+
+Under feature `enthalpy-coupling`, `fs_lbm::conjugate::diffusion` implements
+the rectilinear lattice/voxel hybrid finite-volume discretisation of
+`fs_thermal::diffusion::ScalarDiffusionOperator` across heat, moisture, species
+and charge (bead `frankensim-rc-1109-root-3gc12.7.3`). Boundary, source and
+unit semantics are defined once in `crates/fs-thermal/CONTRACT.md` ("Canonical
+scalar diffusion operator and finite-cell discretisation"):
+
+- Canonical **outward** flux `BoundaryTerm::Flux { outward_flux }` is explicitly
+  negated to `fs-lbm`'s native inward `ThermalFace::HeatFlux(-outward_flux)`.
+- `BoundaryTerm::Robin` and `BoundaryTerm::Contact` lower to
+  `ThermalFace::Convective`, `FaceContact` lowers to `FaceContactResistance`,
+  and passive `VolumetricSource::LinearFeedback` lowers to `CellSink`.
+- Because `solve_tensor_conduction` / `advance_tensor_conduction` /
+  `advance_tensor_conduction_sdirk2` require strictly positive Kelvin fields,
+  linear operators with potentials near or below zero (e.g. `Moisture`,
+  `Species`, `Charge`) are solved under an exact uniform affine potential shift
+  that preserves gradients, differences, fluxes and conservation ledgers, then
+  shifted back before publication.
+- Cross-discretisation agreement across finite-cell (`fs-thermal`), P1 FEM
+  (`fs-conduction`) and voxel hybrid-FV (`fs-lbm`) is verified in
+  `crates/fs-lbm/tests/cross_discretisation_diffusion.rs`.
+
 ## Native full rigid-frame evolution
 
 `ForcedGrid3::try_new_with_rigid_frame_preserving_velocity` attaches the full
@@ -4724,6 +4820,17 @@ and scoped diff checks passed; these tests were not compiled or executed here.
 
 ## Native conversion roundoff in extensive thermal transport
 
+At a full interface the tracked mass and the streamed population sum can
+round differently. In the conservative D2Q9 and D3Q19 modes, an excess
+`0 < mass - rho <= 2 Q ε rho` (Q populations, binary64 machine epsilon)
+leaves the interface and its gas links in place. The stored mass becomes
+`rho`. The conversion account records the removed mass, its momentum
+defect and the signed kinetic energy change at the physical velocity.
+The D3Q19 thermal trace charges that cell for the discrepancy without
+creating a transfer. Larger excesses and all negative masses still enter
+the conversion cascade. This rule does not apply to historical mass-only
+replay.
+
 The mass-route trace carries the measured residual of each conservative VOF
 conversion only after the original donor-density-scaled admission succeeds.
 The absolute amount is attached to its converting source node and accumulated
@@ -4733,10 +4840,12 @@ roundoff scale of the finite donor inventories used to repay its conversion
 debt. No global mass allowance, unit floor, fictitious route or mass repair is
 introduced.
 
-Native mass transfers, momentum transport, source laws, matrix coefficients
-and solver arithmetic are unchanged. The shifted enthalpy equation retains
-its explicit `(supplied - removed) * reference` contribution, so admitting an
-existing mass residual does not silently remove its energy consequence.
+The shifted enthalpy equation retains `(supplied - removed) * reference`.
+A constant field in each connected component can skip iteration only if
+its actual centered residual fits the absolute transport allowance. The
+same stored-value audit applies after restoring the reference. If rounding
+the absolute enthalpies violates the budget, the step refuses and preserves
+the previously accepted state, including any prior mass exchange.
 Unaccounted defects and wrong-node allowances continue to refuse.
 
 Focused original-source execution passes the existing four-tick partially
@@ -4908,6 +5017,176 @@ refusal with deterministic retry. Pinned nightly rustfmt parsed the modified
 production and new tests, and focused whitespace checks passed. These new Rust
 tests have not been compiled or executed in this session; no full-crate or
 runtime validation is claimed.
+
+## Frontier `[F]` 3D Boussinesq Exhaust-Hood Plume Capture Benchmark (`feature = "hood-lbm"`, KM4.4)
+
+Feature `hood-lbm` (`hood-lbm = []`, zero additional dependencies) exposes
+`fs_lbm::hood_plume` providing a deterministic, fast (`< 10 s` on `12 x 8 x 10`
+voxels) 3D steady eddy-viscous Boussinesq buoyant plume capture benchmark built
+directly on `crate::conjugate::fv_natural_convection`:
+
+- `run_hood_capture_3d(HoodLbmConfig, &CancelGate) -> Result<HoodLbmBenchmarkReport, HoodLbmError>`:
+  constructs a physical conducting stainless-steel canopy ceiling with central
+  exhaust throat suction (`-exhaust_suction_pa` on `ZMax`), front/rear overhang
+  valence skirts, optional solid side panels, volumetric appliance convective
+  heat source `Q_c`, and lateral cross-draft inlet on `XMin` (or open ambient
+  outlet at `v_cd == 0`).
+- Extracts direct 3D throat capture efficiency `eta_capture_3d = Q_exhaust_3d / Q_c`,
+  lateral spillover, exact global finite-volume energy balance relative residual,
+  and discrete divergence, and compares quantitatively against the `[S]`
+  Heskestad (1984) + ASHRAE 154 capture-and-containment reference
+  (`s_model_capture_reference`) evaluated at the exact 3D-solved exhaust volume
+  flow `V_exh_3d`.
+- `run_crossdraft_sweep_3d` sweeps lateral cross-draft velocities to map the 3D
+  plume spillage cliff against the `[S]` reference curve.
+
+### KM4.4 `hood-lbm` No-Claim & Fidelity Boundaries
+- Explicitly tagged `[F]` (`HOOD_LBM_FIDELITY_RUNG`) and
+  `PreOperationalDesignScreen` (`HOOD_LBM_AUTHORITY_TAG`) with explicit
+  `NoRegulatoryCertification` notice: does NOT certify UL 710, UL 1046, NFPA 96,
+  UL 300, or OSHA/ASHRAE regulatory compliance.
+- Uses a steady constant eddy-viscosity Boussinesq closure (`nu_eff`, `Pr_t`)
+  on staircase voxels (`O(dx)`); makes no transient LES/DNS vortex-shedding or
+  mesh-independent certification claim from a single coarse grid.
+
+## BiCGStab acceptance at the residual rounding floor (`conjugate::krylov`)
+
+`bicgstab_ilu0` and `bicgstab_ilu0_prepared` still accept only a recomputed
+true residual, and the iteration is unchanged. The rounding floor at an
+iterate `x` is `eps * || |b| + |A| |x| ||_2 / ||b||_2` with
+`eps = f64::EPSILON`: the size of the rounding uncertainty of evaluating
+`b - A x`, summed row by row in index order with fused multiply-adds and
+`fs_math::det::sqrt`, so the decision is deterministic. If that bound
+overflows there is no allowance. When the iteration budget ends with a finite
+true relative residual that misses the tolerance but lies within the floor,
+the solve now returns Ok instead of `SolverNotConverged`. The outcome reports
+the attained relative residual, which then exceeds the tolerance. The
+tolerance comparison is made first, so a solve that meets its tolerance returns
+the same iterate, iteration count and residual as before; a non-finite residual
+still refuses.
+
+Before this, fs-cli `cooling_cht` (debug test profile on Apple Silicon,
+`EnergyConfig::default().tolerance = 1e-12`) had 12 energy solves refuse after
+50,000 iterations, at true relative residuals from 1.1e-12 to 8.8e-11 against
+floors from 1.0e-11 to 1.9e-10 (1.67e-12 against 1.09e-11 with 192 unknowns).
+With the rule it went from 62 passed and 13 failed to 74 and 1, and its test
+time from 26 s to 268 s: the tests that now pass run to the end, and a solve
+accepted at its floor spends its whole budget. The remaining failure is an
+input refusal (`convection_exponential`, an inlet that points out of the
+domain). In fs-lbm's conjugate test targets, failures went from 31 to 29:
+`conjugate::sealed_enclosure_exchanges_by_the_two_surface_formula` (refused
+at 1.5e-11 against 1e-12) and
+`temperature_convection::g1_g3_oblique_temperature_convection_refines_and_reverses`
+(4.1e-16 against 1e-16) now pass. No test that passed before fails there, in
+fs-lbm's lib, in `lbm_material_freesurface` or in fs-cli's electrothermal
+tests. A shadow build (the original rule, logging each refusal the floor would
+accept) ran fs-airflow's lib and test targets, fs-cli's lib and 33 of its test
+targets (every one that runs `cooling-cht` or `electrothermal`), fs-em
+`material_flow` and fs-mbd-material; it logged only the 12 `cooling_cht`
+refusals. fs-couple was not run.
+
+There is no early stop at the floor, because a solve can be within the floor
+at a true-residual check and still meet its tolerance later. With the original
+acceptance, an fs-lbm lib momentum solve (36 unknowns, tolerance 1e-15) was
+within the floor at iteration 3 and reached 1.9e-16 at iteration 4, and
+cooling_cht energy solves (192 unknowns, tolerance 1e-12) were first within it
+at iteration 12 and met 1e-12 at iterations 113, 155 and 176. Stopping at the
+first such check would change those results; how many later checks would make a
+stop safe was not measured. A solve accepted at the floor therefore still spends
+its whole budget (50,000 iterations for the energy solve). A stagnation stop
+could save that work, but it must not stop solves like those above, which keep
+improving after they enter the floor; it is left undecided.
+
+No claim: the floor estimates the evaluation uncertainty; it is smaller than a
+worst-case componentwise bound, which grows with the `m` entries of a row
+(fs-conduction's steady residual floor in `solve.rs` uses
+`(2m + 2) eps / (1 - (2m + 2) eps)` per row). Acceptance at the floor makes no
+forward-error claim.
+
+Every direct call site propagates `SolverNotConverged` with `?`, and no test
+outside fs-lbm pins its message. For a solve accepted at the floor:
+
+- The energy solve publishes the attained residual in its report; its local
+  heat residual check, where it applies, can still refuse.
+- Free-surface represented enthalpy rechecks the stored enthalpies against its
+  absolute plus relative allowance and passes only within it.
+- Nonlinear tensor conduction rechecks the Newton correction's true linear
+  residual against the same relative tolerance, so it refuses as
+  `nonlinear tensor true linear residual` unless that recheck passes. The
+  adaptive caloric tensor stepper
+  (`tensor_conduction/nonlinear/caloric/adaptive.rs`) rejects a step and
+  retries with a smaller dt on any `SolverNotConverged` from that solve; when
+  the recheck refuses, the step is rejected as before, and only the refusal's
+  label and count differ.
+- Linear tensor conduction tightens its inner Krylov target below its own
+  tolerance after a missed heat check. A later Krylov solve accepted at the
+  floor can then meet that tolerance and return Ok, where before the Krylov
+  refusal ended the solve. Otherwise the solve still refuses, now as
+  `tensor conduction physical heat`.
+- The flow projection publishes the attained residual in its
+  `ProjectionReport`. Electric, SIMPLE momentum and pressure,
+  density, species and momentum transport use the outcome only for its
+  iteration count.
+- Four loops tighten an inner energy-solve tolerance after a failed outer
+  check, and a Krylov refusal at the floor used to end each of them. In the
+  energy conductivity loop (`energy.rs`), a round that leaves its iterate
+  unchanged (no new temperature, or a line search that rejects it) re-solves
+  the same system from the same start; only BiCGStab's restarts, which fire
+  when the recurrence estimate meets the tolerance, depend on the tighter
+  tolerance. That loop now stops in such a round when the inner solve reports
+  a residual above its requested tolerance, which an accepted solve does only
+  at its floor, and refuses with the unchanged endpoint residual. A floor
+  solve whose proposal the line search accepts is used, and so is a seed
+  solve accepted at its floor, so the loop can now converge where the Krylov
+  refusal ended it before. Without the stop,
+  `conjugate::nonlinear_robin_conduction_crosses_table_knots_on_a_graded_slab`
+  (red before and after) spent 12.00 s in tighter re-solves instead of 0.06 s
+  and refused identically (one test, debug test profile). Limited convection
+  (`energy/constant_cp.rs`), transient compact storage (`transient.rs`) and
+  fs-cli's electrothermal source loop re-linearize at the new temperature
+  each round, so they keep their rounds: stopping limited convection the same
+  way turned
+  `temperature_convection::g1_g3_oblique_temperature_convection_refines_and_reverses`
+  and fs-cli `native_convection_admits_limited_heat_without_a_source_caloric_field`
+  back into refusals. Each of their rounds at the floor still spends the full
+  Krylov budget: g1_g3 now passes in 108 s instead of failing in 2.1 s (one
+  test, debug test profile).
+
+Tests: `conjugate::krylov::tests` (a 64-unknown nonsymmetric M-matrix). With a
+1e-30 tolerance and a 200-iteration budget, the solve spends the budget and
+returns Ok with a residual above 1e-30 and within the floor. It agrees with
+the 1e-10 solution to 1e-8 of its largest component. A one-iteration budget
+still refuses an unconverged iterate, and a NaN start still refuses before any
+iteration.
+
+## 3-D Transparent Absorbing Boundaries and Receipts (`sponge3`, bead pexfp.132 / M3.2-W2b)
+
+- `sponge3` adds 3-D polynomial-ramp absorbing/fringe layers (`Sponge3`, `AbsorbingBox3`,
+  `SpongeRamp3::{Quadratic, Cubic}`) on D3Q27 with multiplicative corner blending
+  (`sigma_eff = 1 - prod_k (1 - sigma_k)`), force-consistent physical-frame population
+  blending, failure/cancellation-atomic stepping via `TransparentOpenGrid3` (which admits
+  `YBoundary::Open` ONLY when covered by a validated sponge of width `>= 4` clear of fine
+  slabs; `RefinedGrid3::new` continues to refuse untreated `YBoundary::Open`), zero-spatial-lag
+  post-streaming plane-normal characteristic outlets (`ExactCharacteristicFace3`,
+  `OpenFaceBoundary3`, `CharacteristicOpenGrid3` solving $\rho(1 + u_n) = S_0 + 2 S_+ + F_n/2$
+  with incoming non-equilibrium bounce-back), and declared BLAKE3-bound
+  `BoundaryTransparencyReceipt3` + independent solver-free `verify_transparency_receipt` for
+  downstream `M3.2-W4` / `M3.3-W1` consumption.
+- `refine3` uses 3-point quadratic Lagrange prolongation in `y` and 4-point periodic cubic
+  Lagrange prolongation in `(x, z)` (in delta form preserving uniform states bitwise and
+  parabolic Poiseuille profiles exactly across 1:2 interfaces) paired with Dupuis-Chopard
+  non-equilibrium rescaling and exact 3-D directional collinear reflux.
+- Qualification battery (`tests/transparency3_battery.rs`, wired into `lbm_core_boundaries`):
+  measures reflected-to-incident acoustic pressure amplitude ratio `<= 1.0e-2` (`-40 dB`),
+  non-growing across `8/16/32` points-per-pulse-width resolutions, with live bounce-back
+  wall control `>= 0.9` in identical fixtures, covering coarse->fine and fine->coarse 1:2
+  refinement interfaces (0 deg normal and 45 deg oblique), 3-D sponge/fringe outer
+  boundaries (0 deg and 45 deg at fixed physical sponge length and physical damping rate),
+  zero-spatial-lag 3-D characteristic outlets (`ExactCharacteristicFace3` /
+  `CharacteristicOpenGrid3` at 0 deg for quiescent and throughflow regimes, plus honest
+  O(1/ppw) donor-lag audit on `OpenBoundaryGrid3::CharacteristicOutlet3` and Poinsot-Lele
+  `tan^2(22.5 deg)` oblique disclosure), and Gendre et al. (2017) convected-vortex interface
+  crossing (`<= 1.0e-2` of vortex dynamic pressure scale).
 
 ## Parts
 

@@ -25,6 +25,7 @@ pub mod product_compliance;
 pub mod product_control_variate;
 pub mod product_copula;
 pub mod product_copula_qmc;
+pub mod product_empirical;
 pub mod product_epistemic;
 pub mod product_execution;
 pub mod product_importance;
@@ -41,6 +42,15 @@ pub mod product_qmc;
 pub mod product_sensitivity;
 pub mod product_shapley;
 pub mod seismic;
+/// Certified submodular OED (Minoux CELF + Matrix Determinant Lemma + online OPT bounds).
+pub mod submodular_oed;
+/// Weighted CVaR adjoints, 1-Wasserstein DRO dual, Sinkhorn OT, and POT-GPD tail certificates.
+pub mod tail_risk;
+/// Rare-event structural reliability (FORM/SORM baselines, Au–Beck subset simulation,
+/// multi-mode attribution, PO-24 population gate, and RUL maintenance policy).
+pub mod reliability;
+/// Stochastic runner bridge executing `fs-opt` `Expr::Expectation`/`Cvar`/`Quantile` nodes.
+pub mod opt_stochastic;
 
 pub use fs_robust::{EmpiricalCvarReport, RobustError, cvar, empirical_cvar};
 pub use product_batch::{UqBatchExecution, UqBatchInput, UqBatchReport};
@@ -49,6 +59,7 @@ pub use product_compliance::UqComplianceError;
 pub use product_control_variate::{LinearControlEstimate, LinearControlVariate, UqControlError};
 pub use product_copula::GaussianCopulaExecution;
 pub use product_copula_qmc::GaussianCopulaQmcExecution;
+pub use product_empirical::{EmpiricalMarginal, INVERSE_ECDF_RULE_ID, MAX_EMPIRICAL_SAMPLES};
 pub use product_epistemic::{
     EpistemicCompliance, EpistemicConfig, EpistemicExecution, EpistemicReport, EpistemicStatus,
     EpistemicWitness,
@@ -91,11 +102,30 @@ pub use product_sensitivity::{SobolEffect, SobolEstimate, SobolExecution, SobolR
 pub use product_shapley::{ShapleyEffect, ShapleyEstimate, ShapleyExecution, ShapleyReport};
 
 pub use adaptive::{AdaptiveReport, adaptive_mlmc};
-pub use anytime::{AnytimeEstimate, estimate_probability_anytime};
+pub use anytime::{
+    AnytimeAdvanceOutcome, AnytimeAdvanceStatus, AnytimeEstimate, AnytimeProbabilityState,
+    AnytimeStepError, estimate_probability_anytime,
+};
 pub use chance::{ChanceSolution, NoFeasibleChanceCandidate, chance_constrained_min};
 pub use kl::{CovarianceKind, KlExpansion};
 pub use mlmc::{MlmcReport, mlmc_estimate};
 pub use pce::{PceModel, fit_pce};
+pub use submodular_oed::{
+    BudgetedExperimentConfig, CertifiedExperimentDesignReport, SubmodularOptimalityCertificate,
+    select_experiments_budgeted, select_experiments_certified,
+};
+pub use tail_risk::{
+    GpdTailCertificate, GpdTailDisposition, MAX_SINKHORN_ITERS, MAX_TAIL_RISK_SAMPLES,
+    MIN_GPD_EXCEEDANCES, SinkhornBudget, TailRiskError, TransportPlanCertificate,
+    Wasserstein1dReport, WassersteinDroCertificate, WeightedCvarReport, gpd_tail_certificate,
+    sinkhorn_entropic_ot, wasserstein_1d_exact, wasserstein_dro_cvar, weighted_cvar_with_adjoints,
+    weighted_quantile,
+};
+pub use opt_stochastic::{
+    AdmittedScenarioEnsemble, GradientAvailability, StochasticDescentConfig,
+    StochasticDescentReport, StochasticDescentTermination, StochasticEvalReceipt,
+    StochasticNodeMode, StochasticOptError, StochasticOptRunner, StochasticRunnerBudget,
+};
 pub use seismic::{
     AccelerationUnit, BilinearIdaModel, FragilityPoint, GroundMotionRecord,
     GroundMotionRecordError, GroundMotionSampling, IdaIntensity, KanaiTajimi,

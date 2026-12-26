@@ -24,8 +24,12 @@ use std::collections::BTreeSet;
 
 use fs_blake3::{ContentHash, DomainHasher, hash_domain};
 use fs_exec::Cx;
-use fs_matdb::{ClaimId, ClaimSelection, MaterialCard, PropertyUsageReceipt, QueryPoint,
-    SelectionPolicy, UncertaintyModel};
+use fs_matdb::{
+    ClaimId, ClaimSelection, MaterialCard, PropertyClaim, PropertyUsageReceipt, QueryPoint,
+    SelectionPolicy, UncertaintyModel,
+};
+use fs_qty::QuantitySpec;
+use fs_qty::semantic::{QuantityKind, SemanticType, ValueForm};
 
 use crate::ConductionError;
 use crate::assemble::DofMap;
@@ -86,6 +90,13 @@ pub use pointwise::{
 pub use prepared::PreparedRadiosity;
 pub use equilibrium::EnclosureEquilibriumReport;
 pub use convection::{ConvectiveEnclosureSolution, solve_with_convective_gray_diffuse_enclosure};
+/// Mesh-independent multi-body gray and spectral radiosity over admitted view factors.
+pub mod multibody;
+pub use multibody::{
+    MultiBodyRadiositySolution, MultiBodySpectralRadiositySolution, SpectralBandRadiosityReport,
+    solve_multibody_gray_radiosity, solve_multibody_gray_radiosity_with_tangent,
+    solve_multibody_spectral_radiosity,
+};
 pub mod view_factors;
 pub use ambient::{
     AmbientRadiationConfig, AmbientRadiationPatch, AmbientRadiationPatchReport,
@@ -137,6 +148,50 @@ fn require_temperature(
     }
 }
 
+/// Where a card query puts the surface temperature: the axis and descriptor
+/// of the emissivity claims it can select (the pinned claim, or every claim
+/// of the property). When each of them types exactly one axis as absolute
+/// temperature (or kelvin) and they agree, the query uses that axis and
+/// descriptor. A compiled pack does this, naming the axis `temperature`;
+/// fs-matdb admits only claims whose axis descriptors match the
+/// coordinate's, so the untyped `T` coordinate used before was refused by
+/// every compiled pack (bead tyllb). Otherwise the coordinate is the legacy
+/// untyped [`TEMPERATURE_AXIS`], exactly as before, and fs-matdb judges it.
+fn emissivity_temperature_coordinate(
+    card: &MaterialCard,
+    selection: ClaimSelection,
+) -> (String, Option<QuantitySpec>) {
+    let absolute = QuantitySpec::semantic(SemanticType::new(
+        QuantityKind::AbsoluteTemperature,
+        ValueForm::Static,
+    ));
+    let kelvin = QuantitySpec::dimensional(crate::TEMPERATURE_DIMS);
+    let typed = |claim: &PropertyClaim| -> Vec<(String, QuantitySpec)> {
+        claim
+            .validity
+            .axis_quantities()
+            .iter()
+            .filter(|(_, quantity)| **quantity == absolute || **quantity == kelvin)
+            .map(|(axis, quantity)| (axis.clone(), *quantity))
+            .collect()
+    };
+    let claims: Vec<&PropertyClaim> = match selection {
+        ClaimSelection::Pinned(id) => card.claims().claim(id).into_iter().collect(),
+        ClaimSelection::Policy(_) => card
+            .claims_for(SURFACE_EMISSIVITY_PROPERTY)
+            .into_iter()
+            .map(|(_, claim)| claim)
+            .collect(),
+    };
+    let axes = claims.first().map(|claim| typed(claim)).unwrap_or_default();
+    match axes.as_slice() {
+        [(axis, quantity)] if claims.iter().all(|claim| typed(claim) == axes) => {
+            (axis.clone(), Some(*quantity))
+        }
+        _ => (TEMPERATURE_AXIS.to_owned(), None),
+    }
+}
+
 fn fourth_power(value: f64) -> f64 {
     let square = value * value;
     square * square
@@ -157,7 +212,10 @@ pub struct SurfaceEmissivity {
 impl SurfaceEmissivity {
     /// Resolve emissivity from an immutable as-manufactured material card.
     /// The material-state string, card identity, and exact selection receipt
-    /// travel with every downstream radiation report.
+    /// travel with every downstream radiation report. The temperature goes on
+    /// the one absolute-temperature axis the emissivity claims all declare,
+    /// with its descriptor (a compiled pack's typed `temperature`), and
+    /// otherwise on the legacy untyped `T` axis.
     ///
     /// # Errors
     /// A material-query refusal for missing, ambiguous, or out-of-domain data;
@@ -197,13 +255,18 @@ impl SurfaceEmissivity {
             ));
         }
         require_temperature(surface_name, "emissivity query temperature", temperature_k)?;
-        let point = QueryPoint::new()
-            .with(TEMPERATURE_AXIS, temperature_k)
-            .map_err(|error| ConductionError::MaterialQuery {
-                property: SURFACE_EMISSIVITY_PROPERTY.to_string(),
-                temperature: temperature_k,
-                upstream: error.to_string(),
-            })?;
+        let (axis, quantity) = emissivity_temperature_coordinate(card, selection);
+        let point = match quantity {
+            Some(quantity) => {
+                QueryPoint::new().with_quantity(axis.as_str(), quantity, temperature_k)
+            }
+            None => QueryPoint::new().with(axis.as_str(), temperature_k),
+        }
+        .map_err(|error| ConductionError::MaterialQuery {
+            property: SURFACE_EMISSIVITY_PROPERTY.to_string(),
+            temperature: temperature_k,
+            upstream: error.to_string(),
+        })?;
         let answer = match selection {
             ClaimSelection::Policy(policy) => card.claims().query(SURFACE_EMISSIVITY_PROPERTY, &point, policy),
             ClaimSelection::Pinned(pinned) => card.claims().query_pinned(SURFACE_EMISSIVITY_PROPERTY, &point, pinned),
@@ -237,7 +300,7 @@ impl SurfaceEmissivity {
             value: sample.value,
             uncertainty: sample.uncertainty.clone(),
             temperature_k,
-            temperature_validity_k: answer.evidence.model.validity.bound(TEMPERATURE_AXIS),
+            temperature_validity_k: answer.evidence.model.validity.bound(&axis),
             card_identity: card.content_hash(),
             material_state: card.id().to_string(),
             receipt: answer.receipt,
@@ -310,18 +373,11 @@ impl SurfaceEmissivity {
         Ok(())
     }
 
-    fn half_width(&self) -> Option<(f64, f64)> {
-        match self.uncertainty {
-            UncertaintyModel::Unstated => None,
-            UncertaintyModel::HalfWidth {
-                half_width,
-                confidence,
-            } => Some((half_width, confidence)),
-            UncertaintyModel::RelativeHalfWidth {
-                fraction,
-                confidence,
-            } => Some((fraction * self.value.abs(), confidence)),
-        }
+    /// Half-width of the value, with its confidence where the source gives one.
+    fn half_width(&self) -> Option<(f64, Option<f64>)> {
+        self.uncertainty
+            .half_width_at(self.value)
+            .map(|half_width| (half_width, self.uncertainty.confidence()))
     }
 }
 
@@ -446,10 +502,7 @@ impl LinearizedSurfaceRadiation {
             self.emissivity
                 .half_width()
                 .map_or((None, None), |(half_width, confidence)| {
-                    (
-                        Some(h_rad * half_width / self.emissivity.value),
-                        Some(confidence),
-                    )
+                    (Some(h_rad * half_width / self.emissivity.value), confidence)
                 });
         Ok(LinearizedRadiationPoint {
             boundary: ThermalBc::robin(h_rad, self.ambient_temperature_k)?,
@@ -652,7 +705,8 @@ impl ViewFactorMatrix {
                     return Err(radiation_error(
                         format!("view-factor-{i}-{j}"),
                         format!(
-                            "A_i F_ij = {lhs} and A_j F_ji = {rhs} differ by relative {residual}"
+                            "view-factor reciprocity fails: A_i F_ij = {lhs} and A_j F_ji = {rhs} \
+                             differ by relative {residual}"
                         ),
                         "use an area-consistent reciprocal matrix or retain a larger justified tolerance",
                     ));
@@ -749,6 +803,79 @@ impl ViewFactorMatrix {
         .map_err(|error| {
             radiation_error(
                 "concentric-spheres",
+                format!("closed-form enclosure is not representable: {error}"),
+                "supply radii whose closed-form factors satisfy the admitted reciprocity tolerance",
+            )
+        })
+    }
+
+    /// Closed-form diffuse view factors for two long concentric cylindrical
+    /// surfaces of common axial length (end effects omitted).
+    ///
+    /// The inner convex cylinder sees only the outer cylinder (`F12 = 1`),
+    /// while the outer concave cylinder sees the inner cylinder with the radius
+    /// ratio `F21 = r1 / r2` and itself with `F22 = 1 - r1 / r2`.
+    pub fn concentric_cylinders(
+        inner_radius_m: f64,
+        outer_radius_m: f64,
+        length_m: f64,
+    ) -> Result<Self, ConductionError> {
+        if !(inner_radius_m.is_finite() && inner_radius_m > 0.0) {
+            return Err(radiation_error(
+                "concentric-cylinders",
+                format!("inner radius {inner_radius_m} m must be finite and positive"),
+                "supply a positive finite inner-cylinder radius",
+            ));
+        }
+        if !(outer_radius_m.is_finite() && outer_radius_m > inner_radius_m) {
+            return Err(radiation_error(
+                "concentric-cylinders",
+                format!(
+                    "outer radius {outer_radius_m} m must be finite and exceed inner radius {inner_radius_m} m"
+                ),
+                "supply a finite outer-cylinder radius larger than the inner cylinder",
+            ));
+        }
+        if !(length_m.is_finite() && length_m > 0.0) {
+            return Err(radiation_error(
+                "concentric-cylinders",
+                format!("axial length {length_m} m must be finite and positive"),
+                "supply a positive finite axial length",
+            ));
+        }
+        let surface_scale = 2.0 * core::f64::consts::PI * length_m;
+        let inner_area_m2 = surface_scale * inner_radius_m;
+        let outer_area_m2 = surface_scale * outer_radius_m;
+        if !(inner_area_m2.is_finite()
+            && inner_area_m2 > 0.0
+            && outer_area_m2.is_finite()
+            && outer_area_m2 > 0.0)
+        {
+            return Err(radiation_error(
+                "concentric-cylinders",
+                "cylinder dimensions leave the finite positive surface-area domain",
+                "supply radii and length whose 2 pi r L areas remain finite and positive",
+            ));
+        }
+        let inner_to_outer = inner_radius_m / outer_radius_m;
+        if !(inner_to_outer.is_finite() && inner_to_outer > 0.0 && inner_to_outer < 1.0) {
+            return Err(radiation_error(
+                "concentric-cylinders",
+                "outer-to-inner view factor underflows or saturates the f64 domain",
+                "supply distinct radii whose ratio remains representable inside (0, 1)",
+            ));
+        }
+        Self::admit(
+            vec![inner_area_m2, outer_area_m2],
+            vec![vec![0.0, 1.0], vec![inner_to_outer, 1.0 - inner_to_outer]],
+            ViewFactorEvidence::Analytic {
+                geometry: "concentric-cylinders-v1".to_string(),
+            },
+            ViewFactorTolerance::default(),
+        )
+        .map_err(|error| {
+            radiation_error(
+                "concentric-cylinders",
                 format!("closed-form enclosure is not representable: {error}"),
                 "supply radii whose closed-form factors satisfy the admitted reciprocity tolerance",
             )
@@ -1156,7 +1283,7 @@ impl GrayDiffuseEnclosure {
 // Both the closed-surface model and an open model completed by an explicitly
 // black bath use the SAME radiosity and stable heat equations. Callers admit
 // physical temperatures and retain the material evidence before this kernel.
-fn solve_radiosity_system(
+pub(crate) fn solve_radiosity_system(
     poll: &mut RadiosityPoll<'_>,
     surface_temperatures_k: &[f64],
     emissivity: impl Fn(usize) -> f64,

@@ -291,8 +291,7 @@ pub(super) fn numerical(error: GoalRefinementError3, gate: &CancelGate, expired:
                 EvaluationStop::LinearBudget { .. }
                     | EvaluationStop::TotalBudget { .. }
                     | EvaluationStop::Breakdown {
-                        stage: "sdf3-material-body-load-budget"
-                            | "sdf3-affine-stress-point-budget"
+                        stage: "sdf3-material-body-load-budget" | "sdf3-affine-stress-point-budget"
                     }
             ) | GoalRefinementError3::Background(
                 OctreeError3::LeafBudget | OctreeError3::LevelBudget
@@ -328,7 +327,9 @@ pub(super) fn prepare(
     let prior = source.state.spent;
     let started = Instant::now();
     let poll = || {
-        if gate.is_requested() || prior.wall_s + started.elapsed().as_secs_f64() >= spec.wall_s {
+        if gate.is_requested()
+            || super::super::wall_budget_exhausted(prior.wall_s, started.elapsed(), spec.wall_s)
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -467,7 +468,9 @@ pub(super) fn assess(spec: &Spec, gate: &CancelGate, run: &mut Computation) -> R
     prior.require_remaining(spec)?;
     let started = Instant::now();
     let poll = || {
-        if gate.is_requested() || prior.wall_s + started.elapsed().as_secs_f64() >= spec.wall_s {
+        if gate.is_requested()
+            || super::super::wall_budget_exhausted(prior.wall_s, started.elapsed(), spec.wall_s)
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())

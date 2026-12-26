@@ -10,42 +10,57 @@
 //   {type:'init', sampleRate, port, options?, wasmUrl?}
 //       port     MessagePort adopted by the sink ({type:'connect', port} on the node's port)
 //       options  {boardCoordinates?, courseModeBudget?, maxDynamicModes?, fullScalePa?,
-//                 targetMs?, snapshotHz?, governor?, minRealtime?}   (0/undefined = engine default; targetMs default 18)
+//                 targetMs?, snapshotHz?}   (0/undefined = engine default; targetMs default 18)
 //                boardCoordinates: 0/32 = the embedded board, 1..16 = that many exact low modes,
-//                48/64/96/128 = that board file from ./boards/, 'auto' = the largest board this
-//                device computes `minRealtime` (default 1.4) times faster than real time (boards.js)
+//                48/64/96/128 = that board file from ./boards/, 'auto' = KEYBOARD_BOARD (boards.js).
+//                The detail is what the page asked for, on every computer, and no note is ever
+//                thinned. What this computer decides is how many notes it holds: without an explicit
+//                maxDynamicModes it is measured once, before the first key (boards.js liveLimit), and
+//                reported as `limit`; past it the engine ends the quietest note that is dying away
+//                (stats.forcedRetirements).
 //                substeps: omitted/1 = original clock, 2/4 = explicit mechanical oversampling.
-//                The governor never changes this clock; timing probes use the same selection.
 //   {type:'cmd', name, args?, id?}
 //       noteOn(midi, speedMS)   post-escapement hammer velocity in m/s, (0, 8]
-//       noteOff(midi)
+//       pressKey(midi, digit, effort)   independent finger, controller effort (0, 4.5]
+//       noteOff(midi, releaseVelocity?)  optional MIDI 1..127, 0 means unspecified
 //       silentKeyDown(midi)     hold a key down without a strike: its strings ring along
 //       sustain(value)          pedal travel 0..1
 //       sostenuto(on)           latch the dampers of the keys held now (and all, with sustain fully down)
 //       unaCorda(on)            strikes from now on miss the last string of each course
 //       allNotesOff()           every key and all three pedals up
 //       setQuality({courseModeBudget?, partialBandHz?, maxDynamicModes?})
-//       setTargetMs(ms) | setSnapshotHz(hz) | setGovernor(bool)
+//       setTargetMs(ms) | setSnapshotHz(hz)
 //       partials(midi)          -> {type:'reply', id, name, value: Float64Array}
 //       bench({keys?, seconds?, speedMS?, sustain?})  offline speed test on a
 //                               SEPARATE engine instance -> {type:'bench', id, results}
 //       dispose()
 // Worker -> main thread
-//   {type:'ready', info, board:{xy, shapes, modeHz}, keyGeometry, initMs}
+//   {type:'ready', info, board:{xy, shapes, modeHz}, keyGeometry, initMs, limit?}
+//       limit        {modes, notes, idle, perNote, short}: the string modes and about how many notes this
+//                    computer holds, the share of real time the silent piano and each note cost, and
+//                    whether even the least allowed (about two notes) is more than fits
 //       keyGeometry  Float64Array, per key: midi, length_m, strike_fraction, unison, f1_hz
 //   {type:'snapshot', data:Float32Array, renderedFrames, aheadMs}   (layout: see parseSnapshot in client.js)
 //   {type:'stats', realtimeFactor, load, worstChunkMs, queuedMs, targetMs, underruns, underrunFrames,
 //    voices, dynamicModes, dynamicStrings, peakPa, clippedSamples, forcedRetirements, retirements,
-//    contactFailures, refusedNoteOns, stretchOutOfDomain, rebuilds, renderedFrames, playedFrames, quality, governorSteps}
+//    contactFailures, refusedNoteOns, stretchOutOfDomain, rebuilds, renderedFrames, playedFrames, quality}
 //   {type:'reply', id, name, value} | {type:'bench', id, results}
 //   {type:'error', code:'refused'|'engine'|'worker_error', message, id?, command?}
 import init, { PianoEngine } from './engine.js';
-import { chooseBoard, fetchBoard } from './boards.js';
-import { createPianoEngine } from './engine-factory.js';
+import { KEYBOARD_BOARD, fetchBoard, liveLimit } from './boards.js';
+import { createPianoEngine, suppliedBoard } from './engine-factory.js';
 
 const CHUNK = 128;
 
 let engine = null;
+let touch;
+// Separate current contacts from the one attack on the inspection
+// slider. Re-striking an occupied key replaces its previous contact.
+const fingers = new Map();
+function forget(key) {
+  fingers.delete(key);
+  if (touch?.midi === key) touch = undefined;
+}
 let sinkPort = null;
 let sampleRate = 48000;
 let info = null;
@@ -63,13 +78,9 @@ let worstChunkMs = 0;
 let engineOptions = null;
 let boardBytes = null; // a fetched board file (null = the embedded board)
 
-// Quality the user asked for, and what the load governor currently grants.
-let asked = { courseModeBudget: 0, partialBandHz: 0, maxDynamicModes: 0 };
-let granted = { courseModeBudget: 0, partialBandHz: 0, maxDynamicModes: 0 };
-let governor = true;
-let governorSteps = 0;
+// Limits for the keys struck from now on. Only the page's own request changes them.
+let quality = { courseModeBudget: 0, partialBandHz: 0, maxDynamicModes: 0 };
 let loadAverage = 0;
-let lastGovernorAt = 0;
 
 const post = (message, transfer) => self.postMessage(message, transfer ?? []);
 // Error codes: 'refused' (a command the engine declined), 'engine' (a refusal
@@ -85,43 +96,26 @@ function estimateQueue(now) {
   return Math.max(0, level.queuedFrames + inFlight - consumed);
 }
 
+function renderBlock(frames) {
+  if (info.outputChannels !== 2) return [engine.render(frames)];
+  const block = engine.renderPair(frames);
+  if (block.length !== 2 * frames) throw new Error('incomplete pressure pair');
+  return [block.subarray(0, frames), block.subarray(frames)];
+}
+
 function renderChunk() {
   const t0 = performance.now();
-  const samples = engine.render(CHUNK);
+  const channels = renderBlock(CHUNK);
   const elapsed = performance.now() - t0;
   const chunkMs = (CHUNK * 1000) / sampleRate;
   windowWallMs += elapsed;
   windowAudioMs += chunkMs;
   if (elapsed > worstChunkMs) worstChunkMs = elapsed;
   loadAverage += 0.02 * (elapsed / chunkMs - loadAverage);
-  sinkPort.postMessage({ type: 'audio', channels: [samples] }, [samples.buffer]);
+  // The planes share one backing buffer. Transfer it exactly once.
+  sinkPort.postMessage({ type: 'audio', channels }, [channels[0].buffer]);
   sentTotal += CHUNK;
   rendered += CHUNK;
-}
-
-// Load governor: when the smoothed render time exceeds 80 % of real time the
-// DYNAMIC MODE BUDGET for subsequently struck keys is lowered (reported in
-// stats.quality); it recovers below 45 %. It never touches the audio signal.
-function govern(now) {
-  if (!governor || now - lastGovernorAt < 400) return;
-  lastGovernorAt = now;
-  const floorModes = Math.min(400, asked.maxDynamicModes);
-  let next;
-  if (loadAverage > 0.8 && granted.maxDynamicModes > floorModes) {
-    next = { ...granted,
-      maxDynamicModes: Math.max(floorModes, Math.floor(granted.maxDynamicModes * 0.8)),
-      courseModeBudget: Math.max(Math.min(60, asked.courseModeBudget), Math.floor(granted.courseModeBudget * 0.85)),
-    };
-  } else if (loadAverage < 0.45 && (granted.maxDynamicModes < asked.maxDynamicModes || granted.courseModeBudget < asked.courseModeBudget)) {
-    next = { ...granted,
-      maxDynamicModes: Math.min(asked.maxDynamicModes, Math.ceil(granted.maxDynamicModes * 1.1)),
-      courseModeBudget: Math.min(asked.courseModeBudget, Math.ceil(granted.courseModeBudget * 1.08)),
-    };
-  }
-  if (next && engine.setQuality(next.courseModeBudget, next.partialBandHz, next.maxDynamicModes)) {
-    granted = next;
-    if (loadAverage > 0.8) governorSteps += 1;
-  }
 }
 
 function pump() {
@@ -140,7 +134,6 @@ function pump() {
   now = performance.now();
   const error = engine.lastError();
   if (error) post({ type: 'error', code: 'engine', message: error });
-  govern(now);
   // Drawing is deferrable when rendering is close to the audio deadline.
   // Bound load-related deferral to 250 ms; do not change audio quality,
   // event delivery, queue targets, or underrun accounting.
@@ -148,7 +141,38 @@ function pump() {
       && (loadAverage < 0.8 || now - lastSnapshotAt >= 250)) {
     lastSnapshotAt = now;
     const data = engine.snapshot();
-    post({ type: 'snapshot', data, renderedFrames: rendered, aheadMs: (estimateQueue(now) * 1000) / sampleRate }, [data.buffer]);
+    const guides = info.damperGuide ? engine.damperHeights() : undefined;
+    const dips = info.damperGuide ? engine.keyDips() : undefined;
+    const transfer = guides ? [data.buffer, guides.buffer, dips.buffer] : [data.buffer];
+    const contacts = [];
+    if (info.touchProbe) {
+      for (const [midi, press] of fingers) {
+        const contact = engine.fingerContact(midi);
+        // The mechanical owner retains the final resting state for
+        // pickup. Once unloaded, a lifted finger no longer occupies a
+        // place in this chord, even with the damper pedal held down.
+        if (press.released && !(contact[4] > 0)) {
+          fingers.delete(midi);
+          continue;
+        }
+        if (contact.length) {
+          contacts.push({ ...press, contact });
+          transfer.push(contact.buffer);
+        } else {
+          fingers.delete(midi);
+        }
+        if (touch?.midi === midi) touch.contact = contact;
+      }
+    }
+    if (touch?.attack) transfer.push(touch.attack.buffer);
+    post({ type: 'snapshot', data, guides, dips, touch, contacts, renderedFrames: rendered, aheadMs: (estimateQueue(now) * 1000) / sampleRate },
+      transfer);
+    // These buffers have moved to the reader. Only the next press
+    // carries a new pre-escapement trajectory, even on the same key.
+    if (touch) {
+      delete touch.attack;
+      delete touch.contact;
+    }
   }
   if (now - lastStatsAt >= 250) {
     lastStatsAt = now;
@@ -176,8 +200,7 @@ function pump() {
       stretchOutOfDomain: s[12] ?? 0,
       renderedFrames: rendered,
       playedFrames: level.playedFrames,
-      quality: { ...granted },
-      governorSteps,
+      quality: { ...quality },
     });
     windowWallMs = 0;
     windowAudioMs = 0;
@@ -216,7 +239,7 @@ function bench(args) {
     const t0 = performance.now();
     for (let c = 0; c < chunks; c++) {
       const tc = performance.now();
-      const out = probe.render(CHUNK);
+      const out = info.outputChannels === 2 ? probe.renderPair(CHUNK) : probe.render(CHUNK);
       worst = Math.max(worst, performance.now() - tc);
       for (let i = 0; i < out.length; i++) { const a = Math.abs(out[i]); if (a > peak) peak = a; }
     }
@@ -245,15 +268,85 @@ function command(message) {
   if (!engine) { fail('engine is not initialised', { id, command: name }); return; }
   switch (name) {
     case 'noteOn': {
-      if (!engine.noteOn(Number(args[0]), Number(args[1]))) fail(`noteOn(${args[0]}, ${args[1]}) refused: key must be 21..108 and hammer velocity in (0, 8] m/s`, { id, command: name, code: 'refused' });
+      const key = Number(args[0]);
+      if (!Number.isInteger(key) || key < 21 || key > 108 || !engine.noteOn(key, Number(args[1]))) fail(`noteOn(${args[0]}, ${args[1]}) refused: key must be 21..108 and hammer velocity in (0, 8] m/s`, { id, command: name, code: 'refused' });
+      else forget(key);
       break;
     }
-    case 'noteOff': engine.noteOff(Number(args[0])); break;
-    case 'silentKeyDown': if (!engine.silentKeyDown(Number(args[0]))) fail(`silentKeyDown(${args[0]}) refused: key must be 21..108`, { id, command: name, code: 'refused' }); break;
-    case 'sustain': if (!engine.sustain(Number(args[0]))) fail('sustain must lie in [0,1]', { id, command: name, code: 'refused' }); break;
+    case 'pressKey': {
+      if (!info.fingerAction) {
+        fail('this engine accepts direct strikes only', { id, command: name, code: 'refused' });
+        break;
+      }
+      const [midi, digit, effort] = args.map(Number);
+      if (!Number.isInteger(midi) || midi < 21 || midi > 108 ||
+          !Number.isInteger(digit) || digit < 1 || digit > 5 || !(effort > 0 && effort <= 4.5)) {
+        fail('pressKey requires key 21..108, finger 1..5 and effort (0, 4.5]', { id, command: name, code: 'refused' });
+        break;
+      }
+      const kind = args[3] ?? 0;
+      if (![0, 1, 2].includes(kind) || (kind !== 0 && !info.articulation)) {
+        fail('unsupported fingertip approach', { id, command: name, code: 'refused' });
+        break;
+      }
+      const result = info.articulation
+        ? engine.articulate(midi, digit, effort, kind)
+        : engine.pressKey(midi, digit, effort);
+      if (!result.length) {
+        fail('finger or action could not complete this press', { id, command: name, code: 'refused' });
+        break;
+      }
+      const [hammerMS, elapsedS, motorMS, normalN, flexorN, extensorN, compressionM, depthM] = result;
+      touch = { midi, digit, effort, hammerMS, elapsedS, motorMS, normalN, flexorN, extensorN, compressionM, depthM };
+      if (info.touchProbe) {
+        fingers.delete(midi);
+        fingers.set(midi, { ...touch });
+      }
+      if (snapshotIntervalMs > 0 && typeof engine.fingerAttack === 'function') {
+        touch.attack = engine.fingerAttack(midi);
+      }
+      if (info.articulation) {
+        touch.articulation = ['natural', 'legato', 'detached'][kind];
+        touch.approachMS = result[8];
+      }
+      break;
+    }
+    case 'noteOff': {
+      const key = Number(args[0]);
+      const velocity = Number(args[1] ?? 0);
+      if (!Number.isInteger(key) || key < 21 || key > 108 || !Number.isFinite(velocity) || velocity < 0 || velocity > 127) {
+        fail('noteOff requires key 21..108 and release velocity 0..127', { id, command: name, code: 'refused' });
+        break;
+      }
+      if (!info.damperGuide) {
+        engine.noteOff(key);
+        break;
+      }
+      // The reference finger/lever solve takes 35.5 ms to return from
+      // bottom to pickup (median of 4,848 strokes). The uncalibrated
+      // controller spans half to twice this speed. Note-on zero and
+      // controllers without release sensing use the central speed.
+      const speed = info.damperGuide.strokeM / .0355 * 2 ** (((velocity || 64) - 64) / 63);
+      if (!engine.releaseKey(key, speed)) fail('key return refused', { id, command: name, code: 'refused' });
+      else if (fingers.has(key)) fingers.get(key).released = true;
+      break;
+    }
+    case 'silentKeyDown': {
+      const key = Number(args[0]);
+      if (!engine.silentKeyDown(key)) fail(`silentKeyDown(${args[0]}) refused: key must be 21..108`, { id, command: name, code: 'refused' });
+      else forget(key);
+      break;
+    }
+    case 'sustain': {
+      const depth = Number(args[0]);
+      // The first sixth of physical pedal travel takes up lost motion.
+      if (!(depth >= 0 && depth <= 1) || !engine.sustain(info.damperGuide ? Math.max(0, (6 * depth - 1) / 5) : depth))
+        fail('sustain must lie in [0,1]', { id, command: name, code: 'refused' });
+      break;
+    }
     case 'sostenuto': if (!engine.sostenuto(Boolean(args[0]))) fail('sostenuto refused', { id, command: name, code: 'refused' }); break;
     case 'unaCorda': if (!engine.unaCorda(Boolean(args[0]))) fail('una corda refused', { id, command: name, code: 'refused' }); break;
-    case 'allNotesOff': engine.allNotesOff(); break;
+    case 'allNotesOff': engine.allNotesOff(); fingers.clear(); touch = undefined; break;
     case 'setQuality': {
       const q = args[0] ?? {};
       if (typeof q !== 'object' || Array.isArray(q)) {
@@ -261,12 +354,12 @@ function command(message) {
         return;
       }
       const next = {
-        courseModeBudget: q.courseModeBudget === undefined ? asked.courseModeBudget : Number(q.courseModeBudget),
-        partialBandHz: q.partialBandHz === undefined ? asked.partialBandHz : Number(q.partialBandHz),
-        maxDynamicModes: q.maxDynamicModes === undefined ? asked.maxDynamicModes : Number(q.maxDynamicModes),
+        courseModeBudget: q.courseModeBudget === undefined ? quality.courseModeBudget : Number(q.courseModeBudget),
+        partialBandHz: q.partialBandHz === undefined ? quality.partialBandHz : Number(q.partialBandHz),
+        maxDynamicModes: q.maxDynamicModes === undefined ? quality.maxDynamicModes : Number(q.maxDynamicModes),
       };
       // Validate integer budgets before wasm-bindgen can truncate or wrap them
-      // to u32. A refusal must preserve both the engine and governor's state.
+      // to u32. A refusal must preserve the limits in force.
       const validBudget = (value) => Number.isInteger(value) && value > 0 && value <= 0xffffffff;
       if (!validBudget(next.courseModeBudget) || !validBudget(next.maxDynamicModes)
           || !Number.isFinite(next.partialBandHz) || next.partialBandHz <= 0
@@ -274,8 +367,7 @@ function command(message) {
         fail('invalid quality limits', { id, command: name, code: 'refused' });
         return;
       }
-      asked = next;
-      granted = { ...next };
+      quality = next;
       break;
     }
     case 'setTargetMs': {
@@ -288,7 +380,6 @@ function command(message) {
       snapshotIntervalMs = hz > 0 ? 1000 / Math.min(hz, 120) : 0;
       break;
     }
-    case 'setGovernor': governor = Boolean(args[0]); break;
     case 'partials': {
       const value = engine.partialsHz(Number(args[0]));
       post({ type: 'reply', id, name, value }, [value.buffer]);
@@ -320,25 +411,60 @@ async function start(message) {
   const t0 = performance.now();
   sampleRate = Number(message.sampleRate) || 48000;
   engineOptions = message.options || {};
+  if (engineOptions.receiversM && engineOptions.allowEmbeddedFallback === true &&
+      typeof PianoEngine.spaced !== 'function') {
+    const { receiversM, publishedFelt, scaleCsv, ...original } = engineOptions;
+    engineOptions = original;
+  }
   if (engineOptions.targetMs >= 5) targetFrames = Math.round((engineOptions.targetMs * sampleRate) / 1000);
   else targetFrames = Math.round(0.018 * sampleRate);
   if (engineOptions.snapshotHz !== undefined) snapshotIntervalMs = engineOptions.snapshotHz > 0 ? 1000 / engineOptions.snapshotHz : 0;
-  if (engineOptions.governor !== undefined) governor = Boolean(engineOptions.governor);
   await init(message.wasmUrl ? { module_or_path: message.wasmUrl } : undefined);
-  let chosen = null; // the pick's copy from before its timing, in a new engine's state (see chooseBoard)
+  boardBytes = suppliedBoard(engineOptions);
+  if (engineOptions.fieldBytes !== undefined) {
+    // A sign flip of a mode leaves its frequency unchanged but would
+    // reverse its pressure. Bind the full signed surface, including
+    // for timing probes and resets.
+    const field = engineOptions.fieldBytes;
+    if (!boardBytes || !(field instanceof ArrayBuffer) || field.byteLength < 48)
+      throw new TypeError('a live field requires its explicit board');
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', boardBytes));
+    const expected = new Uint8Array(field, 16, 32);
+    if (!digest.every((v, i) => v === expected[i]))
+      throw new Error('live field and soundboard disagree');
+  }
   if (engineOptions.boardCoordinates === 'auto') {
-    const pick = await chooseBoard({ make: (bytes) => makeEngine({ ...engineOptions, boardCoordinates: 0 }, bytes),
-      target: Number(engineOptions.minRealtime) || 1.4 });
-    chosen = pick.engine;
-    boardBytes = pick.bytes;
-  } else if (Number(engineOptions.boardCoordinates) > 32) {
+    if (engineOptions.silentBankHz !== undefined) throw new RangeError('explicit silentBankHz needs the embedded board');
+    engineOptions = { ...engineOptions, boardCoordinates: KEYBOARD_BOARD };
+  }
+  if (!boardBytes && Number(engineOptions.boardCoordinates) > 32) {
     boardBytes = await fetchBoard(Number(engineOptions.boardCoordinates));
   }
-  // the same options and board as the copy (an older wasm without copy() builds it again)
-  engine = chosen ?? makeEngine(engineOptions);
+  engine = makeEngine(engineOptions);
   info = JSON.parse(engine.info());
-  asked = { courseModeBudget: info.courseModeBudget, partialBandHz: info.partialBandHz, maxDynamicModes: info.maxDynamicModes };
-  granted = { ...asked };
+  // A still-open studio can load a separately cached engine. Offer only
+  // the gestures that this particular binary can solve.
+  info.fingerAction = typeof engine.pressKey === 'function';
+  info.articulation = info.fingerAction && typeof engine.articulate === 'function';
+  info.touchProbe = info.fingerAction && typeof engine.fingerAttack === 'function'
+    && typeof engine.fingerContact === 'function';
+  quality = { courseModeBudget: info.courseModeBudget, partialBandHz: info.partialBandHz, maxDynamicModes: info.maxDynamicModes };
+  let limit;
+  if (!engineOptions.maxDynamicModes && typeof engine.copy === 'function') {
+    // Reserve the requested simultaneous strikes at the declared detail
+    // of each key. The budget for decaying voices may vary, but a faster
+    // CPU must not give the same strike a different partial spectrum.
+    const reserve = engineOptions.reserveVoices;
+    if (reserve !== undefined && (!Number.isInteger(reserve) || reserve < 1 || reserve > info.maxSoundingKeys
+        || reserve * quality.courseModeBudget > quality.maxDynamicModes))
+      throw new RangeError('reserveVoices must fit both the sounding key and mode budgets');
+    limit = liveLimit(engine, sampleRate, reserve === undefined ? undefined : {
+      least: reserve * quality.courseModeBudget, share: 0.68,
+    });
+    if (!engine.setQuality(quality.courseModeBudget, quality.partialBandHz, limit.modes)) throw new Error('the note limit was refused');
+    quality.maxDynamicModes = limit.modes;
+    Object.assign(info, quality);
+  }
   const xy = engine.boardSurfaceXY();
   const shapes = engine.boardSurfaceShapes();
   const modeHz = engine.boardModeHz();
@@ -348,14 +474,14 @@ async function start(message) {
     sinkPort.onmessage = onSinkMessage;
     if (sinkPort.start) sinkPort.start();
   }
-  post({ type: 'ready', info, board: { xy, shapes, modeHz }, keyGeometry, initMs: performance.now() - t0 },
+  post({ type: 'ready', info, board: { xy, shapes, modeHz }, keyGeometry, initMs: performance.now() - t0, limit },
     [xy.buffer, shapes.buffer, modeHz.buffer, keyGeometry.buffer]);
   // Prime the FIFO with one buffer of the whole target (silence computed by
   // the engine itself), so playback never starts on an empty queue.
   if (sinkPort) {
     const prime = Math.min(8192, Math.ceil(targetFrames / CHUNK) * CHUNK);
-    const samples = engine.render(prime);
-    sinkPort.postMessage({ type: 'audio', channels: [samples] }, [samples.buffer]);
+    const channels = renderBlock(prime);
+    sinkPort.postMessage({ type: 'audio', channels }, [channels[0].buffer]);
     sentTotal += prime;
     rendered += prime;
   }

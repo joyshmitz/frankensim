@@ -21,6 +21,7 @@
 //! Dimensions must be multiples of 4 (asserted): the fixture scales in
 //! WS1 are, and padding is a later concern, not silent slop.
 
+mod aa_duct;
 mod boundary;
 mod coupled;
 mod fma;
@@ -30,6 +31,8 @@ pub mod sparse;
 
 pub(crate) use fma::collision_kernel3;
 pub(crate) use coupled::BulkRelaxation3;
+
+pub use aa_duct::AaDuct;
 
 pub use boundary::{
     BoundaryDynamicSgsConfig3, BoundaryDynamicSgsError3, BoundaryDynamicSgsReport3,
@@ -70,7 +73,9 @@ pub use coupled::{
 };
 pub(crate) use coupled::{force_corrected_shear_rate3, force_corrected_stress3};
 pub use simd::{
-    D3q19BgkSimdTier, D3q19StreamSimdTier, d3q19_bgk_simd_tier, d3q19_stream_simd_tier,
+    D3q19BgkSimdTier, D3q19GeneralBgkSimdTier, D3q19MomentSimdTier, D3q19StreamSimdTier,
+    D3q19TrtSimdTier, d3q19_bgk_simd_tier, d3q19_general_bgk_simd_tier, d3q19_moment_simd_tier,
+    d3q19_stream_simd_tier, d3q19_trt_simd_tier,
 };
 
 /// Bit-semantics version of the D3Q19 surface (golden-couplings.json):

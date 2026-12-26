@@ -65,7 +65,8 @@ pub const Z5A_TIP_CONTACT_M: f64 = 0.400;
 pub const SHOULDER_STATION_M: f64 = 0.33;
 /// The shaft contact's Hunt-Crossley loss [s/m]: the card route's declared stick loss
 /// (`kit::DECLARED_STICK_LOSS_S_M`, 88cccbb78's estimate, ruling 7486), not a card property.
-pub const SHAFT_CONTACT_LOSS_S_M: f64 = crate::kit::DECLARED_STICK_LOSS_S_M;
+pub static SHAFT_CONTACT_LOSS_S_M: std::sync::LazyLock<f64> =
+    std::sync::LazyLock::new(|| *crate::kit::DECLARED_STICK_LOSS_S_M);
 /// The side-hardness test's ball [m]: "the load required to embed a 11.28-mm (0.444-in.) ball to
 /// one-half its diameter" (FPL-GTR-282 chapter 5, Hardness). Embedded to half its diameter, its
 /// projected area is that of its own diameter.
@@ -170,6 +171,9 @@ pub fn across_grain_compliances(
 pub struct ShaftStrike {
     /// Contact-effective mass [kg].
     pub mass_kg: f64,
+    /// The wood's density [kg/m^3] and its modulus along the grain [Pa].
+    pub density: f64,
+    pub young_along: f64,
     /// The elastic contact law, `Law::Power` with the elastic K and `SHAFT_CONTACT_LOSS_S_M`.
     pub law: Law,
     /// The wood's crush across the grain, on that law's Hertz area.
@@ -277,14 +281,15 @@ impl ShaftStrike {
                 wood.card_identity()
             ),
             format!(
-                "stick contact: Hertz of crossed cylinders, the shaft (radius {:.2} mm) across the edge (rounding {:.3} mm); the wood across the grain from E_L and the card's E_T/E_L, G_LT/E_L, nu_LT, nu_P (Barber eqs 9-10 with the Delafargue-Ulm cos 2 phi): {:.3} GPa round the shaft and {:.3} GPa along it, on {:.1} GPa; K {:.4e} N/m^1.5, contact b/a {:.3}; Hunt-Crossley {SHAFT_CONTACT_LOSS_S_M} s/m, the card route's declared stick loss (88cccbb78, ruling 7486), not a card property",
+                "stick contact: Hertz of crossed cylinders, the shaft (radius {:.2} mm) across the edge (rounding {:.3} mm); the wood across the grain from E_L and the card's E_T/E_L, G_LT/E_L, nu_LT, nu_P (Barber eqs 9-10 with the Delafargue-Ulm cos 2 phi): {:.3} GPa round the shaft and {:.3} GPa along it, on {:.1} GPa; K {:.4e} N/m^1.5, contact b/a {:.3}; Hunt-Crossley {} s/m, the card route's declared stick loss (88cccbb78, ruling 7486), not a card property",
                 radius * 1e3,
                 edge_radius_m * 1e3,
                 modulus(plane),
                 modulus(grain),
                 modulus(target),
                 contact.k(),
-                contact.aspect()
+                contact.aspect(),
+                *SHAFT_CONTACT_LOSS_S_M,
             ),
             format!(
                 "stick crush across the grain (Thornton 1997 in mean-pressure form): Hertz until the mean pressure reaches {:.1} MPa, the card's side hardness {hardness:.0} N over the projected area of the {:.2} mm hardness ball, from an approach of {:.2} um ({:.2} N); deeper, that mean pressure on the Hertz area ({:.4e} m^2 per m of approach), half the edge's truncation of the shaft; unloading along Hertz from a permanent set. The card's compression perpendicular to the grain, {:.1} MPa at the proportional limit, is not used",
@@ -299,10 +304,12 @@ impl ShaftStrike {
         ];
         Ok(Self {
             mass_kg,
+            density: rho,
+            young_along: e_l,
             law: Law::Power {
                 k: contact.k(),
                 alpha: 1.5,
-                mu: SHAFT_CONTACT_LOSS_S_M,
+                mu: *SHAFT_CONTACT_LOSS_S_M,
             },
             crush,
             contact,
@@ -338,7 +345,7 @@ mod tests {
         // fs-couple printed 0.00724314 kg at 800 kg/m^3 (8 decimals).
         let v = effective_volume_m3(&Z5A_PROFILE, Z5A_GRIP_M, Z5A_TIP_CONTACT_M).unwrap();
         assert!(
-            (800.0 * v - crate::kit::STICK_TIP_KG).abs() < 5e-9,
+            (800.0 * v - *crate::kit::STICK_TIP_KG).abs() < 5e-9,
             "{}",
             800.0 * v
         );

@@ -1,5 +1,25 @@
 # CONTRACT: fs-conduction
 
+## Canonical scalar diffusion operator on P1 tetrahedral FEM (`diffusion`)
+
+`fs_conduction::diffusion` implements the P1 tetrahedral finite-element
+discretisation of `fs_thermal::diffusion::ScalarDiffusionOperator` across
+heat, moisture, species and charge (bead `frankensim-rc-1109-root-3gc12.7.3`).
+Boundary, source and unit semantics are defined once in
+`crates/fs-thermal/CONTRACT.md` ("Canonical scalar diffusion operator and
+finite-cell discretisation") and applied verbatim here: outward normal flux
+`(-K grad u) . n = q_n` maps directly to `ThermalBc::Neumann`, `Robin` and
+exterior `Contact` map to `ThermalBc::Robin` (or `adiabatic` at zero
+coefficient). The steady solver admits constant scalar and tensor laws, tabulated
+isotropic laws, and a fixed SPD tensor scaled by a positive piecewise-linear
+law. The latter integrates the scalar coefficient and its nodal derivatives
+over each P1 tetrahedron before applying the full tensor. The linear theta
+transient requires conductivity independent of potential. Both use the Kuhn
+tetrahedral box mesh of `CartesianGrid`. Nonlinear surface radiation, linear
+volumetric feedback, tabulated storage, and
+cell-pair interior contacts are explicitly refused by this box adapter in favor
+of their dedicated owners.
+
 ## Centered physical heat in spatial enthalpy transport
 
 Every original assembled system retains a temperature reference and the source,
@@ -1117,11 +1137,18 @@ energy tolerances. The returned contact receipts therefore describe the exact
 published temperature field; no outer Picard replacement solve is hidden.
 A Newton run whose final line search is rejected skips the solver's numerical
 residual gate only when the smallest trial, which the line search evaluates
-last, equals the field bit for bit. The Newton step then moves no free
-temperature, and a numerical target below the residual's rounding floor cannot
-be met at that field. That field still meets the step's energy gate and the
-fresh contact audit above, and its report keeps `residual_j` above
-`threshold_j`. Every other stall refuses.
+last, equals the field bit for bit, or when the residual is within the rounding
+limit of the stored temperatures: per free row with `m` capacity entries,
+`EPSILON * sum_j |C_ij*T_j| + gamma_(m+3) * sum_j |C_ij*(T_j-T_old,j)|` plus `dt`
+times the heat row's own limit
+`EPSILON * sum_j |A_ij*T_j| + gamma_(k+3) * (|b'_i| + sum_j |A_ij*(T_j-T_ref)|)`
+for its `k` entries (`b'` is the load relative to the reference `T_ref`), in the
+Euclidean norm. A numerical target below that limit cannot be met at that field.
+That field still meets the step's energy gate and the fresh contact audit above,
+whose own residual target is unchanged, and its report keeps `residual_j` above
+`threshold_j`. `EndpointEvaluation` reports both `residual_norm_j` and
+`residual_rounding_j`. Every other stall refuses. `advance_nonlinear` and
+`advance_nonlinear_prescribed` use the same limit.
 Geometry, pressure, contact area and all nonthermal source coordinates remain
 fixed. This is backward Euler with constant prepared heat capacity; variable
 caloric storage and latent heat remain owned by the primary-enthalpy path.
@@ -2794,7 +2821,7 @@ constant law at an admitted old temperature does not admit arbitrary heating.
 | `SurfaceComponentPower` / `SurfacePowerMap` | dissipation bound to boundary-face SLOTS; `bind_boundary` attaches a separate uniform Neumann row `-P/A` to each physical footprint, preserving each heater's own power even at shared vertices. `neumann_flux` admits one nodal field only when shared vertices require the same flux; use `region_selector(mesh)` for its exact covered face set |
 | `SurfacePowerAudit` / `SurfacePowerAuditRow` | the surface balance integrates each component's actual face flux; `face_area_m2` and the normalization accessor `lumped_area_m2` both refer to that component's own geometric area, never a neighbouring footprint's area |
 | `PowerAudit` / `PowerAuditRow` | the retained three-number balance — declared total, component sum, delivered total — with a per-component table of bound volume, applied density, and delivered watts. `total_half_width_w()` sums stated bands conservatively and returns `None` if any component is `Unstated` |
-| `SurfaceEmissivity` | one dimensionless hemispherical-total emissivity selected from an `fs-matdb` material card; retains material state, card identity, exact property-use receipt, selected claim's optional closed temperature-validity interval, and the source uncertainty statement |
+| `SurfaceEmissivity` | one dimensionless hemispherical-total emissivity selected from an `fs-matdb` material card; retains material state, card identity, exact property-use receipt, selected claim's optional closed temperature-validity interval, and the source uncertainty statement. `from_card`/`from_card_pinned` put the temperature on the one axis that every selectable emissivity claim types as absolute temperature (or kelvin), with that descriptor; a compiled pack's typed `temperature` axis is queried this way (bead tyllb: the untyped `T` coordinate was refused by every compiled pack). Otherwise, for a legacy card or claims that disagree, the coordinate stays the untyped `T` it always was |
 | `LinearizedSurfaceRadiation` / `LinearizedRadiationPoint` | a declared `4 ε σ T_mean³` Robin coefficient with a caller-chosen departure budget, enforced emissivity-card validity, full `T⁴` comparison, measured point discrepancy, and first-order emissivity-width propagation |
 | `ViewFactorMatrix` / `ViewFactorEvidence` | an admitted closed-enclosure matrix whose row sums, area-weighted reciprocity, tolerances, evidence tag, and content identity are checked and retained; `concentric_spheres` supplies one closed-form two-surface geometry |
 | `DiffuseViewFactorConfig` / `DiffuseViewFactorEstimate` | bounded mesh visibility sampling in `radiation::view_factors`; raw loss-aware factors and empirical replicate errors |
@@ -2951,6 +2978,9 @@ The method shares the existing linear-goal defect-correction loop, its one
 primal iteration budget, bounded check cadence, best-field retention and
 post-observer cancellation gate. It returns `LinearMaximumSolve`, with an
 explicit missing-bound, exhausted-budget or no-progress outcome when needed.
+An inner iterate outside the material's sampled temperature span cannot be
+checked; like a non-finite iterate it ends that attempt as a broken trial, and
+the best checked field survives instead of the whole solve being refused.
 No dual or stability solve is repeated during correction. This is a
 stored-system goal solve, not a continuum accuracy or energy-balance claim;
 the returned field is not a `ConductionSolution`. The existing
@@ -6257,8 +6287,8 @@ runtime regressions were not executed in this session.
 
 `component::ConductionBody` (feature `component`, off by default) puts one
 `BackwardEuler` owner, with its mesh, conductivity and boundary partition,
-behind the fs-ports Component contract. Each boundary region named as a port is
-one heat port (`FlowIn`), of the kind its `PatchPort` states.
+behind the fs-ports Component contract. Each declared `PatchPort` is one heat
+port (`FlowIn`), on a boundary region or on the whole volume.
 
 `PatchPort::Mean(region)` is a scalar heat port (`PortSpec::heat`). Its input
 is the heat rate `Q` [W] into the body, applied on the region's faces as the
@@ -6274,6 +6304,31 @@ temperatures. The loads reach the owner as the nodal outward flux `q` with
 `M q = -Q`, `M` the patch's consistent face mass `A_f (1 + δ_ab) / 12`
 (factored once by Cholesky), so the owner's own Neumann rows put `Q_i` back on
 vertex `i`. What that solve rounds away is in the receipt's numerical loss.
+
+`PatchPort::Volume(name)` is a scalar heat port on the whole body. Its signed
+input is total power `Q` [W], applied as the owner's uniform source `Q/V`
+[W/m³]. Its output is the geometric P1 volume mean of the END temperature:
+`Σ_v w_v T_v`, where `w_v = Σ_(e containing v) V_e / (4 V)`. These weights
+come from the tetrahedron volumes, independently of the body's heat capacity
+or surface storage. Multiple volume ports add their powers; boundary ports
+remain separate Neumann inputs. `name` need not name a boundary region but
+must be unique among all ports. A volume port has no trace and reports zero
+patch area. Its kind, name and geometric support enter snapshot identity.
+
+Volume-bearing bodies use the owner's source-aware linear and nonlinear
+proposal, linearization and stage-residual paths, preserving the distinct
+volumetric-source and boundary-heat accounts. The load derivative and its
+transpose use the same normalized volume weights as the output reading.
+Bodies with only boundary ports retain their cached pure-Neumann paths and
+existing identity encoding. A source supplied directly on the base problem
+still refuses: all heat entering this component must cross a declared port.
+
+Focused regressions in `tests/conduction_component.rs` cover the analytic
+uniform-body rise `Q dt / (rho c V)`, signed cooling, mixed boundary and volume
+loads, source-aware native-solver parity, nonlinear conductivity, and
+geometric means with heterogeneous capacity. Existing conformance checks
+exercise port and stage derivatives, transposes, cancellation and replay;
+snapshot and refusal cases bind the new source support explicitly.
 
 `ConductionBody::new` takes a conductivity independent of temperature and
 steps it by the owner's `advance`. `ConductionBody::temperature_dependent`
@@ -6304,6 +6359,26 @@ and 1e-12 J:
 - Refusals: `new` with the k(T) conductivity, `temperature_dependent` with a
   constant one, a policy with no Newton budget, and a step from 440 K that
   would cross 450 K.
+
+`ConductionBody` offers the `StageResidual` tier, so a kernel can solve it
+monolithically with its neighbours. The unknowns are the end temperature
+field, one per vertex, started at the old field. The residual is the owner's
+own step residual `C (z - T_old) + dt (K(z) z - b)` [J] by vertex, after the
+step's admission. Its derivative `C + dt J(z)` is the owner's Newton matrix,
+which is `C + dt K` for a constant conductivity. The port loads enter `b`
+alone, so the derivative holds no input. `accept` runs the owner's energy
+accounts and gate on the supplied field and books the receipt `propose` would
+book for that endpoint, entropy generation included. The owner solves nothing
+there, so on the monolithic path the receipt's residual is zero, as in every
+closed-form receipt, and convergence belongs to the kernel's Newton-Krylov
+gate.
+
+Tests: the mean, trace and k(T) bodies pass `check_stage_residual` at their
+step's end field, the residual within 1e-8 J and the derivatives within 1e-6
+relative. The lump loop through the card wall, with every node offering its
+stage residual, takes the monolithic solve under the default policy. Over 100
+steps of 2 s it stays within 1e-9 K of interface Newton, and the body's
+monolithic receipt books its own `propose`'s entropy within 1e-9 relative.
 
 Two trace ports meet through a `TraceContact`: the quadrature points of the
 owner's contact between them, `(T_a - T_b) (v_a - v_b) / R''` integrated by
@@ -6380,7 +6455,7 @@ only to the Krylov tolerance.
 
 Construction refuses by name: a region that is not a uniform zero-flux Neumann
 row (Dirichlet, Robin, a nonzero or nodal flux, since heat through it would
-cross no port), a nonzero volumetric source, temperature-dependent conductivity
+cross no port), a nonzero source on the base problem, temperature-dependent conductivity
 or sheet conduction, an unknown or repeated port name, no port, and a solver
 prepared on another mesh.
 
@@ -6520,8 +6595,19 @@ trace in place of a mean port, another Krylov tolerance, a k(T) body and
 that body under another Newton policy; two systems that differ in the
 body's conductivity alone are different problems (`System::problem_id`).
 
-Not covered: the entropy generated inside the body is reported as zero, a
-lower bound. No test in this crate writes a durable snapshot: fs-cli's
+Entropy: the body reports the conduction term alone,
+`dt sum_{i<j} -K_ij (T_i - T_j)^2 / (T_i T_j)` over the operator the owner
+assembles at the endpoint, the enthalpy owner's pair form. It is exact at
+steady state and a lower bound away from it: backward Euler's temporal term,
+per node `C_i ln(T1/T0) - C_i (T1 - T0) / T1 >= 0`, is not included. A
+negative sum (a positive off-diagonal stiffness entry) refuses the step by
+name and is never clipped. A body admits only insulated regions, so the
+operator holds no consistent Robin face matrix, whose off-diagonal entries
+are positive; a body that admits a Robin face must revisit this refusal.
+The steady slab test holds the term to
+`Q (1/T_cold - 1/T_hot)` of the body's two port temperatures within 1e-9.
+
+Not covered: no test in this crate writes a durable snapshot: fs-cli's
 `tests/system_command/checkpoints.rs` saves and resumes scenes of these
 bodies. Of the solvers that are not plain, the coated one's refusal is
 tested and the material-sourced one's is not, and no test builds two
@@ -6552,16 +6638,35 @@ contact were added).
 
 ## The card's enthalpy body behind heat ports
 
+`EnthalpyBody::owned` retains its mesh, boundary, conductivity and original
+caloric chart for a static system node, sharing the mesh with the native
+owner through `Arc`. `EnthalpyBackwardEuler::uniform_owned` provides the same
+owned geometry/chart seam to native consumers. Both uniform constructors
+assemble reference nodal masses once through the same quadrature. Borrowed
+constructors retain their existing equations and storage. Retained backward
+Euler and SDIRK2 linearizations keep an owned mesh handle when necessary, so
+their derivatives remain valid after the original solver is dropped.
+
+Both heat bodies expose an admitted `HeatTrace` view. Its mapped contact
+uses the existing overlap quadrature and resistance law independently of
+whether either body's stored field is temperature or specific enthalpy.
+Mean and volume ports expose no trace. The original conduction-body mapped
+contact method delegates to this same geometry path.
+
 `component::EnthalpyBody` (feature `component`) puts one
 `EnthalpyBackwardEuler` owner behind the heat ports of a `ConductionBody`.
 Each named region is a `PatchPort::Mean` or `PatchPort::Trace` port, and its
 heat reaches the owner through the same Neumann rows: a mean port's input is
 the heat rate into the body and its output the patch's area mean of the END
 temperature; a trace port's inputs are the heat loads at the patch's
-vertices and its outputs their END temperatures. The two bodies share the
+vertices and its outputs their END temperatures. A `PatchPort::Volume(name)`
+supplies signed whole-body power [W] through the same uniform source `Q/V`
+as a conduction body. Its output is the geometric volume mean of the nodal
+END temperatures `T(h_v)`, rather than evaluating the chart at a mean
+enthalpy. Multiple volume ports and boundary ports add in the native energy
+accounts. The two bodies share the
 admission of the boundary and ports, the patch loads, the readings and their
-weights, one set of functions in `component.rs`, so the conduction body's
-arithmetic is unchanged.
+weights and source preparation, one set of functions in `component.rs`.
 
 Prepared by `MaterialEnthalpyTransport::prepare_uniform` and given the
 transport's `conductivity()` as the problem's material, every coefficient of
@@ -6591,12 +6696,25 @@ those rows and the VJP their transpose, so the two are transposes of one
 matrix to rounding. Each tangent call costs one primal solve and one
 transpose solve per port entry. The class is `Smooth`.
 
+The body offers the `StageResidual` tier, as a conduction body does. The
+unknowns are the end specific enthalpy, started at the old field; the
+residual is the owner's Newton residual `m (h - h_old) + dt (A(T) T - b)` [J]
+from the public `evaluate_endpoint`, and the ports read `T(h)`. Its
+derivative is the tangent the owner's Newton applies, the outputs' `dT/dh`
+through the reading weights; the port loads enter `b` alone. `accept` runs
+the owner's `finish`, its accounts and joule gate, on the supplied field and
+books `propose`'s receipt through one function, with a zero residual: the
+owner solves nothing there, and convergence belongs to the kernel's gate.
+
 Construction refuses what a conduction body refuses on its boundary and
 ports: a region that is not a uniform zero-flux Neumann row, sheet
-conduction that depends on temperature, a nonzero volumetric source, an
+conduction that depends on temperature, an unported base source, an
 unknown or repeated port name, no port, and a solver prepared on another
-mesh. The owner's refusals stand: an endpoint that leaves the chart, or a
-Newton solve that misses its policy, refuses the step and publishes nothing.
+mesh. The declared volume source is carried into proposals, port linearization, stage
+residuals and acceptance; its independence from enthalpy leaves the native
+state Jacobian unchanged. The owner's refusals stand: an endpoint that leaves
+the chart, or a Newton solve that misses its policy, refuses the step and
+publishes nothing.
 
 Tests in `tests/enthalpy_component.rs` (`--features component`) use a
 synthetic card: density 8000 kg/m³; Cp linear from 450 J/kg/K at 250 K to
@@ -6621,11 +6739,28 @@ declared before the first run:
   target, 1e-10 of the first residual, a step's receipt carries that
   target, above 1e-30 J and at least the residual, and a heater through
   the kernel steps the body eight times.
+- The conformance cases and the trace port's uniform-flux cases pass
+  `check_stage_residual` at their step's end: the residual within 1e-8 J,
+  the derivatives within 1e-6 relative.
+- The loop of a 20 J/K lump at 420 K, a 0.5 W/K wall and the body's left
+  end, every node offering its stage residual, takes the monolithic solve
+  under the default policy, with a zero receipt residual. Over 50 steps of
+  2 s it stays within 1e-8 K of interface Newton: the owner's 1e-10 J stop
+  is at most 7e-10 K a step on the lightest vertex. The body's monolithic
+  receipt books its own `propose`'s entropy within 1e-8 relative.
 - Refusals by name: Dirichlet and Robin regions, a volumetric source, an
   unknown, repeated or missing port, and a solver on another mesh. A step is
   refused for a field of the wrong length, a heat that is not a number, and
   1e5 W for one second, which would carry the block past the chart's 450 K
   end.
+
+Volume-port regressions use the same chart to compare signed heating with
+the analytic specific-enthalpy increase `Q dt / (rho V)` and its nonlinear
+temperature conversion. A nonuniform mixed-source case compares the entire
+field with the native owner and independently averages pointwise `T(h)`.
+The conformance kit covers the source-bearing port and stage derivatives;
+identity, snapshot and refusal cases check that failed inputs leave history
+unchanged before a valid replay.
 
 The enthalpy body has the same codec for its nodal specific enthalpy
 (finite values; whether one lies on the chart is the owner's to refuse at
@@ -6645,11 +6780,53 @@ starts at another specific enthalpy, another port set, another step policy
 and another transpose policy; a body on a solver with a phase multiplier
 writes no words and reads none.
 
-Not covered: the entropy generated inside the body is reported as zero, a
-lower bound. A body on a solver that is not plain has no snapshot; of
+Entropy: the same conduction term over the owner's endpoint operator with
+its phase conductivity, refused when negative; the temporal term left out is
+per node `m_i (s(h1) - s(h0)) - m_i (h1 - h0) / T1 >= 0`. The steady slab
+test holds it to `Q (1/T_cold - 1/T_hot)` within 1e-6: the card's k(T)
+makes the discrete field not exactly planar.
+
+Not covered: a body on a solver that is not plain has no snapshot; of
 those, only the phase multiplier's refusal is tested.
 A latent plateau is the owner's and
 is not tested through ports, and the test card is synthetic. No contact
 between the traces of two enthalpy bodies is built. fs-cli's scene builds
 this body for a `conduction_body` that names a material and declares no
 heat capacity (fs-cli's contract).
+
+`ConductionBody::owned` builds a `'static` body holding its mesh, boundary,
+conductivity model and prepared capacitance without leaking heap memory,
+enforcing the same insulated-boundary, zero-source and constant-conductivity
+rules as `ConductionBody::new`. It exposes `vertex_count`,
+`total_capacitance_j_per_k` (`1^T C 1`) and `mean_temperature_k`
+(`stored_energy_j / total_capacitance_j_per_k`). Test in
+`tests/conduction_component.rs`: bit-identical step, tangent, stage residual,
+identity words and mapped trace contact against `ConductionBody::new`, plus
+refusal of temperature-dependent conductivity and non-insulated boundaries.
+No claim: `ConductionBody::owned` covers constant conductivity and uniform
+volumetric heat capacity only; temperature-dependent `k(T)` and
+`EnthalpyBody` remain on their borrowed constructors.
+
+## Localized regularized-peak functional & consumer audit (`verification::region::hotspot`)
+
+`verification::region::hotspot::{bound_hotspot_peak, solve_with_hotspot_peak_bound}`
+selects an explicit localized cell patch (`VertexStar` or `Ball`) around the
+hottest vertex of a declared region, computes a Verified Prager-Synge enclosure
+for the regularized peak average `J_rho(u)` labeled
+`hotspot-regularized-peak-mean-temperature`, derives a rigorous Verified lower
+bound on `ess sup u` via the exact integral mean-value inequality, and pairs it
+with the sharpest admitted continuum comparison upper barrier (`OneSidedSlab`,
+`TwoSidedSlab`, or `LayeredContactSlab`) plus its explicit outward
+`regularization_gap_upper_k`, or explicit `PeakUpperBound::NoData` when no
+continuum barrier applies (never fabricating a 3-D point-maximum upper bound
+from `H^1` energy error alone). Every returned `HotspotPeakBound` is sealed with
+canonical BLAKE3 digests and independently re-verified via
+`fs_verify::tet::verify_region_mean_certificate` (`audit_region_certificate`
+exposes the same independent check to callers).
+
+No claim: temperature-dependent `k(T)` refuses (frozen conductivity never mints
+Verified); non-slab geometries emit `PeakUpperBound::NoData` so upper
+`temperature-max` requirements remain `Indeterminate` unless the Verified lower
+bound already exceeds the limit (`Violated`). Unstated material, boundary, or
+model-form uncertainty terms force `Indeterminate` and never aggregate into
+`Satisfied`.

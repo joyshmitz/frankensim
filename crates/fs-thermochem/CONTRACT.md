@@ -1,5 +1,51 @@
 # CONTRACT: fs-thermochem
 
+## Moist air and saturation references (UP-01)
+
+`psychrometrics::state` takes an explicit mode and one independent pair at
+fixed total pressure. Humidity ratio, specific volume and enthalpy use a
+kilogram of **dry air**. Inversion, wet bulb and isobaric mixing use the
+same mode as the state. Mixing refuses unlike modes and pressures. Water
+that condenses leaves the gas with its own enthalpy on the 0 °C datum.
+
+The two pressure fits in each mode leave a small gap at their switch.
+The dew-point inverse admits the endpoints and refuses humidity ratios
+inside the gap. A wet-bulb solve that brackets the jump must satisfy the
+balance on an endpoint or another valid branch. The handbook ice wick
+can supply that branch because its phase changes at 273.15 K while the
+pressure fits switch at 273.16 K. G0 covers these cases.
+
+* `IdealGasHw` uses the handbook constants and Hyland–Wexler saturation
+  from 173.15 to 473.15 K. Its G1 comparison covers the committed PsychroLib
+  grid at three altitudes.
+* `IdealGasWagner` uses the doorway molar masses and the same ideal-gas
+  caloric law from 180 to 600 K. Below 273.15 K it uses the ice sublimation
+  curve, then the liquid pressure fit. The tangent is one-sided at the
+  switch. A dew point in the pressure gap has no inverse. The hot end is
+  an engineering approximation for oven air.
+* A liquid wick stays on the liquid curve down to 180 K. This extrapolation
+  below the triple point grants no equilibrium water state. The Buck 1996
+  liquid pressure for dilute gas transport retains its 253.15–323.15 K
+  window. Neither pressure reference silently switches to ice.
+
+The scalar evaluations use fixed-order arithmetic and `fs_math::det`.
+The two ideal modes use unit enhancement. `Rp1485` remains unavailable.
+
+`psychrometrics::ice_vapor_equilibrium` solves the pure-water boundary
+separately from both air models. It equates the specific Gibbs energies of
+R10-06 ice Ih and [R6-95 vapor](https://iapws.org/technical-guidance/release/IAPWS-95)
+at the same pressure and temperature. It accepts 173.15–273.16 K and
+restricts reduced vapor density to less than 0.00002. This uses the
+low-pressure extrapolation described in §5. The 12-iteration limit and
+Gibbs residual bound of 1e-13 times RT control numerical convergence.
+They do not bound the physical error of the extrapolation.
+
+G1 compares the pressure with the R6-95 triple point and the
+[R14-08 sublimation curve](https://iapws.org/technical-guidance/release/MeltSub).
+It checks the Clapeyron slope against a centered pressure difference.
+The returned latent heat uses the common pure-water datum. Keep the
+handbook condensate reference for air mixing and wet-bulb calculations.
+
 ## Identity words of a species model and of a frozen mixture
 
 `Nasa9StandardStateModelV1::identity_words` and
@@ -1298,13 +1344,85 @@ is retained. Unrepresentable positive stocks or pressures refuse. This bounded
 algebra has no iterative work or persistent runtime state; numerical residuals
 are diagnostics, not interval certificates or propagated source uncertainty.
 
-The source temperature remains fixed. An ideal partial-pressure evaluation is
-not an experimentally validated pressure range. This owner supplies no measured
-Henry coefficient, solvent-density conversion, salinity/nonideal correction,
-dissolved chemical reaction, mass-transfer coefficient or transfer kinetics.
-Six focused test groups cover independent finite-partition and activity laws,
-extensive scaling, determinism, zero inventories, logarithmic trace stocks,
-source/phase/reference refusals and numerical range loss.
+The source temperature remains fixed for the formation-Gibbs route, which also
+exposes `partial_pressure_from_total` and `equilibrium_release_on_pressure_drop`
+on `IdealGasLiquidPartition`. An ideal partial-pressure evaluation is not an
+experimentally validated pressure range. The formation-Gibbs route supplies no
+measured Henry coefficient, solvent-density conversion, salinity/nonideal
+correction, dissolved chemical reaction, mass-transfer coefficient or transfer
+kinetics. Focused unit test groups in `gas_liquid/tests.rs` cover independent
+finite-partition and activity laws, extensive scaling, determinism, zero
+inventories, logarithmic trace stocks, pressure-drop release, exact parity with
+the temperature-bound Henry's-law path, source/phase/reference refusals and
+numerical range loss.
+
+### Temperature-bound dissolved-gas solubility (IAPWS G7-04)
+
+`stoichiometry::thermodynamics::gas_liquid::henry` (re-exported under
+`gas_liquid`) extends the same ideal gas/aqueous partition law to
+temperature-dependent Henry's-law solubility of air components (`N2`, `O2`,
+`Ar`, `CO2`) in pure liquid water without introducing a second partition law.
+`HenrySolubilityPoint::at_temperature` evaluates IAPWS Guideline G7-04
+(September 2004; Fernández-Prini, Alvarez & Harvey, *J. Phys. Chem. Ref. Data*
+32, 903–916, 2003) Eq. (3) and Table 2, reusing `crate::water::SaturatedWaterState`
+(IAPWS SR1-86(1992) / Wagner & Pruss 1993) for solvent vapor pressure `p1*(T)`
+and saturated liquid density `rho_l*(T)`, with IAPWS-95 ordinary-water molar
+mass `WATER_MOLAR_MASS_IAPWS95 = 0.018_015_268 kg/mol`.
+
+In the ideal-dilute limit `x_2 = n_aq / n_H2O`, Henry volatility `k_H(T)` [Pa]
+binds into the shared partition kernel with
+`ln K_x(T) = ln(p_ref / k_H(T))` and `n_ref = n_H2O = rho_l*(T) * V_l / M_H2O`,
+yielding typed `fs-qty` constants `HenryVolatilityConstant` (`Pa`),
+`HenrySolubilityConcentration` (`H^{cp}`, `mol m^-3 Pa^-1`),
+`HenrySolubilityMolality` (`H^{bp}`, `mol kg^-1 Pa^-1`), and `Molality`
+(`mol kg^-1`). Partial pressures from absolute total pressure require an
+explicit `GasHeadspaceBasis` (`TotalGasMoleFraction`: `y_i * P_abs` without
+checking `P_abs >= p1*(T)`, or `WaterSaturatedDryGasMoleFraction`:
+`y_i_dry * (P_abs - p1*(T))`, refusing `P_abs < p1*(T)`).
+`equilibrium_release_on_pressure_drop` (single-species and
+multi-component `dissolved_gas_mixture_release_on_pressure_drop`) computes the
+equilibrium released amount across `final <= initial` as the exact difference
+of the equilibrium dissolved inventories at the two pressures at the liquid
+temperature, and `finite_headspace_equilibrium` executes the same closed-total
+partition kernel as `IdealGasLiquidPartition::finite_equilibrium`.
+
+Inclusive temperature validity bounds follow IAPWS G7-04 Table 2 strictly:
+`N2` `[278.12, 636.46] K`, `O2` `[274.15, 616.52] K`, `Ar` `[273.19, 568.36] K`,
+and `CO2` `[274.19, 642.66] K`. Any non-finite temperature or temperature
+outside the species' inclusive interval refuses with
+`GasLiquidError::OutsideValidity` carrying `code == "outside_validity"`.
+Pressure rises (`final > initial`), wet-headspace pressures below `p1*(T)`,
+mole fractions outside `[0, 1]`, non-positive solvent volumes, empty mixtures,
+duplicate species, and mole-fraction sums exceeding unity refuse with
+`GasLiquidError::Invalid`.
+
+Conformance tests in `crates/fs-thermochem/tests/dissolved_gas.rs` verify all
+15 in-range IAPWS G7-04 Table 6 check values (`ln(k_H / 1 GPa)` at 300–600 K,
+plus `outside_validity` refusal of Table 6's italicized extrapolated `Ar` at
+600 K), a same-source `H^{cp}` conversion consistency check against Rolf
+Sander (2023, *Atmos. Chem. Phys.* 23, 10901–12440, v5.0.0) ref 2105
+(Fernández-Prini, Alvarez & Harvey 2003, the same primary source as IAPWS
+G7-04), independent ambient cross-checks (`283.15–313.15 K`) against Sander
+(2023) JPL-19 (ref 3500) for `N2`, `O2`, `CO2` and Wilhelm et al. (1977,
+ref 190) for `Ar`, partial-pressure and pressure-drop release identities,
+`outside_validity` refusals, compile-time and runtime `fs-qty` dimensional
+consistency, and planted negative controls.
+
+No-claim boundaries for the dissolved-gas Henry's-law path: pure ordinary
+liquid water along its saturation curve only (no salinity / Sechenov
+salting-out correction); per IAPWS G7-04 Section 4, wide-range Eqs. (3)/(5)
+do not reproduce high-precision low-temperature (near-ambient) experimental
+solubility data to within their experimental uncertainty; ideal gas fugacity
+and ideal-dilute liquid limit only (no Poynting pressure correction or
+nonideal gas-mixture EOS); `GasHeadspaceBasis::TotalGasMoleFraction` applies
+`y_i * P_abs` directly without refusing `P_abs < p1*(T)` or checking liquid
+boiling/cavitation stability (callers requiring vapor-pressure enforcement
+must select `WaterSaturatedDryGasMoleFraction` or enforce
+`P_abs >= point.water_vapor_pressure()` themselves); physical molecular
+dissolution only (aqueous CO2 hydration and carbonate acid-base speciation
+remain in `acid_base::gas_liquid`); and equilibrium inventories and
+isothermal equilibrium release differences only (no bubble nucleation,
+mass-transfer kinetics, or cavitation dynamics).
 
 ## Finite-headspace solubility coupled to aqueous pH
 
@@ -2079,9 +2197,13 @@ semantics, exact absence and numerical underflow.
   temperature bits, every convention field, selected region and bound bits,
   all coefficient bits, and the full source-card content identity.
 - `Composition`, `CompositionBasis`, and `SemanticError` are direct `fs-qty`
-  re-exports. `FrozenIdealGasMixtureModelV1` accepts only mass or mole fractions,
-  requires an exact canonical sum of one, refuses zero entries and duplicates,
-  converts mass fractions through the shared typed molar-mass path, and stores
+  re-exports. `FrozenIdealGasMixtureModelV1` (and `WilkeGasViscosityMixtureV1`)
+  accepts only mass or mole fractions, requires an exact canonical declared sum
+  of one (`to_bits() == 1.0_f64.to_bits()`), refuses zero entries and duplicates,
+  converts mass fractions through the shared typed molar-mass path, accepts
+  multi-component *derived* mole-fraction sums within Higham's forward rounding
+  bound (`2 * n * f64::EPSILON`, leaving derived fraction bits verbatim so every
+  previously accepted composition stays bit-identical; `khuz8`), and stores
   both declared and evaluated mole compositions.
 - `FrozenIdealGasMixturePropertiesV1` carries molar `cp`, `cv`, `h`, `u`, `s`,
   and `g`, mixture molar mass, mass-specific `cp` and `cv`, and `R/M_mix` as
@@ -3757,6 +3879,19 @@ remains outside this two-phase amount solver. Both APIs have cancellation-aware 
 evaluation counts, immutable inputs and no partial publication. Phase trial
 models reuse admitted component/interaction storage instead of cloning and
 revalidating the quadratic interaction matrix every iteration.
+
+The Rachford--Rice solve retains the smaller phase amount directly and carries
+both liquid and vapor fractions through composition, material and Gibbs
+calculations. Denominators use the positive sum `liquid + vapor*K`, so a finite
+small distribution coefficient is not erased at the vapor endpoint. Bounded
+bracketed Newton steps fall back to bisection, under the original iteration
+ceiling and unchanged residual, material-balance and fugacity tolerances.
+Acceptance also resolves the smaller phase amount through its bracket or
+Newton correction; a flat residual near equal K cannot select an arbitrary split.
+`liquid_fraction_mol` exposes the retained liquid amount without subtracting
+a nearly unit vapor fraction. Binary lever-rule tests cover both trace-phase
+limits, finite tiny K, budget exhaustion and a complete manufactured PR flash
+with original fugacity/material/Gibbs reconstruction.
 
 G0/G1/G3/G4 regressions cover an independently solved methane/ethane split
 outside Wilson's dew bracket, negative tangent-plane witnesses, a homogeneous

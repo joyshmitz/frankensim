@@ -7,6 +7,19 @@ refused until it is one.
 
 ## Purpose and layer
 
+`grade_ledger` (bead `frankensim-rc-1109-root-3gc12.12.4`) parses and fail-closed
+validates `data/instruments/grade-ledger.jsonl` (`frankensim.instrument-grade-ledger.v1`)
+and `data/instruments/held-out-notes.json` (`frankensim.instrument-held-out-splits.v1`)
+using pure `std` without I/O or external JSON crates. Every row must carry its render
+commit, description/card hashes, binary identity, grader version, split (`tuned` or
+`held_out`), variant status (`kept`, `superseded`, or `dropped`), and raw measure +
+real-vs-real ruler values; the parser recomputes every measure's `ruler_max`,
+`ruler_strict_max`, `inside_loose`, `inside_strict`, and per-row tally from the raw
+numbers and refuses tampered verdicts, duplicate IDs, split contradictions, or
+multi-note families holding out fewer than 25% of notes. `summarize_families`
+computes canonical family badges, separate tuned-set vs held-out tallies, and variant
+selection counts directly from committed rows (`tests/grade_ledger.rs`).
+
 `instrument_data` (IRP M8-W1) parses the 14-column, two-header-line
 `data/instruments/ledger.tsv` source index without I/O or embedded assets.
 It preserves domain-manifest licence tokens (including the legacy non-SPDX
@@ -39,6 +52,9 @@ separate operations.
 `fingerings.tsv`), each behind an exact schema line and column line, without
 I/O. Dimension rows are SI (`m`, `m2`, `m3`, `kg`, `rad`, `1`) with a finite
 non-negative σ or the explicit word `unstated`, and an M6.3 acquisition route.
+`Dimensions::parse_fixture` additionally retains `derived` and
+`authored-estimate` as distinct exploratory routes. Neither route qualifies
+as a measurement. `Dimensions::parse` continues to refuse both.
 Required specimen keys, duplicate keys, malformed hole lists and 4096-byte
 field overruns refuse with typed `SpecimenError`s; `Dimensions::require`
 names the absent `part/feature/quantity` instead of defaulting.
@@ -67,6 +83,21 @@ explicit reference state without accepting or storing a protected standards
 body.
 
 ## Public types and semantics
+
+- `level_c_receipts` (`3gc12.14.3`) parses and fail-closed validates committed
+  Level-C validation receipts (`data/vv-corpus/level-c/receipts-v1.jsonl`,
+  schema `frankensim.level-c-validation-receipt.v1`) and the workspace
+  known-red comparison list (`data/vv-corpus/level-c/known-red-comparisons.json`,
+  schema `frankensim.known-red-comparisons.v1`) using pure `std`. Every receipt
+  is cross-checked against `corpus()` (`EvidenceLevel::PublishedExperiment`),
+  must carry at least 2 refinement rungs, 64-hex `plan_or_run_hash` and
+  `machine_fingerprint.binary_sha256`, and must satisfy its declared acceptance
+  envelope on recomputation. `query_l4_receipt(dataset_id)` returns a passing
+  receipt or `None`. Seeded corpus Level-C rows include
+  `atkins-1964-al6061t6-vacuum-contact` and `olson-hazell-1977-stiffened-panel`
+  alongside Martin-Moyce, Pires-Fonseca, Nunes, and Markal-Kul. No claim:
+  receipt storage proves recorded test agreement inside the stated envelope and
+  regime only; raw calibration certificates remain absent where disclosed.
 
 - `RegistryEntry` — one row: id, tier (`RegistryTier::G1Analytic` /
   `G2Benchmark`), family, title, `Edition`, source, `LicenseState`,
@@ -188,6 +219,15 @@ body.
   records whether an evaluation-to-calibration move stales earlier validation
   claims. A blind release is idempotent only for identical inputs; conflicting
   replacements refuse.
+- `partition::PartitionLedger::replay` — reconstructs state from the original
+  registry, ordered transitions and an independently retained
+  `history_identity()`. The history starts with the sorted dataset digests
+  and chains each repartition and first blind release in commit order.
+  Replay reissues each transition through the live rules and checks the full
+  receipt. A duplicate release, a non-transition record, or a different final
+  history refuses the entire batch. Callers must retain the interleaving of
+  the two transition types and the history identity at each batch boundary.
+  Replay can resume from the previous successfully restored ledger.
 - `partition::PartitionLedger::register_model` / `ModelTaint` — the only public
   model-taint constructor. It requires fresh calibration-purpose access
   receipts and computes a bounded, order-independent transitive closure over
@@ -271,6 +311,16 @@ body.
   external run's own known-answer self-check must have recorded `pass` or
   parsing refuses. Declared per-case probe-temperature envelopes are
   investigation triggers, never silently widened.
+- `convection_level_b::convection_level_b_cases` — typed Level-B cross-code
+  convection refinement ladder (`convection-b-shah-london-lbm-fv-v1`, bead
+  `frankensim-rc-root-q61wp.34`) comparing `fs-lbm` D3Q19 BGK + finite-volume
+  conjugate developing rectangular duct solves (`b=8,12,16`, `Pr=0.72`,
+  `a=0.5`, `L/D_h=1.5`, `Gz~14`) against `fs-convection`'s Shah-London Table 52
+  card, backed fail-closed by `data/vv-corpus/convection-level-b/shah-london-lbm-fv-ladder-v1.tsv`.
+  Provides the measured 5% relative discrepancy band (finest rung +3.22%,
+  `order_est=3.11`) consumed by `fs-convection` and Journey A's model-form QoI
+  budget while keeping physical claim authority capped at `Estimated` (not L4
+  experimental validation).
 - `scorecard::build_scorecard` — the public V&V scorecard as a pure,
   fail-closed projection of (corpus registry, adversarial registry,
   ledgered `ScorecardRunRecord`s, executed `AdversarialAssessment`s). Cells
@@ -449,7 +499,8 @@ body.
   callers must cross `PartitionLedger` with a semantic purpose; repeating the
   stored partition name cannot bypass purpose checks. Blind data cannot be
   queried through ordinary validation, and every repartition stales all older
-  access receipts by generation.
+  access receipts by generation. Registration and validation also require the
+  exact preceding event for that dataset, even at equal generations.
 - CALIBRATION TAINT IS TRANSITIVE AND CONSERVATIVE: model registration accepts
   only fresh calibration-purpose accesses. Training data enter the same taint
   class as calibration data. Validation compares dataset content identities,
@@ -516,7 +567,8 @@ audit rendering.
 Partition state uses sorted dataset maps, monotonically increasing integer
 generations, fixed little-endian framing, domain-separated identities, and
 canonical sets/maps for query contexts, taint sources, and validation accesses.
-Equivalent caller order therefore cannot move a receipt identity. Exact float
+Permuting equivalent inputs within a query or model cannot move its receipt
+identity. The partition history separately commits to transition order. Exact float
 bits are identity-bearing; numerically equal but bit-distinct coordinates such
 as signed zero remain distinct provenance.
 
@@ -566,9 +618,10 @@ and 16 MiB canonical bytes per dataset. Registry construction is
 dataset lookup plus linear bounded context matching; audit is linear in
 datasets plus admission cost.
 
-Partition access, repartition, release, registration, and validation are also
-synchronous and non-preemptible. Each bounded operation admits at most 4,096
-direct items; taint explanations admit depth at most 256; justifications admit
+Partition access, repartition, release, replay, registration, and validation
+are synchronous and non-preemptible. Each bounded operation admits at most
+4,096 direct items, including at most 4,096 transitions per replay. Taint
+explanations admit depth at most 256. Justifications admit
 at most 4,096 UTF-8 bytes. Transitive closure and validation use ordered maps or
 sets and are `O(n log n)` within those caps.
 
@@ -648,7 +701,9 @@ identity sensitivity, retention of multiple held-out accesses from one dataset,
 and disjoint held-out success constrained to a non-certifying taint-check
 receipt; canonical round trips for all five receipt variants, future/truncated/
 extended/tampered wire refusal, and exact-byte fs-ledger persistence across
-reopen with dedupe plus corruption detection.
+reopen with dedupe plus corruption detection. G3 covers equal-generation
+history divergence, truncated and reordered replay, and transitive reuse
+refusal after restoring a released blind partition and model from the ledger.
 
 `tests/thermal_level_a.rs`: G0 manifest/catalog identity and family coverage;
 independent recomputation of all 12 closed-form scalar values; exact retained-
@@ -848,11 +903,11 @@ overflow/underflow refusals.
   are exact canonical records. Their v1 wire records are self-consistent, and
   the integration battery proves that exact bytes survive fs-ledger's generic
   content-addressed artifact write, reopen, dedupe, bounded read, and
-  corruption scan. The UTIL runtime still retains partition state and ordered
-  events only in memory. A generic artifact row is not dedicated receipt
-  membership, a query index, an atomically coupled audit event, a refusal log,
-  HELM orchestration, authorization, secrecy of blind bytes, crash-fault proof,
-  or partition-state restoration.
+  corruption scan. Replay restores in-memory state against a caller-supplied
+  history identity. The caller must authenticate that identity and retain the
+  committed order. Generic artifact storage alone provides no dedicated
+  receipt membership, query index, atomic audit event, refusal log, HELM
+  orchestration, authorization, secrecy of blind bytes, or crash-fault proof.
   The nonzero preregistration and manifest hashes are caller-supplied bindings,
   not proof that either artifact exists, predates model freeze, was independently
   witnessed, or was honestly concealed. Full blind-protocol orchestration and
@@ -910,3 +965,13 @@ overflow/underflow refusals.
   CalculiX/Elmer-class independent-discretization reference; a case solved on
   a DIFFERENT mesh or element family would need new case ids, new envelopes,
   and its own corpus version bump.
+- Level-D blind protocol (`blind_protocol`, `f85xj.4.9`): `SealedBlindCase` ->
+  `CommittedBlindCase` -> `SpentBlindCase` enforces one-way typestate
+  preregistration, calibration-access & pre-unlock read refusals (logged as
+  `AccessDenialReceipt`), cutoff enforcement, non-machine-minted
+  `UnlockAuthorization` checks, BLAKE3 `payload_commitment` integrity, envelope
+  + `fs_evidence::coverage::verify_empirical_coverage` grading, and permanent
+  spent-for-blind-use status. `seeded_cooling_enclosure_blind_case()` provides
+  the canonical synthetic software fixture for the cooling vertical; real
+  external Level-4 validation requires independently acquired physical blind
+  observations and authenticated human unlock custody.

@@ -1,5 +1,59 @@
 # fs-em contract
 
+## Purpose and layer
+
+L3 material-resolved electromagnetic models compose the shared mesh,
+cochain, sparse and circuit owners.
+
+## Public types and semantics
+
+`planar::PlanarMagnetostatics` and `spatial::SpatialMagnetostatics` admit
+fixed material field problems. The crate also exposes electrostatic,
+inductive, transport and wave surfaces with the domain stated by each model.
+
+## Invariants
+
+Material responses retain their source state and validity domain.
+Field coupling preserves the frame and the work or energy accounts
+declared by the specific binding.
+
+## Error model
+
+Each owner returns its typed refusal for invalid input, unsupported material
+or topology, exhausted budget or failed numerical certificates.
+
+## Determinism class
+
+Assembly and solver ordering is deterministic where specified by the model.
+Floating-point solver tolerances and the backend are part of replay.
+
+## Cancellation behavior
+
+Checkpointed solves poll their supplied gate during assembly and solver
+work. A cancelled candidate does not publish a partial field or work ledger.
+
+## Unsafe boundary
+
+The workspace denies unsafe Rust for this crate.
+
+## Feature flags
+
+`magnetic-hysteresis`, `dielectric-hysteresis`,
+`resolved-leaky-dielectric`, `plane-wave`, `harmonic-exposure`,
+`component` and `cavity-3d` select distinct model capabilities.
+
+## Conformance tests
+
+`tests/spatial_magnetostatics.rs`, `tests/material_planar.rs` and
+`tests/planar_eddy.rs` cover field assembly, material admission and induction.
+Wave and cavity tests use their respective feature gates.
+
+## No-claim boundaries
+
+Each result is confined to its declared geometry, constitutive law,
+frequency range and coupling assumptions. Experimental qualification belongs
+to the particular model and evidence cited below.
+
 ## Original SCHOTT temperature response in Maxwell transport
 
 `ThermoOpticOpticalResponse::try_lossless` composes the shared material-owned
@@ -3117,6 +3171,21 @@ arithmetic against that reading: the entropy in through the ports,
 `-sum (Q_r - T1 dS_r) / T1`, plus the generation, `sum Q_r / T1`, is the
 measured `sum dS_r`.
 
+Optional flux-density envelopes (`PlanarWinding::with_magnetic_envelopes`) bind
+one finite nonnegative `|B| <= max_b` \[T\] limit per magnetic-law triangle,
+immediately refuse an accepted start circuit whose `|B|` exceeds an envelope,
+certify each receiver's worst-case field heat-capacity floor \[J/K\] (`<= 0`,
+exposed by `minimum_field_heat_capacity_j_per_k`) from
+`ThermalMagneticMaterial::minimum_heat_capacity_j_k` on the circuit's triangle
+volumes, enforce the envelopes and volumes on every `propose` (both start and
+end flux densities), `stored_energy_j`, and `stored_entropy_j_per_k` call
+(`Law`, `LawElement::Permeability`), and append `b"magenv01"` plus each
+`(triangle, max_b.to_bits())` to `identity_words`. Callers pairing the winding
+with caloric receivers may call `admit_caloric_heat_capacity_floors` /
+`with_caloric_heat_capacity_floors` to refuse any envelope whose combined
+caloric plus worst-case field heat capacity is not strictly positive on a
+magnetic-law receiver.
+
 `tests/winding_component.rs` (11 tests). With fixed conductors:
 - the ports of a graph with a voltage source, and of one with a current source
   driving a resistor of its own (`FlowIn`; 1.5 A into 2 ohm returns 3 V and
@@ -3436,7 +3505,15 @@ The refusals are `PlanarWinding`'s lane refusals, by cell.
   - temperatures outside the lane;
   - a law with no answer at its port's temperature (`Law`,
     `SpatialLawElement::Permeability`; never clamped);
-  - a law whose free energy at either end is not the field's.
+  - a law whose free energy at either end is not the field's;
+  - when flux-density envelopes are attached via
+    `SpatialWinding::with_magnetic_envelopes`, any start or end flux density
+    above its envelope (`Law`, `SpatialLawElement::Permeability`) or any
+    mismatched cell volume; `admit_caloric_heat_capacity_floors` /
+    `with_caloric_heat_capacity_floors` refuses any envelope whose combined
+    caloric plus worst-case field heat capacity (`minimum_field_heat_capacity_j_per_k`)
+    is not strictly positive on a magnetic-law receiver, and declared envelopes
+    join `identity_words` under `b"magenv01"`.
 
 `tests/spatial_winding_component/magnetic.rs` (9 tests) gives every cell of
 the cube a linear material and a law, from the affine card of
@@ -9878,3 +9955,264 @@ regressions compare direct and affine native recovery with tensor/nonuniform
 motion, circulating currents and signed work. Pinned formatting and bounded
 exact-production type checks with opaque dependencies passed; full crate
 integration execution remains outstanding.
+
+
+### 3D time-harmonic vector curl-curl cavity Maxwell solver (`cavity-3d`)
+
+`fs_em::cavity` (opt-in frontier `[F]` feature `cavity-3d`, `KM3.2`) solves the
+three-dimensional time-harmonic vector curl-curl Maxwell equation
+`curl(mu_r^-1 curl E) - k_0^2 eps_r_tilde(x) E = -j omega mu_0 J_port` on
+structured hexahedral H(curl) Nedelec 1-forms (orders `r = 1..=3`) built
+directly on `fs_feec::highorder::quad1d`. The tensor-product discrete de Rham
+sequence `H^1_0 --(G)--> H_0(curl) --(curl)--> H_0(div)` annihilates discrete
+gradients (`||K_curl G|| = 0`), preventing spurious curl-free eigenmodes.
+
+- **Boundary conditions & conservation:** Perfect Electric Conductor cavity
+  walls (`n x E = 0`) paired with a TE10 rectangular waveguide feed port
+  impedance boundary condition (`XMin` side feed or `ZMax` top feed). Discrete
+  Poynting flux balance `P_inc - P_ref == sum_e P_e` holds to solver residual
+  precision (`< 1e-6`, typically `~1e-13`), and passive reflection obeys
+  `|S_11|^2 <= 1`.
+- **Linear & modal solvers:** Waveguide-fed cavities factor the interleaved
+  `2N x 2N` real-symmetric indefinite operator with `fs_sparse::direct::SymbolicLdlt`
+  (`DirectOrdering::Amd`, 1x1/2x2 pivoting, bounded `DirectLimits` and
+  `max_factor_bytes`) and refine through `fs_solver::RealEquivalentComplexOp`
+  and `FgmresState::run_cancellable`. Empty all-PEC cavities compute physical
+  resonant modes via exact discrete gradient deflation `P(v) = v - G (G^T M G)^-1 G^T M v`
+  and M-orthogonal shift-and-invert subspace iteration.
+- **Turntable averaging, envelope caching & 1D refusal bands:** Supports
+  `N_theta`-angle turntable rotation averaging in the food frame, deterministic
+  content-addressed `BLAKE3(cavity_geom, food_geom, eps_bucket_hash)` field
+  envelope caching (`FieldEnvelopeCache`), and quantitative 3D-vs-1D
+  corner-focusing refusal-band extraction confirming `KM3.1`'s `L_edge / D_p < 4.0`
+  escalation boundary.
+- **No-claim & safety boundaries:** Enforces `#![forbid(unsafe_code)]`, strict
+  passive material admission (`eps' >= 1`, `eps'' >= 0`, `sigma >= 0`, `mu_r > 0`),
+  above-cutoff TE10 propagation, a hard `MAX_FREE_DOFS_3D = 6_000` RULE 1.1 cap,
+  and cooperative `fs_exec::Cx` cancellation. Does not claim curved cavity CAD
+  walls, nonlinear plasma breakdown, or coupled moving-metal stirrer meshes.
+
+
+### Commercial induction and 1D microwave/RF dielectric heating components (`component`)
+
+`fs_em::induction_component` and `fs_em::dielectric_component` (opt-in feature
+`component`, `KM3.1`) provide two `fs_ports::Component` implementations backed
+by `fs-em`'s native leaf solvers:
+
+- **`InductionCoilComponent` (`induction_component.rs`):** Composes planar
+  eddy-current / multilayer transfer-matrix surface impedance with a
+  temperature-dependent ferromagnetic permeability and Curie-point model,
+  cookware compatibility cutouts (pan-lift, undersized cookware, low reflected
+  impedance, Curie loss), coil over-temperature derating, and a `Send + Sync`
+  quantized eddy-map cache (`Mutex<EddyMapCache>`). Conserves electrical power
+  between coil/inverter loss and pan Joule heating (`P_elec == P_pan + P_loss`).
+- **`DielectricHeating1dComponent` (`dielectric_component.rs`):** Solves 1D
+  stratified lossy-dielectric propagation (`PlanarDielectricLayers` coherent
+  plane wave or Lambert-Beer attenuation) with frozen/mushy/thawed Debye + ionic
+  permittivity, inverter continuous vs pulsed magnetron duty-cycle modulation
+  (with exact `next_event_s` phase transitions), and mandatory
+  `DielectricHeatingError::EdgeFocusRefusal` whenever `L_edge / D_p < 4.0`
+  (requiring escalation to 3D `cavity-3d`).
+- **No-claim & safety boundaries:** Both components honor cooperative
+  `fs_exec::Cx` cancellation, transactional `propose` semantics, canonical
+  state word encoding (`-0.0 -> +0.0`), and strict passive/finite input domain
+  validation. Does not claim 3D cavity standing waves inside the 1D component
+  (refused at `L_edge / D_p < 4.0`) or nonlinear ferro-hysteresis loops.
+
+### 2-D FEEC motional eddy-current brake component (`conduction::eddy_brake_component`, feature `component`)
+
+`fs_em::conduction::eddy_brake_component::EddyCurrentBrake` (opt-in feature
+`component`, bead `frankensim-rc-1109-root-3gc12.11.18`) is an executable
+`fs_ports::Component` with analytic `PortTangent` (`jvp`/`vjp`), zero-unknown
+`StageResidual`, and `STATE_CHARTER = "fs-em::conduction::eddy_brake_component::EddyCurrentBrake"`.
+At construction it solves `PlanarConduction::solve_with_motion` once at unit
+conductivity (`1 S/m`) and unit speed (`1 m/s`) on a structured 2-D triangle
+half-plate mesh exploiting exact odd `y`-symmetry (`V(x, 0) = 0` on the
+midline, insulating outer edges) to extract the exact FEEC geometric braking
+factor `G_em [T^2 m^3]` and emergent Smythe/Cadwell return-path factor
+`alpha_feec = G_em / (B_z^2 * A_pole * h) in [0, 1]` with zero fitted
+constants, verifying Lorentz-work vs Joule-heat power balance before admission.
+Supports both `EddyMotionKind::Translational` and `EddyMotionKind::Rotational`,
+constant scalar conductivity (`output_input_mask = 0b011` ->
+`linear_core_cached = true`), and live `MaterialCard` `sigma(T)` or `1 / rho(T)`
+via `ComponentParameterBlock` with exact `d(sigma)/dT` and strict out-of-domain
+temperature refusal.
+- **No-claim & safety boundaries:** Low-magnetic-Reynolds-number quasistatic
+  limit (`Rm = mu_0 * sigma * h * v << 1`), uniform plate temperature per step,
+  no inductive armature reaction, skin-depth attenuation, Hall effect, or
+  moving-mesh pole entry/exit transients.
+
+### Two-lane nonlinear planar `A_z` magnetostatics, potential receipts, and FEEC certification (`planar::monotone`, `frankensim-ext-em-2d-magnetostatics-zcdl`)
+
+- **Potential-based lane receipts (`verify_potential_lane_receipt`):** certifies
+  accepted `PlanarNonlinearField` solutions by checking cellwise constitutive
+  Hessian `dH/dB` symmetry, strict convexity (`lambda_min > 0`), and exact
+  Legendre duality `w(B) + w*(H) = B · H` across induced and fixed-remanence
+  cells; only this lane carries stored-energy, coenergy, and virtual-work force
+  authority.
+- **Strongly monotone nonintegrable `H(B)` lane (`PlanarMonotoneMagnetostatics`):**
+  solves `-div(rot^T H(rot A_z)) = J_z` for nonsymmetric, nonintegrable laws
+  (`curl_B H != 0`, including `GyroAnisotropicReluctivity`) whose symmetric
+  Jacobian part `sym(dH/dB)` satisfies `lambda_min >= alpha > 0` on every
+  triangle. Assembles the exact nonsymmetric Fréchet Jacobian through
+  `fs_feec::block::weighted_aniso_skew_matrix_2d`, solves linear updates with
+  `fs_solver::FgmresState::run_controlled`, applies residual-norm Armijo
+  backtracking with per-iteration `NewtonIterationLog` records, and explicitly
+  refuses `stored_energy_j`, `coenergy_j`, and `virtual_work` force claims
+  (`NoPotentialEnergyRefused` / `MonotoneForceClaimRefused`).
+- **FEEC 8-lane certification (`certify_planar_az_formulation`):** certifies
+  2-D planar `A_z` solves via `fs_feec::formulation::FormulationProofLane`,
+  `fs_feec::orientation::verify_stokes_trace_2d`, exact integer `d1 d0 == 0`,
+  and SPD coercivity estimation.
+- **Release no-mock E4 gate:** `crates/fs-em/tests/em_2d_e4.rs` and
+  `tests/e2e/new_domains/contributions/zcdl/e4.toml` (`case_id = e4.em_2d`).
+
+### Gauged 3-D curl-curl magnetostatics, Coulomb saddle, HX preconditioning, and cohomology constraints (`spatial::vector_potential::gauged`, `frankensim-ext-em-3d-gauged-b547`)
+
+- **Shared `WeightedStar` assembly:** reuses `SpatialVectorMagnetostatics`
+  (`K = d1^T M_2(nu) d1` assembled through `fs_feec::weighted::weighted_mass_matrix`)
+  and `SpatialNonlinearVectorMagnetostatics` (reversible 3-D `B-H` saturation).
+- **Deterministic tree-cotree gauging (`GaugeLane::TreeCotree`):** constructs a
+  canonical spanning forest in ascending edge-ID order anchored at prescribed
+  Dirichlet boundary vertices, records `(tree_edges, cotree_edges, gauge_hash)`
+  for replay, applies exact `O(V)` tree-gauged harmonic stabilization on
+  `beta_1 > 0` domains, and solves via admitted `Cg` (`checked_cg`) or `Fgmres`.
+- **Coulomb-gauge saddle (`GaugeLane::CoulombSaddle`):** assembles the symmetric
+  indefinite mixed system `[[K_free + alpha H H^T, M_1 G], [G^T M_1, 0]]` via
+  `fs_solver::BlockOperator2`, admits `LinearSolverKind::Minres`, and solves via
+  `PminresState` with SPD block-diagonal preconditioner
+  `diag(B_HX(K_free + gamma M_1, H), B_grad(G^T M_1 G))`.
+- **HX-regularized SPD / FGMRES (`GaugeLane::HxRegularized`):** solves
+  `(K_free + beta M_1) A = rhs` via `solve_hx_spd` (`Cg` + `FixedSpd`) or
+  `FgmresState::run_controlled` with explicit `HxAssumptions` and `HxComponentStats`.
+- **Source compatibility & cohomology honesty:** explicitly refuses gradient
+  divergence (`G^T j != 0`), interface normal-current jumps, and multiply-connected
+  cohomology handle-current incompatibility (`h_k^T j != 0`) with
+  `GaugedMagneticError::SourceIncompatible` naming the violated constraint index;
+  supports explicit curl-free imposed harmonic circulation weights (`beta_1`).
+- **No-claim boundary:** TEAM 13 nonlinear verification uses a coarse-mesh
+  pinned reversible-steel envelope checking saturation monotonicity, energy/coenergy
+  Legendre closure, and `div(B) = 0`; it does not claim full-resolution benchmark
+  qualification or eddy-current transient losses.
+- **Release no-mock E4 gate:** `crates/fs-em/tests/em_3d_gauged_e4.rs` and
+  `tests/e2e/new_domains/contributions/b547/e4.toml` (`case_id = e4.em_3d_gauged`).
+
+### Electromagnetic forces, torques, demagnetization margins, loss ownership, and shape adjoints (`force::audit`, `loss`, `frankensim-ext-em-forces-losses-o9im`)
+
+- **Declared force-claim conventions & authority discipline (`force::audit`):**
+  every cross-check and enclosure receipt logs `ForceClaimDeclaration` (held
+  electrical variables `ConstantCurrentCoenergy` / `ConstantFluxEnergy` /
+  `CoupledCircuitFunctional`, deformation/magnetostriction convention, receiving
+  frame, torque origin, material scope, and gauge scope). Dual-method agreement
+  between Maxwell stress and virtual work (2-D) or eggshell (3-D) is capped at
+  `ForceAuthority::ImplementationConsistencyEstimate` (never `Verified`);
+  ordinary DWR stays `ForceAuthority::DwrEstimate`; disagreement demotes to
+  `ForceAuthority::DemotedUncertain` and ranks contour/surface flux-jump
+  `DiscrepancyHotspot`s deterministically.
+- **Guaranteed functional force enclosure `[F]` (`compute_planar_force_enclosure`):**
+  reconstructs an exact `H(div)`-conforming RT0 equilibrated flux `q_eq`
+  (`div(q_eq) = J_z`, homogeneous Neumann boundary condition preserved), computes
+  the exact Prager–Synge energy majorant (`C_rel = 1.0`, exact 3-midpoint degree-2
+  quadrature + unconditional Friedrichs remainder), and bounds the planar
+  virtual-work functional via exact `2 x 2` traceless Maxwell-stress collar
+  spectral norms (`ForceAuthority::VerifiedFunctionalEnclosure`).
+- **Per-element demagnetization margin audit (`audit_planar_demagnetization`,
+  `audit_planar_nonlinear_demagnetization`):** evaluates specimen-aligned `(H_par,
+  H_trans)` against pinned or elevated-temperature `ResolvedRecoilMaterial` knee
+  limits per element, returning signed margins and `KneeBreached { breached_cells }`
+  without clamping.
+- **Regime-bounded core-loss maps & PO-2 loss ownership (`loss`):**
+  `SteinmetzModelCard` and `BertottiModelCard` evaluate strictly inside declared
+  named material/frequency/flux/temperature/waveform envelopes
+  (`CoreLossAuthority::ValidatedPostProcessing`) and refuse outside bounds.
+  `LossOwnershipLedger` enforces unique `loss_id`, excludes overlapping
+  Steinmetz/Bertotti mechanisms where resolved field physics owns `CoreHysteresis`
+  or `CoreEddy`, reconciles active-slot field copper loss with lumped end-winding
+  `I^2 R`, and enforces `|upstream_debit_w - thermal_credit_w| <= tolerance`.
+- **Exact discrete shape-derivative adjoint (`planar_virtual_work_shape_adjoint`):**
+  differentiates the actual FEEC planar residual `K(x) A = f(x)` and virtual-work
+  functional `F(x, A)` analytically under `HeldIntegratedCurrent` and
+  `HeldCurrentDensity`, verified against independent central-FD re-solves (D8).
+- **Release no-mock E4 gate:** `crates/fs-em/tests/em_force_torque_loss_e4.rs` and
+  `tests/e2e/new_domains/contributions/o9im/e4.toml` (`case_id = e4.em_force_torque_loss`).
+
+
+### Moving-conductor MQS (A-phi / Eulerian & co-moving), A-002 regime monitors, PO-13 three-way power closure, and 2.5-D multislice ladder (`moving_conductor`, `frankensim-ext-em-moving-conductor-jven`)
+
+- **A-002 MQS regime receipt (`evaluate_mqs_regime`, `admit_mqs_regime`):**
+  computes non-relativistic `beta = |v|/c_0`, electrical size `L/lambda`,
+  displacement-to-conduction ratio `omega*eps/sigma`, magnetic Reynolds number
+  `Re_m`, skin depth `delta`, and cell magnetic Peclet `Pe_m`. Displacement or
+  wavelength violations trigger `EscalateToFullWaveOrEqs` instead of silently
+  extending MQS; Peclet violations trigger `MeshRefinementRequired`.
+- **PO-13 three-way power closure (`ThreeWayPowerClosureReceipt`):** audits
+  `delta_stored + q_ohmic + w_mechanical = w_source` directly on native 2-D
+  `MovingEddyStep`, stationary co-moving `EddyStep`, 3-D `SpatialInductionStep`,
+  and 3-D `SpatialHarmonicInductionBalance`, enforcing passive `q_ohmic >= 0`
+  and exporting distinct `ConductorThermalExport` (bridged to PO-2
+  `LossOwnershipReceipt` with `LossMechanism::CoreEddy`) and
+  `LorentzMechanicalExport` so `fs-thermal` never ingests Lorentz mechanical work.
+- **Frame equivalence & analytical induction / skin-proximity oracles:**
+  `solve_moving_slab_analytic` (locked rotor, motoring, synchronous, generator
+  braking in pure real `f64`), `evaluate_induction_rotor_envelope` (TEAM-30a
+  style torque-slip & airgap-power closure), `verify_frame_agreement` (Eulerian
+  lab frame vs co-moving/rotating frame metamorphic gate), and
+  `dowell_ac_resistance_ratio` (1966 skin + proximity AC/DC winding factor).
+- **2.5-D multislice + skew + calibrated end-correction ladder
+  (`evaluate_multislice_skew_machine`, `skew_harmonic_factor`):** aggregates
+  axial 2-D slices with progressive skew and end-ring/end-winding corrections
+  (`MovingConductorAuthority::Multislice25DEstimate`) and emits quantitative
+  `EscalateTo3DAphi` triggers on short aspect ratio `L/D`, end-loss fraction, or
+  end-leakage fraction.
+- **Release no-mock E4 gate:** `crates/fs-em/tests/em_moving_conductor_e4.rs`
+  and `tests/e2e/new_domains/contributions/jven/e4.toml`
+  (`case_id = e4.em_moving_conductor`).
+
+
+### Winding topology and flux-linkage duality (`winding::duality`, `frankensim-ext-winding-circuit-duality-c8pn`)
+
+- **Neutral `WindingTerminal` protocol:** shared across `Filament`,
+  `DistributedStranded`, and `MassiveConductorCut` realizations with explicit
+  stored `WindingOrientation`, `WindingResistanceModel`, and
+  `WindingLeakageModel`.
+- **Certified 2-D and 3-D filament pairings (`PlanarFilamentLoop`,
+  `SpatialFilamentLoop`):** certifies contiguous oriented spanning cuts in 2-D
+  and exact integer topology `d0^T c == 0` / `d1^T S == c` on `TetComplex` in
+  3-D, independently evaluating both de Rham pairing `N <A, c>` and spanning-
+  surface Stokes flux `N <d1 A, S>` across `TreeCotree` and `CoulombSaddle`
+  gauges.
+- **Distributed stranded cross-check, massive Ampere periods, terminal law &
+  adjoint honesty:** `evaluate_planar_distributed_linkage` enforces per-component
+  zero net turns (gauge invariance); `cross_check_filament_vs_distributed`
+  verifies slot agreement; `verify_massive_conductor_ampere_period` checks
+  `oint H · dl = sign * N * I` with BC admissibility refusal;
+  `audit_winding_terminal_law` closes `v = R i + d lambda/dt`; `*_vjp` returns
+  exact fixed-mesh linear VJP receipts with explicit `AdjointScopeDeclaration`
+  non-claim exclusions.
+- **Release no-mock E4 gate:** `crates/fs-em/tests/winding_circuit_duality_e4.rs`
+  and `tests/e2e/new_domains/contributions/c8pn/e4.toml`
+  (`case_id = e4.winding_circuit`).
+
+### Equivariant circular sliding interface and Bloch sector symmetry (`sliding_interface`, `frankensim-ext-sliding-interface-auh5`)
+
+- **Two conservation-exact circular airgap lanes (`SlidingInterface`):**
+  `SlidingLane::MortarL2` computes exact analytical P1 periodic overlap matrices
+  `B_rs(theta)` with `O(n)` cyclic SPD mass solves (`T = M_r^-1 B_rs`,
+  conservation-exact adjoint `T* = M_s^-1 B_rs^T`), and
+  `SlidingLane::HarmonicFourier` shifts truncated Fourier modes analytically by
+  `e^{-i m theta}` with exact algebraic adjoint `T*`. Explicit stored
+  `InterfaceOrientation` sign is never inferred.
+- **Disjoint PO-9 compatibility vs conservation receipts (`InterfaceReceipt`):**
+  separates cellular-sheaf trace mismatch & ranked `GluingDefectHotspot`s from
+  independent recomputation of primal-dual adjointness `<M_r T u_s, q_r> ==
+  <u_s, M_s T* q_r>`, constant preservation, normal flux conservation, zero
+  spurious interface power (`audit_interface_power_closure` localizing injected
+  power defects), discrete GCL, and Arkkio airgap Maxwell-stress torque.
+- **A-005 legal sector-symmetry gate (`admit_sector_symmetry`,
+  `transfer_single_sector_bloch`):** invokes `fs-symmetry` spectral
+  representation-residual and Bloch shift checks so illegal reductions (e.g., a
+  demagnetized magnet pole) are strictly refused while legal periodic /
+  anti-periodic single-sector reductions match full-ring transfers.
+- **Release no-mock E4 gate:** `crates/fs-em/tests/sliding_interface_e4.rs` and
+  `tests/e2e/new_domains/contributions/auh5/e4.toml`
+  (`case_id = e4.sliding_interface`).

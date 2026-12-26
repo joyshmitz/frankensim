@@ -296,17 +296,16 @@ REPORTED outcome (reason + certificate), never a panic.
 
 ## Determinism class
 
-Bit-deterministic across runs on the same execution surface and verified identical
-across architectures (x86_64 Linux and aarch64 macOS) in both debug and release
-profiles under `TRAJECTORY_BIT_SEMANTICS_VERSION = 1`:
-- Trajectory golden FNV-64 over L-BFGS, trust-region, and Riemannian trajectories: `0xe185_4f98_a25e_3663`.
+Bit-deterministic across runs on the same execution surface under
+`TRAJECTORY_BIT_SEMANTICS_VERSION = 1`:
+- Trajectory golden FNV-64 over L-BFGS, trust-region, and Riemannian trajectories: `0x7298_6dd8_f780_9f57` (re-frozen under `frankensim-46p1j`, commit `835fde4967`, after `trust::engine::range::to_boundary` switched to double-double `Dd` arithmetic; Stage 1 L-BFGS `0x7b53de8be037b1f6` and Stage 3 Riemannian L-BFGS unchanged).
 - Pareto front golden FNV-64: `0x301b_04df_db91_3965`.
 
-Requalification under bead `frankensim-ascent-golden-requalify-o6bne` provides retained
-receipts across 2 ISAs x 2 build profiles in `tests/receipts/` (`ascent_golden_x86_64_debug.json`,
+Earlier requalification under bead `frankensim-ascent-golden-requalify-o6bne` archived
+cross-ISA receipts across 2 ISAs x 2 build profiles in `tests/receipts/` (`ascent_golden_x86_64_debug.json`,
 `ascent_golden_x86_64_release.json`, `ascent_golden_aarch64_debug.json`, and
-`ascent_golden_aarch64_release.json`), establishing cross-ISA bit-determinism across
-darwin/arm64 and x86_64 for these pinned sentinels.
+`ascent_golden_aarch64_release.json`) prior to the `Dd` trust-region boundary-step update;
+cross-ISA receipt regeneration for `0x7298_6dd8_f780_9f57` remains pending.
 
 ## Cancellation behavior
 
@@ -639,3 +638,34 @@ remain distinct. This is fixed-frequency source control on the admitted
 discrete operator, with its original medium and spatial-accuracy limitations;
 it adds no transient controller, hard constraints, robustness guarantee,
 geometry/material derivative or experimental calibration claim.
+
+## Independent Trust-Region Receipt & Theorem Checker (`7tv.25.5`)
+
+Integration suite `crates/fs-ascent/tests/trust_region_authority.rs`
+(`#![forbid(unsafe_code)]`) implements an independent double-double (`Dd`)
+trust-region receipt, curvature, and KKT theorem verifier across analytic SPD,
+boundary-active, indefinite saddle, unit-rescaled (`2^80`), and non-quadratic
+2-D Rosenbrock oracles:
+
+- **Independent oracles & KKT/curvature verification**: recomputes objective,
+  gradient, Hessian-vector products, dense Sylvester/Cholesky SPD definiteness,
+  Steihaug-CG trajectory, Cauchy decrease, boundary-active multiplier KKT, and
+  radius shrink/rejection transitions independently of the solver.
+- **No false promotion**: convergence at an indefinite saddle point cannot
+  promote to `VerifiedLocalMinimum`; malformed callbacks, preconditioner
+  refusals, and honest caps validate without promoting authority.
+- **Checkpoint pause/resume/fork & budget anti-reissuance**: verifies ancestry
+  binding and non-refunded logical evaluation budgets across pauses and forks.
+- **Mutation & precedence matrix**: kills all 24 receipt/transition/KKT/seal
+  mutations with deterministic 12-level `RejectionPrecedence` and bounded
+  `fs_obs::Emitter` verdict events (`EventKind::ConformanceCase`).
+- **Build-graph hygiene**: `crates/fs-ascent/Cargo.toml` keeps `fs-couple`
+  strictly behind the optional `equilibrium-design` feature (including
+  `examples/contact_fit`) rather than pulling it into default `[dev-dependencies]`.
+- **Verification**: live-verified on `trj` (`j-30154346339500589`, overlay
+  `0ad57ee731e6eedd`): `trust_region_authority` 5/5 pass
+  (`TR_AUTHORITY_MUTATIONS_OK killed=24 precedence_checks=3`,
+  `TR_AUTHORITY_ORACLES_OK spd=b0057114 bnd_kkt=4 saddle_neg=3 rescaled=2e61f402 rosen_shrinks=3 rosen_rejects=3`)
+  and `trust_region_study_replay` 1/1 pass. Release E2E and DSR qualification
+  remain separate authority planes owned by `7tv.25.6`
+  (`scripts/ci/e2e_ascent_trust_region.sh`).

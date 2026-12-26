@@ -56,7 +56,13 @@ fn lossy_linear_contact_settles_at_the_closed_form_load_line_root() {
             panic!("the admitted contact step must settle");
         };
 
-        assert!((outputs[0] - expected).abs() <= 1.0e-8);
+        // G1: the analytic root resolves well below the configured 1e-9 N
+        // tolerance. A coupled neighbour can see the last bisection jump.
+        let error = (outputs[0] - expected).abs();
+        assert!(
+            error <= 8.0 * f64::EPSILON * expected,
+            "force error {error:e} N"
+        );
         assert_eq!(outputs[1].to_bits(), (-outputs[0]).to_bits());
         assert!(next.closure_m > 0.0);
 
@@ -311,8 +317,15 @@ fn impact(chi: f64) -> Impact {
     } else {
         None
     };
+    // The heat port's temperature is inside the contact's loop, so the
+    // kernel needs a positive starting value for it before the first step.
+    let heat = thermal.map(|_| builder.port(contact, "heat").unwrap());
+    let mut system = builder.seal().unwrap();
+    if let Some(heat) = heat {
+        assert!(system.guess(heat, &[TEMPERATURE]));
+    }
     Impact {
-        system: builder.seal().unwrap(),
+        system,
         a,
         b,
         contact,

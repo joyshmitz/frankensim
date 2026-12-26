@@ -10,9 +10,21 @@
 //! continuum FEM solve, an equation of state, or a melt-flow model. Its original
 //! cell-uniformity, timestep and supplied-conductance assumptions still apply.
 
+/// Resolved dry/wet counterflow heat and mass transfer with caller-owned properties.
+pub mod wet_coil;
+
 /// The explicit enthalpy timeline behind the composition-kernel contract.
 pub mod component;
+/// Canonical scalar diffusion operator for heat, moisture, species and charge,
+/// with its conservative finite-cell discretisation.
+pub mod diffusion;
+/// Thermal-domain solver lanes: primary-enthalpy Stefan phase change, lumped RC
+/// port-thermodynamic networks, nonlinear T^4 gray-diffuse radiosity enclosures,
+/// Parker laser-flash diffusivity recovery, and PO-2 loss-ownership intake.
+pub mod domain;
 pub mod enthalpy;
+/// Universal thermal/fluid interface, hysteretic safety-interlock, and electrical/gas utility Components.
+pub mod facility;
 pub mod observers;
 /// Mass-owned layer/cylinder/sphere fronts and thermostatted extinction.
 pub mod phase_geometry;

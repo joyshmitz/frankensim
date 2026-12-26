@@ -241,13 +241,18 @@ fn plan_hash_is_deterministic_invariant_across_steps_and_sensitive_to_graph_and_
 
     assert_eq!(plan_damped.blocks[0].class, BlockClass::Smooth);
     assert!(!plan_damped.blocks[0].affine_cached);
+    assert!(plan_damped.blocks[0].linear_core_cached);
     assert_eq!(plan_damped.blocks[0].total_unknowns, 18);
-    assert_eq!(plan_damped.blocks[0].kept_unknowns, 4);
-    assert_eq!(plan_damped.blocks[0].tear_variables.len(), 4);
+    assert_eq!(plan_damped.blocks[0].kept_unknowns, 3);
+    assert_eq!(plan_damped.blocks[0].tear_variables.len(), 3);
     assert!(
         plan_damped.blocks[0]
-            .tear_variables
+            .substituted_variables
             .contains(&"body.heat".to_owned())
+    );
+    assert_eq!(
+        plan_damped.blocks[0].cost.estimated_dense_flops_per_factor,
+        0
     );
 }
 
@@ -703,4 +708,223 @@ fn independent_subgraphs_group_into_parallel_waves_and_timescale_tiers() {
         .unwrap();
     assert_eq!(b_slow.time_scale_tier, TimeScaleTier::Slow);
     assert_eq!(b_fast.time_scale_tier, TimeScaleTier::Fast);
+}
+
+#[test]
+fn block_precision_plan_hash_and_bounded_f32_trajectory() {
+    use fs_system::BlockPrecision;
+
+    let build = |prec: BlockPrecision| {
+        let mut b = SystemBuilder::new();
+        let mass = b
+            .add_with_tangent(
+                "mass",
+                Mass::new(1.0).unwrap(),
+                Motion {
+                    position_m: 0.0,
+                    velocity_m_s: 1.25,
+                },
+            )
+            .unwrap();
+        let spring = b
+            .add_with_tangent("spring", Spring::new(400.0, 0.0).unwrap(), 0.0)
+            .unwrap();
+        let damper = b
+            .add_with_tangent("damper", Damper::new(2.0).unwrap(), ())
+            .unwrap();
+        let body = b
+            .add_with_tangent("body", HeatCapacity::new(50.0).unwrap(), 300.0)
+            .unwrap();
+        let sp_b = b.port(spring, "b").unwrap();
+        let dm_b = b.port(damper, "b").unwrap();
+        b.boundary(sp_b, Box::new(|_, _, v| v[0] = 0.0)).unwrap();
+        b.boundary(dm_b, Box::new(|_, _, v| v[0] = 0.0)).unwrap();
+        b.common_flow(
+            b.port(mass, "p").unwrap(),
+            &[b.port(spring, "a").unwrap(), b.port(damper, "a").unwrap()],
+        )
+        .unwrap();
+        let dm_h = b.port(damper, "heat").unwrap();
+        b.common_effort(b.port(body, "heat").unwrap(), &[dm_h])
+            .unwrap();
+        let mut sys = b.seal().unwrap();
+        assert!(sys.guess(dm_h, &[300.0]));
+        assert_eq!(sys.block_precision(0), Some(BlockPrecision::F64));
+        assert!(!sys.set_block_precision(99, prec));
+        if prec != BlockPrecision::F64 {
+            assert!(sys.set_block_precision(0, prec));
+        }
+        (sys, mass)
+    };
+
+    let (mut sys_f64, mass64) = build(BlockPrecision::F64);
+    let (mut sys_f32, mass32) = build(BlockPrecision::F32);
+    let (mut sys_mix, mass_mix) = build(BlockPrecision::Mixed);
+
+    let p64 = sys_f64.execution_plan();
+    let p32 = sys_f32.execution_plan();
+    let pmix = sys_mix.execution_plan();
+
+    assert_eq!(p64.blocks[0].precision, BlockPrecision::F64);
+    assert_eq!(p32.blocks[0].precision, BlockPrecision::F32);
+    assert_eq!(pmix.blocks[0].precision, BlockPrecision::Mixed);
+    assert_ne!(p64.plan_hash, p32.plan_hash);
+    assert_ne!(p64.plan_hash, pmix.plan_hash);
+    assert_ne!(p32.plan_hash, pmix.plan_hash);
+    assert!(p32.explain().contains("prec=f32"));
+    assert!(pmix.to_canonical_json().contains("\"precision\":\"mixed\""));
+
+    // Checkpoint/restore preserves block_precisions.
+    let ckpt = sys_f32.checkpoint().unwrap();
+    sys_f32.set_all_block_precisions(BlockPrecision::F64);
+    assert_eq!(sys_f32.block_precision(0), Some(BlockPrecision::F64));
+    sys_f32.restore(&ckpt).unwrap();
+    assert_eq!(sys_f32.block_precision(0), Some(BlockPrecision::F32));
+
+    let dt = 1.0e-3;
+    let mut max_diff = 0.0_f64;
+    let mut peak = 0.0_f64;
+    let pool = ArenaPool::new(ArenaConfig::default());
+    let gate = CancelGate::new_clock_free();
+    for _ in 0..100 {
+        pool.scope(|arena| {
+            let cx = Cx::new(
+                &gate,
+                arena,
+                StreamKey {
+                    seed: 155,
+                    kernel_id: 1,
+                    tile: 0,
+                    iteration: 0,
+                },
+                Budget::INFINITE,
+                ExecMode::Deterministic,
+            );
+            sys_f64.step(dt, &cx).expect("f64 step");
+            sys_f32.step(dt, &cx).expect("f32 step");
+            sys_mix.step(dt, &cx).expect("mixed step");
+        });
+        let m64 = sys_f64.state::<Motion>(mass64).unwrap();
+        let m32 = sys_f32.state::<Motion>(mass32).unwrap();
+        let mm = sys_mix.state::<Motion>(mass_mix).unwrap();
+        peak = peak.max(m64.velocity_m_s.abs());
+        max_diff = max_diff.max((m32.velocity_m_s - m64.velocity_m_s).abs());
+        assert!(
+            (mm.velocity_m_s - m32.velocity_m_s).abs() <= 1.0e-12,
+            "mixed and f32 share block wire quantization"
+        );
+    }
+    let rel = max_diff / peak.max(1.0e-15);
+    assert!(rel > 0.0, "f32 block wires must differ from f64");
+    assert!(rel < 5.0e-4, "f32 relative drift {rel:.3e} exceeded 5e-4");
+    assert!(sys_f32.ledger().energy_residual_j().is_finite());
+    assert!(sys_mix.ledger().energy_residual_j().is_finite());
+}
+
+#[test]
+fn execution_plan_and_system_wire_max_plus_schedule_bounds_and_karp_eigenvalue() {
+    use fs_system::{CycleAnalysisStatus, ScheduleBoundsError};
+
+    // 1) Acyclic two-branch parallel thermal network: two independent sources feeding
+    //    two heat capacities (asymmetric costs -> unique bottleneck; symmetric costs -> tied).
+    let at_rest = Motion {
+        position_m: 0.0,
+        velocity_m_s: 0.0,
+    };
+    let mut b = SystemBuilder::new();
+    let h_a = b
+        .add(
+            "heater_a",
+            Force::new(Waveform::constant(1.0).unwrap()),
+            SourceAccount::default(),
+        )
+        .unwrap();
+    let m_a = b.add("mass_a", Mass::new(1.0).unwrap(), at_rest).unwrap();
+    let h_b = b
+        .add(
+            "heater_b",
+            Force::new(Waveform::constant(1.0).unwrap()),
+            SourceAccount::default(),
+        )
+        .unwrap();
+    let m_b = b.add("mass_b", Mass::new(1.0).unwrap(), at_rest).unwrap();
+    b.bond(b.port(m_a, "p").unwrap(), b.port(h_a, "p").unwrap())
+        .unwrap();
+    b.bond(b.port(m_b, "p").unwrap(), b.port(h_b, "p").unwrap())
+        .unwrap();
+    let sys_par = b.seal().unwrap();
+    let plan_par = sys_par.execution_plan();
+    assert_eq!(plan_par.block_count, 2);
+
+    let est = plan_par.block_schedule_bounds_estimated().expect("estimated bounds");
+    assert_eq!(est.cycle_status, CycleAnalysisStatus::Acyclic);
+    assert!(est.macro_makespan_us >= 1.0);
+
+    // Asymmetric block timings: block 0 = 25 us, block 1 = 10 us -> unique bottleneck = block 0, slack[1] = 15 us.
+    let asym = plan_par
+        .block_schedule_bounds(&[25.0, 10.0], 0.0, 1)
+        .expect("asymmetric block bounds");
+    assert!((asym.macro_makespan_us - 25.0).abs() < 1e-12);
+    assert!(!asym.tied_critical_paths);
+    assert_eq!(asym.unique_bottleneck, Some(0));
+    assert!((asym.per_component_slack_us[0] - 0.0).abs() < 1e-12);
+    assert!((asym.per_component_slack_us[1] - 15.0).abs() < 1e-12);
+
+    // Symmetric block timings: both 20 us -> tied critical paths, no false unique bottleneck.
+    let sym = plan_par
+        .block_schedule_bounds(&[20.0, 20.0], 0.0, 1)
+        .expect("symmetric block bounds");
+    assert!(sym.tied_critical_paths);
+    assert_eq!(sym.unique_bottleneck, None);
+
+    // Refusal on mismatched length or negative timing.
+    assert!(matches!(
+        plan_par.block_schedule_bounds(&[10.0], 0.0, 1),
+        Err(ScheduleBoundsError::InvalidComponentCount { count: 1 })
+    ));
+    assert!(matches!(
+        plan_par.block_schedule_bounds(&[-1.0, 10.0], 0.0, 1),
+        Err(ScheduleBoundsError::InvalidComponentTiming { component: 0, .. })
+    ));
+
+    // 2) Coupled mass-spring-damper algebraic feedback loop -> component_schedule_bounds
+    //    auto-tears the bidirectional coupling edges and computes Karp's cyclic eigenvalue!
+    let mut b_loop = SystemBuilder::new();
+    let m = b_loop
+        .add("mass", Mass::new(1.0).unwrap(), at_rest)
+        .unwrap();
+    let k = b_loop
+        .add("spring", Spring::new(100.0, 0.0).unwrap(), 0.1)
+        .unwrap();
+    let d = b_loop.add("damper", Damper::new(2.0).unwrap(), ()).unwrap();
+    // The two-port spring and damper are grounded at their far ends, and the
+    // damper's dissipated heat leaves at a fixed 300 K, so the loop keeps
+    // exactly the three components the schedule timings below describe.
+    for far_end in [b_loop.port(k, "b").unwrap(), b_loop.port(d, "b").unwrap()] {
+        b_loop
+            .boundary(far_end, Box::new(|_, _, v| v[0] = 0.0))
+            .unwrap();
+    }
+    let heat = b_loop.port(d, "heat").unwrap();
+    b_loop
+        .boundary(heat, Box::new(|_, _, v| v[0] = 300.0))
+        .unwrap();
+    b_loop
+        .common_flow(
+            b_loop.port(m, "p").unwrap(),
+            &[b_loop.port(k, "a").unwrap(), b_loop.port(d, "a").unwrap()],
+        )
+        .unwrap();
+    let sys_loop = b_loop.seal().unwrap();
+    let comp_cert = sys_loop
+        .component_schedule_bounds(&[12.0, 8.0, 5.0], 1.5, 3, 1.0)
+        .expect("looped component schedule bounds");
+    assert!(comp_cert.tear_edges_used >= 1, "feedback loop must require tearing");
+    assert_eq!(comp_cert.cycle_status, CycleAnalysisStatus::Computed);
+    assert!(comp_cert.verified_against_bruteforce);
+    let eig = comp_cert
+        .tropical_eigenvalue_us
+        .expect("cyclic feedback graph must report finite Karp tropical eigenvalue");
+    assert!(eig.is_finite() && eig > 0.0);
+    assert!(comp_cert.critical_circuit.as_ref().is_some_and(|c| c.len() >= 2));
 }

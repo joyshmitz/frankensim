@@ -1,0 +1,523 @@
+import "./trumpet.css";
+import {openPerformance} from "./openPerformance";
+import {readBore,type Bore} from "./trumpet/model";
+import {Outdated,Pages,bytes,BODY,DRIVE,TIP,type Source,type Take,type Vibration} from "./trumpet/take";
+import type {Live} from "./trumpet/live";
+import * as plot from "./trumpet/plots";
+import type {Focus,Frame,stage} from "./trumpet/stage";
+
+const el=<T extends HTMLElement=HTMLElement>(id:string)=>document.getElementById(id) as T;
+const btn=(id:string)=>el<HTMLButtonElement>(id),pick=(id:string)=>el<HTMLSelectElement>(id),box=(id:string)=>el<HTMLInputElement>(id),sheet=(id:string)=>el<HTMLCanvasElement>(id);
+const press=(b:HTMLElement,on:boolean)=>b.setAttribute("aria-pressed",String(on));
+const put=(id:string,s:string)=>{const e=el(id);if(e.textContent!==s)e.textContent=s;};
+const RATE=48000;
+
+type View="trumpet"|"player"|"chest"|"mouth"|"lips"|"hands"|"valves"|"wave"|"slots"|"colour"|"wall"|"air"|"power";
+const VIEWS:Record<View,{title:string;hint:string;solid?:Focus}>={
+  trumpet:{title:"Trumpet",hint:"With the valves up, the air runs through 1.38 m of tube.",solid:"whole"},
+  player:{title:"Player",hint:"Lips, breath, tongue and three fingers. Each finger moves with its valve.",solid:"player"},
+  hands:{title:"Hands",hint:"The right hand plays the valves. The left hand holds the trumpet.",solid:"hands"},
+  chest:{title:"Lungs",hint:"Muscles round the ribs and belly press the air out. The diaphragm sinks when the player breathes in.",solid:"chest"},
+  mouth:{title:"Mouth",hint:"The tongue holds the breath back behind the teeth. A note starts when it lets go.",solid:"mouth"},
+  lips:{title:"Lips",hint:"One opening for each vibration. Slow the piece down to follow it."},
+  valves:{title:"Valves",hint:"A pressed piston sends the air round an extra loop. Colour shows the pressure.",solid:"valves"},
+  wave:{title:"Pressure along the tube",hint:"Crests run faster than troughs, so the front is still sharp at the bell."},
+  slots:{title:"Resonances",hint:"The tube answers at these pitches. The lips choose which one sounds."},
+  colour:{title:"Tone",hint:"The bell keeps the low harmonics in and lets the high ones out."},
+  wall:{title:"Metal of the bell",hint:"The sound inside shakes the bell on its braces. It moves most when the note meets the pitch of the metal."},
+  air:{title:"Air in front of the bell",hint:"Low harmonics spread in every direction. High ones leave as a beam."},
+  power:{title:"Where the breath goes",hint:"Almost all of the breath is spent at the lips and in the tube. Very little leaves as sound."},
+};
+const PHRASES:plot.Phrase[]=[
+  {at:.78,end:7.62,name:"Opening call"},{at:7.65,end:12.66,name:"First trill"},{at:12.68,end:19.25,name:"Down to the low F"},{at:19.28,end:27.2,name:"Trill and close"},
+  {at:40.6,end:51,name:"Climb to the high G"},{at:51.05,end:55.08,name:"Call again"},{at:55.12,end:61.05,name:"Running notes"},{at:61.1,end:65.68,name:"Slur up to F"},
+  {at:65.72,end:69.62,name:"Trill returns"},{at:69.66,end:80.55,name:"Last trill and close"},
+];
+// Metres from the bell, and radians off the way it points: across the church and 8 degrees towards the floor.
+const SEATS:Record<string,{name:string;r:number;angle:number}>={front:{name:"Close by",r:1.81,angle:.659},beside:{name:"To the side",r:1.71,angle:1.416},first:{name:"In front",r:4.23,angle:.259},third:{name:"In the nave",r:10.0,angle:1.395}};
+const MODELS:Record<string,string>={
+  silver:"Silver-plated brass, solved in air that behaves as air does.",
+  gold:"The same trumpet in solid 14-karat gold. Bell, pistons and fingers are solved again with the heavier metal.",
+  linear:"The same lips, breath and fingers in imaginary air where every pressure travels at one speed. The brightness of the loud notes goes.",
+};
+const files=(import.meta.env as Record<string,unknown>).TRUMPET_FILES as Record<string,string>|undefined;
+const load=async<T>(name:string)=>JSON.parse(new TextDecoder().decode(await bytes("./"+name,files?.[name]))) as T;
+
+const audio=new Audio();audio.preload="auto";
+let bore:Bore,slots:plot.Slots,lobes:plot.Lobes,scene:Awaited<ReturnType<typeof stage>>|undefined;
+let model="silver",view:View="trumpet",cursor=0,shown=-1,phrase=0;
+let divisor=1,slowFrom=0,slowAt=0,loop=false,ready=false,wanted=false,edition=0,stamp=0,lastPages=-1,leadTo=-1;
+const kept=new Map<string,Pages>();
+const pages=()=>kept.get(model);
+/** Someone plays: the views read the engine that runs, not a stored take. */
+let playsLive=false,live:Live|undefined,session=0,heldAt=0,pieceAt=0;
+const source=():Source|undefined=>playsLive?live?.take:pages();
+
+const say=(s:string)=>put("notice",s);
+let outdated=false;
+const fail=(e:unknown)=>{console.error(e);outdated||=e instanceof Outdated;say(e instanceof Error?e.message:String(e));btn("retry").hidden=false;};
+/** A page of the take is late. It is asked for again by itself, and the notice goes when one arrives. */
+const LATE="Part of the picture has not arrived yet. The page keeps asking for it.";
+const late=(e:unknown)=>{if(e instanceof Outdated)fail(e);else{console.warn(e);if(!el("notice").textContent)say(LATE);}};
+const came=()=>{if(el("notice").textContent===LATE)say("");};
+const refresh=()=>{shown=-1;};
+/** The take a view is compared with. The metal of the bell is compared with the other metal, everything else with the other air. */
+const other=()=>model!=="silver"?"silver":view==="wall"?"gold":"linear";
+const COMPARED:readonly View[]=["wave","colour","wall"];
+const NAMES:Record<string,string>={silver:"Brass",gold:"14K gold",linear:"Brass, air that cannot steepen"};
+const metal=(id:string)=>id==="gold"?"#f2b84b":"#cfd5de";
+const finish=()=>model==="gold"?"gold" as const:"silver" as const;
+function nameCompare(){put("compareName",`Compare with ${model==="linear"?"real air":other()==="linear"?"air that cannot steepen":model==="gold"?"brass":"14K gold"}`);}
+
+async function takeOf(id:string):Promise<Pages>{
+  const have=kept.get(id);if(have)return have;
+  const take=await load<Take>(id+"/index.json");
+  if(take.id!==id||take.rate!==RATE||take.sample.fields.length!==6||!take.score.length)throw Error("This take does not fit the page");
+  const p=new Pages(`./${id}/`,take,late,came);kept.set(id,p);return p;
+}
+
+// --- Time ---------------------------------------------------------------------------------------------------------------------
+const total=()=>Math.round((pages()?.take.seconds??80.6)*RATE);
+const clock=(t:number)=>`${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,"0")}`;
+const playing=()=>!audio.paused;
+function progress(){
+  cursor=Math.max(0,Math.min(total()-1,Math.round(cursor)));
+  const t=cursor/RATE,s=box("seek");s.valueAsNumber=cursor;
+  s.setAttribute("aria-valuetext",clock(t));
+  const now=Math.max(0,PHRASES.filter(p=>t>=p.at).length-1);
+  if(!loop&&now!==phrase){phrase=now;pick("cue").selectedIndex=now;}
+  const html=`${clock(t)} <span>/ ${clock(total()/RATE)}</span>`;if(el("clock").innerHTML!==html)el("clock").innerHTML=html;
+  put("sample",`${(t*1000).toFixed(2)} ms · sample ${cursor.toLocaleString("en-US")}`);
+  put("phraseName",t>27.2&&t<40.6?"The organ plays alone":PHRASES[phrase]!.name);
+}
+function setSpeed(n:number){
+  divisor=n;pick("speed").value=String(n);leadTo=-1;
+  if(n>1){audio.pause();slowFrom=cursor;slowAt=performance.now();}
+  showPlay();
+}
+let slowRun=false;
+function showPlay(){
+  const on=playing()||divisor>1&&slowRun;
+  for(const b of [btn("begin"),btn("play")]){
+    b.setAttribute("aria-label",on?"Pause":"Play");
+    b.querySelector("path")!.setAttribute("d",on?"M6 4h4.4v16H6zM13.6 4H18v16h-4.4z":"M7 4l13 8-13 8z");
+  }
+}
+function seekTo(frame:number,still=false){
+  if(still){audio.pause();slowRun=false;}
+  cursor=frame;leadTo=-1;refresh();progress();slowFrom=cursor;slowAt=performance.now();
+  if(ready)audio.currentTime=cursor/RATE;
+  showPlay();
+}
+function start(){
+  if(divisor>1){slowRun=true;slowFrom=cursor;slowAt=performance.now();showPlay();return;}
+  if(!ready){wanted=true;return;}
+  if(cursor>=total()-2)seekTo(0);
+  if(Math.abs(audio.currentTime*RATE-cursor)>1)audio.currentTime=cursor/RATE;
+  const mine=edition;
+  audio.play().catch(e=>{if(e.name!=="AbortError"&&mine===edition)fail(e);});
+}
+function stop(){wanted=false;slowRun=false;audio.pause();showPlay();}
+
+/** Load what `model` and the seat ask for. The picture and the sound stay on the same instant. */
+async function open(){
+  const mine=++edition,seat=pick("seat").value,id=pick("model").value,go=playing()||wanted;
+  btn("retry").hidden=true;say("");wanted=go&&!playsLive;ready=false;audio.pause();
+  try{
+    const p=await takeOf(id);if(mine!==edition)return;
+    if(model!==id){const was=finish();model=id;if(finish()!==was){plot.plate(finish());el("pistons").dataset.metal=finish();scene?.build(bore,finish());}}
+    el("caption").textContent=MODELS[id]!;nameCompare();
+    p.want(cursor,false);refresh();progress();
+    const sha=p.take.audio[seat],file=`${id}/${seat}.flac`;
+    // The public server checks the file against its digest before it answers a range.
+    const url=location.hostname==="frankensim.org"?`./listen/${sha}/${file}`:`./${file}`;
+    audio.onloadedmetadata=()=>{
+      if(mine!==edition)return;
+      if(Math.abs(audio.duration-p.take.seconds)>.05){fail(Error("The sound does not fit this take"));return;}
+      // A jump to where the sound already stands would make it load twice.
+      ready=true;btn("begin").disabled=btn("play").disabled=false;if(cursor)audio.currentTime=cursor/RATE;
+      if(wanted){wanted=false;start();}else foresee();
+    };
+    audio.onerror=()=>{if(mine===edition)fail(Error("The sound could not be loaded"));};
+    audio.src=url;
+    if(box("compare").checked)void takeOf(other()).then(refresh).catch(fail);
+  }catch(e){if(mine===edition)fail(e);}
+}
+
+// --- Play it yourself ---------------------------------------------------------------------------------------------------------
+const CARD:Record<string,string>={silver:"device.txt",gold:"gold.txt",linear:"device.txt"};
+/** The same trumpet's card for the engine: two steps a sample where the piece takes four, so that a block is solved well inside its
+ *  2.67 ms. Over 31 held notes of the piece that moves pitch by 0.3 cents at most, level by 0.6 dB and the partials by 0.7 dB rms.
+ *  The two records left out choose between ways of stepping that only the piece's own solver has.
+ *  The bell keeps its three lowest shapes. Brass has no more than three. Gold has seven, and over 12 held notes the four left out
+ *  move the pitch by 0.3 cents at most and the partials by 0.1 dB rms. */
+const liveCard=(text:string)=>{
+  let walls=0;
+  return text.replace(/^(?:boundary|flapstep) .*\n/gm,"").replace(/^substeps .*/m,"substeps 2").replace(/^wall .*\n/gm,line=>walls++<3?line:"");
+};
+function showMode(){
+  press(btn("toPiece"),!playsLive);press(btn("toLive"),playsLive);
+  el("transport").hidden=playsLive;el("live").hidden=!playsLive;document.querySelector("main")!.classList.toggle("live",playsLive);
+  for(const id of ["closing","valve","hear"])el(id).hidden=playsLive;
+  change(view);
+}
+function leaveLive(){
+  if(!playsLive)return;
+  session++;live?.close();live=undefined;playsLive=false;cursor=pieceAt;showMode();
+  if(ready)audio.currentTime=cursor/RATE;
+}
+const glide=():ScrollBehavior=>matchMedia("(prefers-reduced-motion:reduce)").matches?"auto":"smooth";
+/** To the foot of the window, so that they are in sight with as much of the picture above them as there is room for. The page has just
+ *  become shorter or longer, and a browser may still put its own scroll right a frame later: so once now and once after that. Not a
+ *  glide, which such a correction stops halfway. */
+const bring=(id:"live"|"keys"|"transport")=>{
+  const show=()=>el(id).scrollIntoView({block:"end"});
+  show();requestAnimationFrame(()=>requestAnimationFrame(show));
+};
+/** The computer's keys that are down. One can go down while the engine is still on its way, or stay down while another trumpet is
+ *  chosen: it sounds as soon as that one is ready, if it is still held then. */
+const keysDown=new Set<string>();
+addEventListener("keydown",e=>{
+  if(e.key==="Meta"||e.key==="Escape")keysDown.clear();
+  else if(!e.repeat&&!e.ctrlKey&&!e.altKey&&!e.metaKey)keysDown.add(e.code);
+},{capture:true});
+addEventListener("keyup",e=>keysDown.delete(e.code),{capture:true});
+addEventListener("blur",()=>keysDown.clear());
+/** Open the engine for the chosen trumpet. Called by a click, so that sound is allowed. */
+async function goLive(){
+  const mine=++session,id=pick("model").value;
+  stop();live?.close();live=undefined;if(!playsLive)pieceAt=cursor;playsLive=true;say("");put("liveStatus","Opening the engine…");showMode();
+  try{
+    const like=(await takeOf(id)).take,room=async(seat:string)=>new Float32Array(await bytes(`./room-${seat}.f32`,files?.[`room-${seat}.f32`]));
+    const [{playLive},module,card]=await Promise.all([import("./trumpet/live"),
+      bytes("./engine.wasm",files?.["engine.wasm"]).then(b=>WebAssembly.compile(b)),bytes("./"+CARD[id],files?.[CARD[id]!]).then(b=>liveCard(new TextDecoder().decode(b)))]);
+    if(mine!==session)return;
+    const seat=pick("liveSeat").value,made=await playLive({bore,like,card,module,linear:id==="linear",room,seat,keys:el("keys"),status:el("liveStatus"),midi:btn("midi"),midiStatus:el("midiStatus"),
+      breath:box("liveBreath"),vibrato:box("liveVibrato"),start:pick("liveStart"),keysDown,report:s=>{if(mine===session){leaveLive();say(s);}}});
+    if(mine!==session){made.close();return;}
+    live=made;refresh();
+    // Another seat may have been chosen while the engine opened.
+    if(pick("liveSeat").value!==seat)void made.sit(pick("liveSeat").value);
+    const board=el("keys");board.scrollLeft=7*board.scrollWidth/18;
+  }catch(e){if(mine===session){leaveLive();console.error(e);say(`The playable trumpet did not open (${e instanceof Error?e.message:e}). "Play it yourself" tries again.`);}}
+}
+/** Stop the picture where it is, or let it run again. */
+function hold(on:boolean){
+  if(!live?.take)return;
+  if(on){live.rest();heldAt=live.frame;live.freeze(heldAt);box("back").value="0";}else live.thaw();
+  refresh();
+}
+
+// --- Views --------------------------------------------------------------------------------------------------------------------
+const flat=(v:View)=>!VIEWS[v].solid||!scene;
+function change(next:View){
+  view=next;refresh();
+  for(const b of document.querySelectorAll<HTMLButtonElement>("[data-view]"))press(b,b.dataset.view===next);
+  const {title,hint,solid}=VIEWS[next],two=flat(next);
+  put("lens",title);put("hint",playsLive&&next==="lips"?"One opening for each vibration. Hold still to step through it.":hint);
+  el("space").style.visibility=two?"hidden":"visible";el("renderStatus").hidden=two;
+  pick("frame").hidden=next!=="trumpet"||two;
+  for(const id of ["reset","turn"])el(id).hidden=two;
+  el("cutLabel").hidden=el("shakeLabel").hidden=next!=="trumpet"||two;el("nameLabel").hidden=two;el("waysLabel").hidden=next!=="wave";
+  if(next==="trumpet")showShake();if(next==="wave")showWays();
+  el("boneLabel").hidden=next!=="hands"||two;
+  el("moment").hidden=!limb(next)||playsLive;if(limb(next))put("moment",MOMENT[next as Limbs].text);
+  if(next==="hands")showBones();
+  el("forceLabel").hidden=next!=="lips";el("compareLabel").hidden=!COMPARED.includes(next)||playsLive;
+  nameCompare();if(box("compare").checked&&COMPARED.includes(next)&&bore)void takeOf(other()).then(refresh).catch(fail);
+  if(solid&&scene){scene.reset(next==="trumpet"?pick("frame").value as Focus:next==="hands"&&box("bones").checked?"bones":solid);}
+  if(solid&&!scene)put("hint","This view needs WebGL or WebGPU. Every other view works without it.");
+}
+
+/** The views that show the player's body beside its course in time, and the event each can jump to. */
+type Limbs="chest"|"mouth"|"hands";
+const limb=(q:View):q is Limbs=>q==="chest"||q==="mouth"||q==="hands";
+const MOMENT:Record<Limbs,{text:string;find:(p:Pages,t:number)=>number|undefined}>={
+  chest:{text:"Next breath",find:(p,t)=>p.bodyEdge(BODY.in,60,t)},
+  mouth:{text:"Next tongue stroke",find:(p,t)=>p.bodyEdge(BODY.blade,.6,t)},
+  hands:{text:"Next press",find:(p,t)=>{const all=[0,1,2].map(i=>p.bodyEdge(BODY.finger+6*i+1,.6,t)).filter(x=>x!==undefined);return all.length?Math.min(...all):undefined;}},
+};
+const showBones=()=>put("hint",box("bones").checked?"Red tendons pull a finger down and hold the valve. The blue-green ones lift the finger again.":VIEWS.hands.hint);
+const showShake=()=>put("hint",box("shake").checked?`The bell shakes with the sound inside it. Its motion is drawn ${plot.SWELL.toLocaleString("en-US")} times too large.`:VIEWS.trumpet.hint);
+const showWays=()=>put("hint",box("ways").checked?"The bell turns the low harmonics back, and they hold the note. The high ones leave.":VIEWS.wave.hint);
+const FINGERS=[["Index","#ffb15c"],["Middle","#ff7d5e"],["Ring","#c79bff"]] as const;
+/** What the body does around the cursor, drawn beside the solid view. Tops are the largest values in the piece, rounded up. While the keys play, nothing lies ahead of the cursor. */
+function bodyCourses(p:Source,which:Limbs,t:number){
+  const half=which==="chest"?4:which==="mouth"?.25:.4,from=playsLive?-2*half:-half,to=playsLive?0:half;
+  const at=(k:number,gain=1)=>p.bodyTrace(k,t+from,t+to,241)?.map(x=>x*gain);
+  const one=(name:string,unit:string,digits:number,top:number,color:string,k:number,gain=1):plot.Course=>({name,unit,digits,top,lines:[{color,data:at(k,gain)??new Float32Array(241)}]});
+  const each=(name:string,unit:string,digits:number,top:number,column:number):plot.Course=>({name,unit,digits,top,
+    lines:FINGERS.map(([,color],i)=>({color,data:at(BODY.finger+6*i+column)??new Float32Array(241)}))});
+  if(which==="chest"){
+    const both=at(BODY.left,.001),other=at(BODY.right,.001);
+    if(both&&other)both.forEach((x,i)=>{both[i]=x+other[i]!;});
+    // What goes out is the rate at which the lungs empty, in litres a minute: 18 at most in a note, 270 for a breath let go in a rest. The lips chop the flow itself up at the pitch of the note,
+    // and a picture taken now and then would catch it at any point of that.
+    const gone=both?.map((_,i)=>{const k=Math.max(1,i);return Math.max(0,both[k-1]!-both[k]!)*240/(to-from)*60;});
+    return{from,to,rows:[{name:"Air in the lungs",unit:"l",digits:2,top:4.4,lines:[{color:plot.ink.low,data:both??new Float32Array(241)}]} as plot.Course,
+      {...one("Push of the muscles","kPa",1,18,plot.ink.flesh,BODY.muscle,.001),low:-4.8},one("Air breathed in","l/s",1,7.5,plot.ink.low,BODY.in,.001),{name:"Air going out",unit:"l/min",digits:0,top:19,lines:[{color:plot.ink.flow,data:gone??new Float32Array(241)}]}]};
+  }
+  if(which==="mouth")return{from,to,rows:[one("Gap over the tongue","mm",1,6,plot.ink.flesh,BODY.blade),one("Tongue against the ridge","N",2,2,plot.ink.brass,BODY.press),
+    {name:"Pressure in the lungs",unit:"kPa",digits:1,top:20,lines:[{color:plot.ink.high,data:Float32Array.from({length:241},(_,i)=>(p.controls(Math.max(0,(t+from+(to-from)*i/240)*RATE))?.[DRIVE.lungs]??0)/1000)}]} as plot.Course]};
+  return{from,to,rows:[each("Pistons down","mm",1,17,1),each("Pads on the buttons","N",1,17,2),each("Pull of the flexor tendons","N",0,85,3),each("Pull of the extensor tendons","N",0,40,4)]};
+}
+
+/** The three valves now, 0 up to 1 down. */
+const pistons=(d:Float32Array)=>[d[DRIVE.p1]!,d[DRIVE.p2]!,d[DRIVE.p3]!] as [number,number,number];
+const fingering=(p:readonly number[])=>p.map((x,i)=>x>.5?String(i+1):"").join("")||"0";
+const ORDINAL=["","first","second","third","fourth","fifth","sixth","seventh","eighth","ninth","tenth","eleventh","twelfth"];
+
+/** Pressure on the wall as a function of the distance along each part, for the solid views. */
+function field(take:Take,v:Vibration,phase:number):Frame["field"]{
+  const lists=["chain","loop1","loop2","loop3"].map(n=>take.places.map(([part,x],i)=>({part,x,i})).filter(p=>p.part===n).map(p=>({x:p.x,p:v.air(phase,p.i)})));
+  const at=(q:{x:number;p:number}[])=>(s:number)=>{
+    let a=0,b=q.length-1;while(b-a>1){const m=(a+b)>>1;if(q[m]!.x<=s)a=m;else b=m;}
+    const u=Math.max(0,Math.min(1,(s-q[a]!.x)/(q[b]!.x-q[a]!.x)));return q[a]!.p*(1-u)+q[b]!.p*u;
+  };
+  return{chain:at(lists[0]!),loops:[at(lists[1]!),at(lists[2]!),at(lists[3]!)],scale:Math.max(1500,.62*v.peak)};
+}
+/** The solved motion of the bell at the solver's own places, enlarged, for the solid view. */
+function shaken({bell}:Take,v:Vibration,phase:number):NonNullable<Frame["bell"]>{
+  const now=bell.modes.map((_,m)=>v.bell(phase,m)*plot.SWELL/1000);
+  const sum=(of:"along"|"out")=>bell.from_rim.map((_,i)=>bell.modes.reduce((a,q,m)=>a+now[m]!*q[of][i]!,0));
+  return{from:bell.from_rim,along:sum("along"),out:sum("out")};
+}
+function fingerNames(c:CanvasRenderingContext2D,x:number,y:number){
+  c.font="12px 'Inter Variable',sans-serif";c.textBaseline="middle";c.textAlign="left";
+  FINGERS.forEach(([name,color],i)=>{c.fillStyle=color;c.fillRect(x+i*84,y-2,10,3);c.fillText(name,x+15+i*84,y);});
+}
+function solidLabels(c:CanvasRenderingContext2D,w:number,h:number,p:readonly number[]){
+  if(!scene?.layout||!box("names").checked)return;
+  const l=scene.layout,at=(s:number)=>l.air.place(s).at,total=bore.total;
+  const state=(u:number)=>u>.98?"down":u<.02?"up":Math.round(100*u)+" %";
+  const list:[string,ReturnType<typeof at>,number,number][]=view==="valves"?
+    [0,1,2].map(i=>[`${["First","Second","Third"][i]}: ${state(p[i]!)}`,at(bore.cuts[2-i]!).clone().setY(114-bore.stroke*p[i]!),0,-30-2*bore.stroke*p[i]!]):
+    view==="trumpet"&&pick("frame").value==="whole"?[["Mouthpiece",at(8),0,-46],["Leadpipe",at(108),0,-46],["Tuning slide",at(l.slideBow+66),0,46],["Valves",at(bore.cuts[1]!).clone().setY(114-bore.stroke*p[1]!),0,-32],["Bell",at(total-52),0,-86]]:view==="mouth"||view==="chest"?scene.names(view):[];
+  c.font="12px 'Inter Variable',sans-serif";c.textAlign="center";c.textBaseline="middle";
+  // Three valves stand 25 mm apart: their names are spread sideways, in the order the eye meets them.
+  if(view==="valves"){
+    const order=list.map((q,i)=>({i,x:scene!.project(q[1]).x})).sort((a,b)=>a.x-b.x);
+    order.forEach((q,k)=>{list[q.i]![2]=order[1]!.x+(k-1)*108-q.x;});
+  }
+  const placed:{x:number;y:number;wide:number}[]=[],caption=el("headline"),side=caption.offsetLeft+caption.offsetWidth+14,below=caption.offsetTop+caption.offsetHeight+20;
+  for(const [name,point,dx,dy] of list){
+    const q=scene.project(point);if(!q.front)continue;
+    const wide=c.measureText(name).width/2+8,x=Math.max(wide,Math.min(w-wide,q.x+dx));
+    const top=x-wide<side?below:20;
+    let y=Math.max(top,Math.min(h-16,q.y+dy));
+    // On a narrow screen a name would cover its neighbour: it moves further out.
+    while(placed.some(b=>Math.abs(b.x-x)<b.wide+wide-8&&Math.abs(b.y-y)<18)&&y>top&&y<h-16)y=dy>0?y+20:Math.max(top,y-20);
+    placed.push({x,y,wide});
+    if(dx||dy){
+      // The line ends beside the name when it comes from the side.
+      const flatLine=Math.abs(x-q.x)>wide+6&&Math.abs(y-q.y)<70,ex=flatLine?x+(q.x>x?wide:-wide):x,ey=flatLine?y:y+(y<q.y?9:-9);
+      c.strokeStyle="rgba(243,234,216,.55)";c.lineWidth=1;c.beginPath();c.moveTo(q.x,q.y);c.lineTo(ex,ey);c.stroke();
+      c.beginPath();c.arc(q.x,q.y,2.4,0,2*Math.PI);c.fillStyle=plot.ink.brass;c.fill();
+    }
+    c.shadowColor="#120d15";c.shadowBlur=6;c.fillStyle=plot.ink.text;c.fillText(name,x,y);c.shadowBlur=0;
+  }
+}
+
+/** At full speed a vibration is far too fast for a screen, so it is shown like a stroboscope would, slower than one a second. */
+function draw(ms:number){
+  requestAnimationFrame(draw);
+  const p=source();if(!p)return;
+  if(playsLive){
+    cursor=live!.frame;
+    if(box("back").hidden===live!.frozen){box("back").hidden=!live!.frozen;press(btn("freeze"),live!.frozen);}
+  }else if(divisor>1&&slowRun){
+    cursor=slowFrom+(ms-slowAt)/1000*RATE/divisor;
+    const end=loop?PHRASES[phrase]!.end*RATE:total()-1;
+    if(cursor>=end){if(loop)seekTo(PHRASES[phrase]!.at*RATE);else{cursor=end;slowRun=false;showPlay();}}
+  }else if(playing()&&!audio.seeking){
+    cursor=audio.currentTime*RATE;
+    if(leadTo>=0&&cursor>=leadTo){const at=leadTo;seekTo(at,true);}
+    else if(loop&&cursor>=PHRASES[phrase]!.end*RATE)seekTo(PHRASES[phrase]!.at*RATE);
+  }
+  const strobe=playsLive?live!.moving:playing(),redraw=scene?.needsDraw()&&!flat(view);
+  if(!strobe&&Math.round(cursor)===shown&&lastPages===revision()&&!redraw)return;
+  if(strobe&&ms-stamp<1000/60-2)return;
+  stamp=ms;lastPages=revision();if(!playsLive)progress();shown=cursor;
+  const fine=!strobe;p.want(cursor,fine||view==="lips");
+  const compare=box("compare").checked&&COMPARED.includes(view)&&!playsLive?kept.get(other()):undefined;compare?.want(cursor,false);
+  const d=p.controls(cursor),v=p.vibration(cursor),shell=document.querySelector<HTMLElement>(".shell")!;
+  shell.ariaBusy=String(!d||!v);
+  if(!d||!v)return;
+  const take=p.take,phase=strobe?ms*.0007:(cursor-v.start)/v.period,down=pistons(d),key=fingering(down);
+  // At full speed the lips follow the same strobe as the tube; standing still they are the solver's own sample.
+  const exact=fine?p.history(TIP.gap,cursor,1):undefined;
+  const tip=(k:number)=>exact?p.history(k,cursor,1)![0]!:v.tip(phase,k);
+  const lips:plot.Lips={out:tip(TIP.out),gap:tip(TIP.gap),mouth:tip(TIP.mouth),cup:tip(TIP.cup),jet:tip(TIP.jet),tongue:d[DRIVE.tongue]!/1.2e-4};
+  // Standing still, the last 15 ms of the solve tell whether the lips swing; at full speed the stored vibration does.
+  const recent=fine?p.history(TIP.gap,Math.round(cursor),720):undefined,swing=recent??Float32Array.from({length:24},(_,i)=>v.tip(i/24,TIP.gap));
+  let hi=-9,lo=9;for(const g of swing){hi=Math.max(hi,g);lo=Math.min(lo,g);}
+  const sounding=hi-lo>.03&&(!!recent||v.peak>150),t=cursor/RATE,note=take.score.find(n=>t>=n[0]&&t<n[1]+.02);
+  aside(p,d,v,phase,lips,down,key,sounding,fine,note);
+  const inner=limb(view);if(inner)p.wantBody();
+  const [c,w,h]=plot.pen(sheet("ink")),seat=pick(playsLive?"liveSeat":"seat").value,body=inner?p.body(cursor):undefined,traced=inner&&(view!=="hands"||box("bones").checked),panel=traced&&w>=700?Math.min(330,.32*w):0,legend=view==="hands"?20:0,floor=traced&&w<700?Math.min(158,.38*h)+legend:0;
+  if(!flat(view))scene!.draw({pistons:down,field:field(take,v,phase),bell:view==="trumpet"&&box("shake").checked?shaken(take,v,phase):undefined,body,lips,covered:panel,below:floor,above:floor?58:0,
+    player:view==="player"?"body":view==="hands"?box("bones").checked&&body?"bones":"hands":view==="mouth"||view==="chest"?view:"none"},view==="valves"||view==="trumpet"&&box("cut").checked);
+  if(panel&&body&&limb(view)){
+    const {from,to,rows}=bodyCourses(p,view,t);
+    const shade=c.createLinearGradient(w-panel-26,0,w-panel,0);shade.addColorStop(0,"rgba(23,18,26,0)");shade.addColorStop(1,"rgba(23,18,26,.96)");c.fillStyle=shade;c.fillRect(w-panel-26,0,panel+26,h);
+    const low=legend;
+    plot.courses(c,{x:w-panel+18,y:14+low,w:panel-40,h:h-46-low},rows,from,to);
+    if(view==="hands")fingerNames(c,w-panel+18,14);
+  }
+  if(floor&&body&&limb(view)){
+    // A narrow screen has room for two of the curves, under the picture.
+    const {from,to,rows}=bodyCourses(p,view,t),shade=c.createLinearGradient(0,h-floor-22,0,h-floor);
+    shade.addColorStop(0,"rgba(23,18,26,0)");shade.addColorStop(1,"rgba(23,18,26,.96)");c.fillStyle=shade;c.fillRect(0,h-floor-22,w,floor+22);
+    if(view==="hands")fingerNames(c,14,h-floor-12);
+    plot.courses(c,{x:14,y:h-floor-12+legend,w:w-28,h:floor-20-legend},(view==="chest"?[0,1]:[0,2]).map(i=>rows[i]!),from,to);
+  }
+  // The title and its line stand on a dark veil where the picture behind them is light.
+  const veiled=(width:number)=>{
+    const veil=c.createLinearGradient(0,0,0,104);veil.addColorStop(0,"rgba(23,18,26,.94)");veil.addColorStop(.62,"rgba(23,18,26,.8)");veil.addColorStop(1,"rgba(23,18,26,0)");
+    c.fillStyle=veil;c.fillRect(0,0,width,104);
+  };
+  if(!flat(view)){if(view==="mouth"||view==="valves"||view==="hands"&&panel)veiled(w-panel);solidLabels(c,w-panel,h-floor,down);}
+  else if(view==="lips"){lipsView(c,w,h,p,lips,v,phase,fine);veiled(w);}
+  else if(view==="wave"){const r=plot.route(take,bore,down);plot.tubeView(c,w,h,r,v,phase,compare?.vibration(cursor),box("ways").checked&&sounding?plot.bothWays(r,v,RATE/v.period):undefined);}
+  else if(view==="air")plot.airView(c,w,h,v,take,lobes,bore,phase,Object.entries(SEATS).map(([id,s])=>({...s,on:id===seat})));
+  else if(view==="slots")plot.slotView(c,w,h,slots,slots.z[key]?key:"0",v,take,Math.sqrt(d[DRIVE.stiffness]!/d[DRIVE.mass]!)/(2*Math.PI),sounding);
+  else if(view==="colour")plot.colourView(c,w,h,v,take,lobes,compare?.vibration(cursor),NAMES[other()]);
+  else if(view==="wall"){
+    const wall=(id:string,q:Source|undefined):plot.Wall|undefined=>{const u=q?.vibration(cursor);return q&&u?{take:q.take,v:u,name:NAMES[id]!,color:metal(id)}:undefined;};
+    plot.wallView(c,w,h,bore,wall(model,p)!,phase,wall(other(),compare));
+  }
+  else if(view==="power"){
+    const past=new Float32Array(160);for(let i=0;i<160;i++){const q=cursor-(159-i)*RATE/40;past[i]=q>0?p.controls(q)?.[DRIVE.lungs]??0:0;}
+    // The lungs at the time of the vibration that is counted, which lies up to 40 ms before the cursor: on a falling breath that is a lot.
+    const then=p.controls(v.start+v.period/2)?.[DRIVE.lungs]??d[DRIVE.lungs]!;
+    plot.powerView(c,w,h,sounding?plot.budget(v,take,lobes,then):undefined,d,past);
+  }
+  if(playsLive)return;
+  const [r,rw,rh]=plot.pen(sheet("roll"));
+  plot.rollView(r,rw,rh,take,t,PHRASES,{line:"#d9cab0",now:"#691c2a",past:"#b98f86",next:"#a8741a",text:"#6f5c58"});
+}
+const revision=()=>playsLive?live?.take?.revision??0:[...kept.values()].reduce((a,p)=>a+p.revision,0);
+
+function strips(p:Source,v:Vibration,span:number):plot.Trace[]|undefined{
+  const n=Math.max(64,Math.round(span*v.period)),gap=p.history(TIP.gap,Math.round(cursor),n),cup=p.history(TIP.cup,Math.round(cursor),n);
+  if(!gap||!cup)return;
+  return[{name:"Opening between the lips",unit:"mm",color:plot.ink.flesh,data:gap.map(g=>Math.max(0,2*g)),fill:true,digits:2,rest:[0,.4]},{name:"Pressure in the cup",unit:"kPa",color:plot.ink.high,data:cup.map(x=>x/1000),digits:2,rest:[-.1,.1]}];
+}
+/** The same two traces from the stored vibration, for full speed. */
+function strobed(v:Vibration,phase:number,span:number):plot.Trace[]{
+  const n=180,at=(k:number,f:(x:number)=>number)=>Float32Array.from({length:n},(_,i)=>f(v.tip(phase-span*(1-i/(n-1)),k)));
+  return[{name:"Opening between the lips",unit:"mm",color:plot.ink.flesh,data:at(TIP.gap,g=>Math.max(0,2*g)),fill:true,digits:2,rest:[0,.4]},{name:"Pressure in the cup",unit:"kPa",color:plot.ink.high,data:at(TIP.cup,x=>x/1000),digits:2,rest:[-.1,.1]}];
+}
+function lipsView(c:CanvasRenderingContext2D,w:number,h:number,p:Source,q:plot.Lips,v:Vibration,phase:number,fine:boolean){
+  const wide=w>=700,side=wide?Math.min(330,.32*w):0,low=wide?0:130;
+  plot.lipSection(c,bore,q,{x:0,y:0,w:w-side,h:h-low},wide?10.5:9.5,box("force").checked);
+  const span=3,s:plot.Trace[]=(fine?strips(p,v,span):undefined)??strobed(v,phase,span);
+  const jet=fine?p.history(TIP.jet,Math.round(cursor),Math.max(64,Math.round(span*v.period))):undefined;
+  s.push({name:"Air through the lips",unit:"l/min",color:plot.ink.flow,data:(jet??Float32Array.from({length:180},(_,i)=>v.tip(phase-span*(1-i/179),TIP.jet))).map(x=>x*.06),digits:0,rest:[0,2]});
+  if(wide)plot.traces(c,{x:w-side+18,y:84,w:side-44,h:h-116},s,span*v.period/48);
+  else plot.traces(c,{x:16,y:h-low+8,w:w-32,h:low-24},s.slice(0,2),span*v.period/48);
+}
+function aside(p:Source,d:Float32Array,v:Vibration,phase:number,q:plot.Lips,down:number[],key:string,sounding:boolean,fine:boolean,note:Take["score"][number]|undefined){
+  // The name is the written note's, and the cents say how far the lips are from it.
+  const hz=RATE/v.period,now=cursor/RATE,last=note??p.take.score.filter(m=>now>=m[0]).at(-1);
+  const name=last?last[2].replace("'","").replace("b","♭"):plot.pitchName(hz).name,cents=Math.round(1200*Math.log2(hz/plot.written(name)));
+  // Lips that are starting, running down or in the middle of a trill have no pitch to compare.
+  const edge=note?Math.min(.06,.3*(note[1]-note[0])):0,steady=note&&note[1]-note[0]>.12&&now>note[0]+edge&&now<note[1]-edge;
+  put("noteName",sounding?name:"Rest");
+  put("noteHz",sounding&&steady?`${hz.toFixed(1)} Hz  ${cents>=0?"+":"−"}${Math.abs(cents)} cents`:"");
+  put("gap",Math.max(0,2*q.gap).toFixed(2));put("jet",String(Math.round(q.jet*.06)||0));
+  // A filled window hides this panel on a narrow screen; a sheet without a size has nothing to draw on.
+  const shown=sheet("detail").clientWidth>0,[c,w,h]=plot.pen(sheet("detail"));if(shown)plot.lipSection(c,bore,q,{x:0,y:0,w,h},4.2,false);
+  const [t,tw,th]=plot.pen(sheet("trace"));if(shown)plot.traces(t,{x:2,y:2,w:tw-10,h:th-14},(fine||!sounding?strips(p,v,3):undefined)??strobed(v,phase,3),3*v.period/48);
+  [...el("pistons").querySelectorAll("b")].forEach((b,i)=>{b.style.transform=`translateY(${(20*down[i]!).toFixed(2)}px)`;});
+  if(!sounding){
+    const chest=playsLive?p.body(cursor):undefined,air=chest?(chest[BODY.left]!+chest[BODY.right]!)/1000:Infinity;
+    put("lock",!note?"The lips are at rest.":q.tongue<.1?"The tongue holds the breath back.":air<.3?"The lungs are empty. The player breathes in when you let go of the key.":"The lips are not swinging.");
+    return;
+  }
+  const tube=slots.z[key]?key:"0",rung=plot.rungOf(plot.peaks(slots,tube).reduce((a,x)=>Math.abs(Math.log(x.hz/hz))<Math.abs(Math.log(a.hz/hz))?x:a).hz,tube);
+  put("lock",`The lips sound the ${ORDINAL[rung]??`${rung}th`} resonance ${key==="0"?"of the open tube":"with valve"+(key.length>1?"s ":" ")+plot.listed([...key])+" down"}.`);
+}
+
+// --- Start --------------------------------------------------------------------------------------------------------------------
+async function prepare(){
+  try{
+    const {stage}=await import("./trumpet/stage"),made=await stage(sheet("space"),el("renderStatus"));
+    if(made){made.build(bore,finish());scene=made;(window as unknown as {trumpet?:unknown}).trumpet=made;}
+  }catch(e){console.warn("Trumpet view",e);}
+  if(!scene)el("renderStatus").textContent="";
+  change(view);foresee();
+}
+/** Once the page is idle and silent, build what the views of the player need. A phone builds it when it is asked for. */
+function foresee(){
+  if(!scene||!ready||matchMedia("(pointer:coarse)").matches)return;
+  const quiet=window.requestIdleCallback??((f:()=>void)=>setTimeout(f,400));
+  quiet(()=>{if(!playing()&&scene?.foresee())foresee();},{timeout:5000});
+}
+function wire(){
+  const modal=el<HTMLDialogElement>("method");
+  btn("about").onclick=()=>{modal.showModal();modal.scrollTop=0;};btn("draft").onclick=()=>{modal.showModal();el("draftNote").scrollIntoView();};btn("close").onclick=()=>modal.close();
+  modal.onclick=e=>{if(e.target===modal)modal.close();};
+  btn("retry").onclick=()=>{if(!bore||outdated)location.reload();else void open();};
+  for(const b of document.querySelectorAll<HTMLButtonElement>("[data-view]"))b.onclick=()=>change(b.dataset.view as View);
+  pick("seat").onchange=()=>void open();
+  pick("model").onchange=()=>{void open();if(playsLive)void goLive();};
+  const playable=import.meta.env.DEV||!!files?.["engine.wasm"];
+  el("modes").hidden=el("liveNote").hidden=!playable;
+  btn("toLive").onclick=()=>{if(!playsLive){void goLive();bring(matchMedia("(max-width:760px)").matches?"keys":"live");}};btn("toPiece").onclick=()=>{leaveLive();bring("transport");};
+  pick("liveSeat").onchange=()=>{void live?.sit(pick("liveSeat").value);refresh();};
+  btn("liveTongue").onclick=e=>live?.tongue(e.timeStamp);btn("freeze").onclick=()=>hold(!live?.frozen);
+  box("back").oninput=()=>{live?.freeze(heldAt+box("back").valueAsNumber*RATE);refresh();};
+  const slide=(by:number)=>{const b=el("keys");b.scrollBy({left:by*b.clientWidth*7/8,behavior:glide()});};
+  btn("lower").onclick=()=>slide(-1);btn("higher").onclick=()=>slide(1);
+  pick("frame").onchange=()=>{scene?.reset(pick("frame").value as Focus);refresh();};
+  btn("reset").onclick=()=>{scene?.reset();refresh();};btn("turn").onclick=()=>{scene?.turn();refresh();};
+  for(const id of ["cut","names","force"])box(id).onchange=refresh;
+  box("ways").onchange=()=>{showWays();refresh();};
+  box("shake").onchange=()=>{showShake();refresh();};
+  box("bones").onchange=()=>{showBones();scene?.reset(box("bones").checked?"bones":"hands");refresh();};
+  btn("moment").onclick=()=>{const p=pages();if(!p||!limb(view))return;const at=MOMENT[view].find(p,cursor/RATE);if(at!==undefined){stop();seekTo(Math.round(at*RATE),true);}};
+  box("compare").onchange=()=>{refresh();if(box("compare").checked)void takeOf(other()).then(refresh).catch(fail);};
+  btn("expand").onclick=()=>press(btn("expand"),document.querySelector("main")!.classList.toggle("large"));
+  btn("begin").onclick=btn("play").onclick=()=>{if(playsLive){leaveLive();start();}else if(playing()||slowRun)stop();else start();};
+  audio.onplay=audio.onpause=()=>{showPlay();refresh();};
+  audio.onended=()=>seekTo(0,true);
+  box("seek").oninput=()=>{loop=false;press(btn("loop"),false);seekTo(box("seek").valueAsNumber);};
+  for(const [i,q] of PHRASES.entries())pick("cue").add(new Option(`${clock(q.at)}  ${q.name}`,String(i)));
+  pick("cue").onchange=()=>{phrase=pick("cue").selectedIndex;seekTo(PHRASES[phrase]!.at*RATE);};
+  btn("loop").onclick=()=>{loop=!loop;press(btn("loop"),loop);const q=PHRASES[phrase]!;if(loop&&(cursor<q.at*RATE||cursor>q.end*RATE))seekTo(q.at*RATE);};
+  pick("speed").onchange=()=>{const n=Number(pick("speed").value),go=playing()||slowRun;setSpeed(n);if(go){if(n===1)slowRun=false;start();}};
+  const step=(n:number)=>seekTo(Math.round(cursor)+n,true);
+  btn("minus").onclick=()=>step(-1);btn("plus").onclick=()=>step(1);
+  const jump=(find:Promise<number|undefined>)=>{const mine=edition;find.then(n=>{if(n!==undefined&&mine===edition)seekTo(n,true);}).catch(fail);};
+  btn("closing").onclick=()=>{stop();const p=pages();if(p){change("lips");jump(p.edge(Math.round(cursor),true));}};
+  btn("valve").onclick=()=>{stop();const p=pages();if(p){change("valves");jump(p.valve(Math.round(cursor)));}};
+  btn("hear").onclick=()=>{const at=Math.round(cursor);if(divisor>1)setSpeed(1);seekTo(Math.max(0,at-1.5*RATE),true);leadTo=at+.3*RATE;start();};
+  addEventListener("keydown",e=>{
+    if(modal.open||e.target instanceof HTMLSelectElement||e.target instanceof HTMLInputElement&&e.target.type!=="checkbox")return;
+    if(playsLive){
+      // The keys play (trumpet/live.ts). The arrows move a picture that is held still, by as little as the engine kept.
+      if(live?.frozen&&(e.key==="ArrowLeft"||e.key==="ArrowRight")){
+        e.preventDefault();const b=box("back");
+        b.valueAsNumber+=(e.key==="ArrowRight"?1:-1)*(e.shiftKey?0.1:Number(b.step));live.freeze(heldAt+b.valueAsNumber*RATE);refresh();
+      }
+      if(e.key==="Escape"&&btn("expand").ariaPressed==="true")btn("expand").click();
+      return;
+    }
+    if(e.key===" "&&!(e.target instanceof HTMLButtonElement)){e.preventDefault();btn("play").click();}
+    if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();step((e.key==="ArrowRight"?1:-1)*(e.shiftKey?RATE:1));}
+    if(e.key==="Escape"&&btn("expand").ariaPressed==="true")btn("expand").click();
+  });
+  new ResizeObserver(refresh).observe(el("scene"));
+}
+async function main(){
+  wire();change("trumpet");
+  // A plot on a canvas does not wait for a font, so it is drawn again with it.
+  void document.fonts.load("12px 'Inter Variable'","♭♯").then(refresh);
+  await openPerformance("Trumpet Voluntary","Two simulated lips, 1.38 m of tube and a church. Watch one vibration at a four-hundredth of its speed.","12");
+  const [device,s,l]=await Promise.all([bytes("./device.txt",files?.["device.txt"]),load<plot.Slots>("slots.json"),load<plot.Lobes>("lobes.json")]);
+  bore=readBore(new TextDecoder().decode(device));slots=s;lobes=l;
+  void prepare();
+  const go=open();requestAnimationFrame(draw);await go;
+}
+main().catch(fail);

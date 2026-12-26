@@ -61,6 +61,9 @@ pub use geometry::QuadraticGeometryControls;
 mod pressure_release;
 pub use pressure_release::PressureReleaseModes;
 
+mod pressure_probe;
+pub use pressure_probe::{PreparedPressureProbe, ProbeLocationLimits};
+
 /// Highest element order accepted; `MAX_ORDER + 1` refuses.
 pub const MAX_ORDER: usize = 4;
 /// Most acoustic modes a window may hold; more refuses (the window is never truncated).
@@ -669,8 +672,10 @@ impl<'c> HelmholtzFe<'c> {
         let mut coo = Coo::new(self.ndof(), self.ndof());
         for &face in faces {
             let rule = self.face_rule(face, &quad)?;
+            // A boundary mass is an original symmetric work form. Integrate
+            // each pair once so P2 roundoff cannot create a different transpose.
             for (i, &gi) in rule.dofs.iter().enumerate() {
-                for (j, &gj) in rule.dofs.iter().enumerate() {
+                for (j, &gj) in rule.dofs.iter().enumerate().skip(i) {
                     let s: f64 = rule
                         .weights
                         .iter()
@@ -678,6 +683,9 @@ impl<'c> HelmholtzFe<'c> {
                         .map(|(w, (a, b))| w * a * b)
                         .sum();
                     coo.push(gi, gj, s);
+                    if i != j {
+                        coo.push(gj, gi, s);
+                    }
                 }
             }
         }

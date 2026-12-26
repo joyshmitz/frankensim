@@ -11,9 +11,8 @@
 //!
 //! Sources: every clamped-membrane shape `J_m(j_mn r/a) cos|sin(m theta)`
 //! with `j_mn <= ZERO_LIMIT` on each head, normalized to unit mean square as
-//! fs-vkplate's `radiation::ModeShape` (duplicated here, since fs-vkplate is
-//! a standalone workspace; the table's `probe` rows let fs-vkplate refuse any
-//! difference). A source's trace is the shape's value at each head panel's
+//! the shared disk eigenbasis (the table's probes guard against version
+//! drift). A source's trace is the shape's value at each head panel's
 //! centroid: outward normal velocity per unit modal rate [m/s].
 //!
 //! Producer: `fs_bem::observation_transfers::BemObservation::new_routed`
@@ -48,9 +47,9 @@
 //! `--workers` declares fs-bem's dense workers (bit-identical for every
 //! count). A bake refused after its solves leaves the rows in
 //! OUT.tsv.refused-rows (exact bits).
-use fs_bem::helmholtz::bc::Admittance;
-use fs_bem::helmholtz::bc::incident::{IncidentField, Monopole, solve_scattering};
-use fs_bem::helmholtz::{Formulation, HelmholtzError, Medium, PanelRule};
+use fs_bem::closed_cylinder::{Region, panels};
+use fs_bem::helmholtz::bc::incident::RigidImagePlane;
+use fs_bem::helmholtz::{HelmholtzError, Medium, PanelRule, locally_baffled_pressure};
 use fs_bem::observation_transfers::{
     BemObservation, ObservationTransferBake, ProducerUncertainty, ReceiverSpec, SourceId,
     TransferDeclaration, TransferError, bake_observation_transfers,
@@ -60,7 +59,9 @@ use fs_bem::radiation_policy::GeometryPolicy;
 use fs_blake3::DomainHasher;
 use fs_math::{c64::C64, det};
 use std::collections::BTreeMap;
-use std::f64::consts::{PI, TAU};
+#[cfg(test)]
+use std::f64::consts::PI;
+use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
 const TABLE_FORMAT: &str = "frankensim.vkplate-closed-body-observer.v1";
@@ -166,101 +167,11 @@ fn card(piece: &str) -> Option<Card> {
 
 // ------------------------------------------------------------------ shapes
 
-/// `J_m(x)`, `x >= 0`, by Miller's backward recurrence normalized with
-/// `1 = J_0 + 2 sum J_2k` (fs-vkplate's `radiation::bessel_j`).
-fn bessel_j(order: usize, x: f64) -> f64 {
-    if x == 0.0 {
-        return if order == 0 { 1.0 } else { 0.0 };
-    }
-    let span = order.max(x as usize);
-    let top = 2 * ((span + 24 + (40.0 * span as f64).sqrt() as usize) / 2);
-    let (mut above, mut at) = (0.0, 1.0);
-    let mut even = if top % 2 == 0 { at } else { 0.0 };
-    let mut value = if order == top { at } else { 0.0 };
-    for k in (1..=top).rev() {
-        let below = 2.0 * k as f64 / x * at - above;
-        above = at;
-        at = below;
-        let index = k - 1;
-        if index == order {
-            value = at;
-        }
-        if index >= 2 && index % 2 == 0 {
-            even += at;
-        }
-        if at.abs() > 1e250 {
-            at *= 1e-250;
-            above *= 1e-250;
-            even *= 1e-250;
-            value *= 1e-250;
-        }
-    }
-    value / (at + 2.0 * even)
-}
-
-fn bessel_zero(order: usize, index: usize) -> f64 {
-    let mut found = 0;
-    let (mut x, step) = (order as f64 + 0.5, 0.05);
-    let mut previous = bessel_j(order, x);
-    loop {
-        let next = x + step;
-        let value = bessel_j(order, next);
-        if previous == 0.0 || previous.signum() != value.signum() {
-            found += 1;
-            if found == index {
-                let (mut lo, mut hi) = (x, next);
-                let lo_sign = previous.signum();
-                for _ in 0..200 {
-                    let mid = 0.5 * (lo + hi);
-                    if mid <= lo || mid >= hi {
-                        break;
-                    }
-                    if bessel_j(order, mid).signum() == lo_sign {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                return 0.5 * (lo + hi);
-            }
-        }
-        x = next;
-        previous = value;
-    }
-}
-
-/// Unit mean-square shape on the unit disk (fs-vkplate's `ModeShape`).
-#[derive(Clone, Debug)]
-struct Shape {
-    m: usize,
-    n: usize,
-    zero: f64,
-    scale: f64,
-}
-
-impl Shape {
-    fn new(m: usize, n: usize) -> Shape {
-        let zero = bessel_zero(m, n);
-        let angular = if m == 0 { 1.0 } else { 2.0_f64.sqrt() };
-        Shape { m, n, zero, scale: angular / bessel_j(m + 1, zero).abs() }
-    }
-    fn value(&self, x: f64, y: f64, sine: bool) -> f64 {
-        let r2 = x * x + y * y;
-        if r2 >= 1.0 || (self.m == 0 && sine) {
-            return 0.0;
-        }
-        if r2 == 0.0 {
-            return if self.m == 0 { self.scale } else { 0.0 };
-        }
-        let r = r2.sqrt();
-        let (c, s) = (x / r, y / r);
-        let (mut re, mut im) = (1.0, 0.0);
-        for _ in 0..self.m {
-            (re, im) = (re * c - im * s, re * s + im * c);
-        }
-        self.scale * bessel_j(self.m, self.zero * r) * if sine { im } else { re }
-    }
-}
+#[path = "../../fs-math/src/special/disk_modes.rs"]
+mod disk_modes;
+use disk_modes::ModeShape as Shape;
+#[cfg(test)]
+use disk_modes::bessel_j;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
@@ -345,6 +256,7 @@ fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
+#[cfg(test)]
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
@@ -356,15 +268,6 @@ fn centroid(t: &[[f64; 3]; 3]) -> [f64; 3] {
 }
 
 impl Mesh {
-    /// Push a triangle oriented so its normal has a positive component on `outward`.
-    fn push(&mut self, mut t: [[f64; 3]; 3], outward: [f64; 3], part: Part, body: usize) {
-        if dot(cross(sub(t[1], t[0]), sub(t[2], t[0])), outward) < 0.0 {
-            t.swap(1, 2);
-        }
-        self.tris.push(t);
-        self.part.push(part);
-        self.body.push(body);
-    }
     fn append(&mut self, other: &Mesh) {
         self.tris.extend_from_slice(&other.tris);
         self.part.extend_from_slice(&other.part);
@@ -373,6 +276,7 @@ impl Mesh {
 }
 
 /// `count` points of the unit circle, the first at angle 0.
+#[cfg(test)]
 fn circle(count: usize) -> Vec<(f64, f64)> {
     (0..count)
         .map(|j| {
@@ -382,91 +286,50 @@ fn circle(count: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Triangulate the annulus between two concentric rings (inner may be one point).
-fn zipper(mesh: &mut Mesh, inner: &[[f64; 3]], outer: &[[f64; 3]], outward: [f64; 3], part: Part) {
-    let (p, q) = (inner.len(), outer.len());
-    if p == 1 {
-        for o in 0..q {
-            mesh.push([inner[0], outer[o], outer[(o + 1) % q]], outward, part, 0);
-        }
-        return;
-    }
-    let (mut i, mut o) = (0, 0);
-    while i < p || o < q {
-        // advance the ring whose next vertex comes first in angle: (o+1)/q <= (i+1)/p
-        if o < q && (i >= p || (o + 1) * p <= (i + 1) * q) {
-            mesh.push([inner[i % p], outer[o % q], outer[(o + 1) % q]], outward, part, 0);
-            o += 1;
-        } else {
-            mesh.push([inner[i % p], outer[o % q], inner[(i + 1) % p]], outward, part, 0);
-            i += 1;
-        }
-    }
-}
-
-/// The rigid closed drum: two polar-ring caps welded to a ringed shell at
-/// exactly shared rim vertices.
+/// The preset owns only the mapping of surface regions to named ports.
 fn drum_body(radius: f64, depth: f64, sectors: usize, cap_rings: usize) -> Mesh {
-    let rim = circle(sectors);
+    let boundary = panels(radius, depth, sectors, cap_rings, SHELL_ASPECT)
+        .expect("the fixed presets fit the panel budget");
     let mut mesh = Mesh::default();
-    for (z, sign, part) in [(0.0, 1.0, Part::Batter), (-depth, -1.0, Part::Resonant)] {
-        let outward = [0.0, 0.0, sign];
-        let mut inner = vec![[0.0, 0.0, z]];
-        for i in 1..=cap_rings {
-            let ring: Vec<[f64; 3]> = if i == cap_rings {
-                rim.iter().map(|&(c, s)| [radius * c, radius * s, z]).collect()
-            } else {
-                let r = radius * i as f64 / cap_rings as f64;
-                let count = ((sectors * i) as f64 / cap_rings as f64).round().max(3.0) as usize;
-                circle(count).into_iter().map(|(c, s)| [r * c, r * s, z]).collect()
-            };
-            zipper(&mut mesh, &inner, &ring, outward, part);
-            inner = ring;
-        }
-    }
-    let panel = TAU * radius / sectors as f64;
-    let rings = (depth / (SHELL_ASPECT * panel)).ceil().max(1.0) as usize;
-    let height = |k: usize| {
-        if k == 0 {
-            0.0
-        } else if k == rings {
-            -depth
-        } else {
-            -depth * k as f64 / rings as f64
-        }
-    };
-    for k in 0..rings {
-        let (z0, z1) = (height(k), height(k + 1));
-        for j in 0..sectors {
-            let (c0, s0) = rim[j];
-            let (c1, s1) = rim[(j + 1) % sectors];
-            let a = [radius * c0, radius * s0, z0];
-            let b = [radius * c1, radius * s1, z0];
-            let c = [radius * c1, radius * s1, z1];
-            let d = [radius * c0, radius * s0, z1];
-            let (sm, cm) = det::sin_cos(TAU * (j as f64 + 0.5) / sectors as f64);
-            let outward = [cm, sm, 0.0];
-            mesh.push([a, b, c], outward, Part::Shell, 0);
-            mesh.push([a, c, d], outward, Part::Shell, 0);
-        }
+    for panel in boundary {
+        mesh.tris.push(panel.vertices);
+        mesh.body.push(0);
+        mesh.part.push(match panel.region {
+            Region::PositiveCap => Part::Batter,
+            Region::NegativeCap => Part::Resonant,
+            Region::Wall => Part::Shell,
+        });
     }
     mesh
 }
 
-/// Mirror image across the floor plane, winding reversed (still outward).
-fn mirror_point(p: [f64; 3], point: [f64; 3], normal: [f64; 3]) -> [f64; 3] {
-    let d = dot(sub(p, point), normal);
-    std::array::from_fn(|i| p[i] - 2.0 * d * normal[i])
-}
-
 fn mirrored(mesh: &Mesh, point: [f64; 3], normal: [f64; 3]) -> Mesh {
+    let plane = RigidImagePlane::new(point, normal).expect("the drum card has a unit floor");
     let mut out = mesh.clone();
     for t in out.tris.iter_mut() {
-        let m = t.map(|p| mirror_point(p, point, normal));
-        *t = [m[0], m[2], m[1]];
+        *t = plane.image_triangle(*t);
     }
     out.body.iter_mut().for_each(|b| *b = 1);
     out
+}
+
+#[test]
+fn floor_image_preserves_existing_drum_panel_bits() {
+    for name in ["kick", "snare", "snare-off", "tom-12", "tom-14"] {
+        let card = card(name).unwrap();
+        let real = drum_body(card.radius, card.depth, SECTORS, CAP_RINGS);
+        let image = mirrored(&real, card.floor.0, card.floor.1);
+        let (point, normal) = card.floor;
+        for (triangle, reflected) in real.tris.iter().zip(image.tris) {
+            for (vertex, actual) in [triangle[0], triangle[2], triangle[1]].into_iter().zip(reflected) {
+                let distance = dot(sub(vertex, point), normal);
+                let expected = std::array::from_fn(|i| vertex[i] - 2.0 * distance * normal[i]);
+                assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+            }
+        }
+        assert_eq!(image.part, real.part);
+        assert!(image.body.iter().all(|&body| body == 1));
+    }
 }
 
 /// The drum and (with a floor) its image body.
@@ -512,6 +375,7 @@ fn receiver(mic: [f64; 3]) -> ReceiverSpec {
 
 /// Pressure [source][receiver] for each field (p rows only), routed CBIE,
 /// refused above the CBIE band.
+#[cfg(test)]
 fn forward(
     surface: &SpherePanels,
     gas: (f64, f64),
@@ -536,62 +400,19 @@ fn forward(
         PanelRule::Triangle { max_pairs: n * n },
     )
     .map_err(|e| format!("observation admission: {e}"))?;
-    let policy = GeometryPolicy::new(surface).map_err(|e| e.to_string())?;
-    if policy.formulation(omega / gas.1).map_err(|e| e.to_string())? != Formulation::PlainCbie {
-        return Err(format!("{:.1} Hz is above the CBIE band; refused", omega / TAU));
-    }
-    let row = obs.frequency_sample(omega).map_err(|e| e.to_string())?;
+    let row = obs.plain_cbie_sample(omega).map_err(|e| e.to_string())?;
     Ok(row.chunks(4 * receivers.len()).map(|s| s.chunks(4).map(|c| c[0]).collect()).collect())
 }
 
-/// Baffled Rayleigh hearing (today's fs-vkplate `Mic`, on panels): each head
-/// panel facing a target radiates 2G, the others are skipped.
-fn baffled(mesh: &Mesh, surface: &SpherePanels, gas: (f64, f64), field: &[f64], targets: &[[f64; 3]], omega: f64) -> C64 {
-    let k = omega / gas.1;
-    let mut total = C64::ZERO;
-    for i in 0..mesh.tris.len() {
-        if field[i] == 0.0 || mesh.body[i] != 0 {
-            continue;
-        }
-        let (c, n, area) = (surface.centroids()[i], surface.normals()[i], surface.areas()[i]);
-        for &x in targets {
-            let d = sub(x, c);
-            if dot(d, n) <= 0.0 {
-                continue;
-            }
-            let r = norm(d);
-            let (s, co) = det::sin_cos(k * r);
-            total = total + C64::new(co, s).scale(field[i] * area * 2.0 / (4.0 * PI * r));
-        }
-    }
-    C64::new(0.0, -omega * gas.0) * total
-}
-
-/// The same transfers by reciprocity: a unit point source at the microphone
-/// scattered by every body (PlainCbie, the finite-source owner), its total
-/// surface pressure integrated against each trace.
-fn reverse(surface: &SpherePanels, gas: (f64, f64), traces: &[Vec<f64>], mic: [f64; 3], omega: f64) -> Result<Vec<C64>, String> {
-    let monopole = [Monopole { position_m: mic, volume_velocity_m3_s: C64::new(1.0, 0.0) }];
-    let scattered = solve_scattering(
-        surface,
-        omega / gas.1,
-        medium(gas),
-        Admittance::Rigid,
-        IncidentField::Monopoles(&monopole),
-        CLEARANCE_M,
-        Formulation::PlainCbie,
-    )
-    .map_err(|e| format!("reciprocal scattering: {e}"))?;
-    let p = scattered.solution().total_pressure_pa();
-    Ok(traces
-        .iter()
-        .map(|t| {
-            t.iter()
-                .zip(&p)
-                .zip(surface.areas())
-                .fold(C64::ZERO, |s, ((&v, &pp), &a)| s + pp.scale(v * a))
-        })
-        .collect())
+/// The comparison already includes the microphone image, so silence the
+/// mirrored source panels. The full boundary solve keeps both bodies.
+fn baffled(mesh: &Mesh, surface: &SpherePanels, gas: (f64, f64), field: &[f64], targets: &[[f64; 3]], omega: f64)
+    -> Result<C64, HelmholtzError>
+{
+    let real: Vec<_> = field.iter().zip(&mesh.body)
+        .map(|(&value, &image)| if image == 0 { value } else { 0.0 })
+        .collect();
+    locally_baffled_pressure(surface, medium(gas), &real, targets, omega)
 }
 
 fn db(z: C64) -> f64 {
@@ -725,6 +546,18 @@ fn bake(piece: &str, fs: f64, dump: Option<&str>) -> Result<Bake, String> {
         ),
     );
 
+    let n_panels = surface.areas().len();
+    let obs = BemObservation::new_routed(
+        &surface,
+        medium(gas),
+        &ids,
+        &traces,
+        &[receiver(card.mic)],
+        CLEARANCE_M,
+        PanelRule::Triangle { max_pairs: n_panels * n_panels },
+    )
+    .map_err(|e| format!("observation admission: {e}"))?;
+
     // Both ways, at four frequencies up to f_x.
     let mut eps = 0.0_f64;
     let mut eps_lines = Vec::new();
@@ -733,8 +566,9 @@ fn bake(piece: &str, fs: f64, dump: Option<&str>) -> Result<Bake, String> {
     // round above the CBIE limit, and that bin is refused, not rerouted.
     for fraction in [0.25, 0.5, 0.75, TOP_CHECK] {
         let omega = TAU * fraction * f_x;
-        let fwd: Vec<C64> = forward(&surface, gas, &ids, &traces, &[card.mic], omega)?.into_iter().map(|r| r[0]).collect();
-        let rev = reverse(&surface, gas, &traces, card.mic, omega)?;
+        let row = obs.plain_cbie_sample(omega).map_err(|e| e.to_string())?;
+        let fwd: Vec<C64> = row.chunks_exact(4).map(|p| p[0]).collect();
+        let rev = obs.reciprocal_pressure(0, omega).map_err(|e| e.to_string())?;
         let scale = fwd.iter().fold(0.0_f64, |m, z| m.max(z.abs()));
         let worst = fwd
             .iter()
@@ -755,14 +589,17 @@ fn bake(piece: &str, fs: f64, dump: Option<&str>) -> Result<Bake, String> {
 
     // Crossover step: closed body over baffled Rayleigh for the batter's
     // (0,1) and (0,2) at TOP_CHECK f_x, heard at the microphone and its image.
-    let image_mic = mirror_point(card.mic, card.floor.0, card.floor.1);
+    let image_mic = RigidImagePlane::new(card.floor.0, card.floor.1)
+        .map_err(|e| e.to_string())?
+        .image_point(card.mic);
     let mut steps = Vec::new();
     for n in [1, 2] {
         let i = sources
             .iter()
             .position(|s| s.head == Part::Batter && s.shape.m == 0 && s.shape.n == n)
             .ok_or("missing batter (0,n)")?;
-        let r = baffled(&mesh, &surface, gas, &traces[i], &[card.mic, image_mic], TAU * TOP_CHECK * f_x);
+        let r = baffled(&mesh, &surface, gas, &traces[i], &[card.mic, image_mic], TAU * TOP_CHECK * f_x)
+            .map_err(|e| e.to_string())?;
         steps.push(db(at_fx[i]) - db(r));
     }
     note(
@@ -786,17 +623,6 @@ fn bake(piece: &str, fs: f64, dump: Option<&str>) -> Result<Bake, String> {
         ),
     );
 
-    let n_panels = surface.areas().len();
-    let obs = BemObservation::new_routed(
-        &surface,
-        medium(gas),
-        &ids,
-        &traces,
-        &[receiver(card.mic)],
-        CLEARANCE_M,
-        PanelRule::Triangle { max_pairs: n_panels * n_panels },
-    )
-    .map_err(|e| format!("observation admission: {e}"))?;
     let mut all_ids = ids.clone();
     all_ids.push(SourceId::StructuralMode(COMPLEMENT_SOURCE.into()));
     let mut delays = obs.geometric_delays_s();
@@ -835,10 +661,7 @@ fn bake(piece: &str, fs: f64, dump: Option<&str>) -> Result<Bake, String> {
                 if let Some(row) = rows.get(&omega.to_bits()) {
                     return Ok(row.clone());
                 }
-                if policy.formulation(omega / gas.1)? != Formulation::PlainCbie {
-                    return Err(HelmholtzError::BadParameter { what: "a bake bin above the CBIE band" });
-                }
-                let mut row = obs.frequency_sample(omega)?;
+                let mut row = obs.plain_cbie_sample(omega)?;
                 row.extend([complement_row(omega, fs), C64::ZERO, C64::ZERO, C64::ZERO]);
                 rows.insert(omega.to_bits(), row.clone());
                 if rows.len() % 10 == 0 {

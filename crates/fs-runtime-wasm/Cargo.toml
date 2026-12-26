@@ -1,0 +1,46 @@
+[package]
+name = "fs-runtime-wasm"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "Wasm32 browser and Node binding over the generic fs-runtime kernel."
+
+[workspace]
+
+[lib]
+name = "fs_runtime_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[package.metadata.frankensim]
+layer = "L6"
+
+[features]
+default = []
+# Offline comparison of fixed-support instruments on the composition kernel.
+performance = ["fs-runtime/performance"]
+# Optional physics owners used by the Observatory transient gallery.
+gallery = [
+    "fs-runtime/aero-slices",
+    "fs-runtime/cht-slices",
+    "fs-runtime/conduction-slices",
+    "fs-runtime/machine-slices",
+    "fs-runtime/nuclear-slices",
+]
+# Opt in to MJCF/URDF/.mjz robotics simulation, interactive Studio pacing/history,
+# depth-camera rendering, signed distance queries, and DebugScene JSON overlays.
+robotics = ["fs-runtime/robotics-import"]
+# Opt in to mixed 2D curved-rest shell + 3D hyperelastic tetrahedral `<flexcomp>`
+# deformables coupled with articulated rigid robots, cloth self-collision, and
+# multi-flex deformable-to-deformable contact.
+robotics-flex = ["robotics", "fs-runtime/robotics-flex"]
+
+[dependencies]
+fs-runtime = { path = "../fs-runtime" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+asupersync = { path = "../../../asupersync", default-features = false, features = ["wasm-browser-prod"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

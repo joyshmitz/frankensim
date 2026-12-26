@@ -1,0 +1,130 @@
+[package]
+name = "fs-runtime"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Generic runtime binding over the composition kernel: load, interactive inputs, zero-allocation stepping and AudioWorklet rendering, generated probe descriptors, ledger, and refusals."
+
+[package.metadata.frankensim]
+layer = "L6"
+
+[features]
+# Fixed-support plucked strings and board on the shared sample clock.
+performance = ["dep:fs-pluck-live"]
+# Opt in to spatial FE thermal bodies and nonmatching contact in assembly files.
+conduction-slices = ["fs-system/conduction-slices"]
+# Opt in to voxel CHT and 2-D LBM FSI components in assembly files.
+cht-slices = ["fs-system/cht-slices"]
+# Opt in to lumped point-reactor nuclear fuel components in assembly files.
+nuclear-slices = ["fs-system/nuclear-slices"]
+# Opt in to lifting-surface flight bodies and axial rotor components in assembly files.
+aero-slices = ["fs-system/aero-slices"]
+# Opt in to planar linkages, cam followers and rotating-machine monitors in assembly files.
+machine-slices = ["fs-system/machine-slices"]
+# Opt in to [F] frontier octree-SDF vertex tactile & spherical touch-grid sensors (bead k6d9k.37).
+tactile-sensors = ["dep:fs-math", "dep:fs-rep-sdf"]
+# Opt in to unified multi-robot / dynamic-prop RoboticsWorld facade (SAP + dispatch + discrete_metric + primal_proximal + sensors).
+robotics-world = [
+    "tactile-sensors",
+    "dep:fs-contact",
+    "dep:fs-ga",
+    "dep:fs-geom",
+    "dep:fs-math",
+    "dep:fs-mbd",
+    "dep:fs-query",
+    "dep:fs-viz",
+]
+# Opt in to direct MJCF/URDF -> RoboticsWorld scene loading (geoms, pairs, excludes, equalities, tendons, actuators, sensors, keyframes).
+robotics-import = [
+    "robotics-world",
+    "dep:fs-io",
+    "dep:fs-mbd-material",
+]
+# Opt in to trajectory-level system identification over LoadedRoboticsScene
+# (fs-opt::sysid box-LM/Huber/Cauchy + apply_delayed_ts_window + Rucker-Wensing LogCholeskyInertia).
+robotics-sysid = [
+    "robotics-import",
+    "dep:fs-opt",
+]
+# Opt in to mixed 2D shell + 3D hyperelastic tetrahedral <flexcomp> deformables coupled
+# directly with LoadedRoboticsScene rigid/mocap geoms via K6 metric-carried passive contact.
+robotics-flex = [
+    "robotics-import",
+    "fs-contact/ipc-al",
+    "fs-mbd-material/flexcomp-deformables",
+    "dep:fs-solid",
+]
+
+[dependencies]
+fs-alloc = { path = "../fs-alloc" }
+fs-contact = { path = "../fs-contact", optional = true }
+# Probe history channels (delayed, held and multi-rate readouts).
+fs-control = { path = "../fs-control" }
+fs-exec = { path = "../fs-exec" }
+fs-fsim = { path = "../fs-fsim" }
+fs-ga = { path = "../fs-ga", optional = true }
+fs-geom = { path = "../fs-geom", optional = true }
+fs-io = { path = "../fs-io", optional = true }
+fs-matdb = { path = "../fs-matdb" }
+fs-math = { path = "../fs-math", optional = true }
+fs-mbd = { path = "../fs-mbd", optional = true }
+fs-mbd-material = { path = "../fs-mbd-material", optional = true }
+fs-opt = { path = "../fs-opt", optional = true }
+fs-pluck-live = { path = "../fs-pluck-live", features = ["kernel"], optional = true }
+fs-ports = { path = "../fs-ports" }
+fs-qty = { path = "../fs-qty" }
+fs-query = { path = "../fs-query", optional = true }
+fs-rep-sdf = { path = "../fs-rep-sdf", optional = true }
+fs-scenario = { path = "../fs-scenario" }
+fs-solid = { path = "../fs-solid", optional = true }
+fs-system = { path = "../fs-system", features = ["plate-slices"] }
+fs-viz = { path = "../fs-viz", optional = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+fs-blake3 = { path = "../fs-blake3" }
+fs-contact = { path = "../fs-contact" }
+fs-dcontact = { path = "../fs-dcontact", features = ["component"] }
+fs-ga = { path = "../fs-ga" }
+fs-geom = { path = "../fs-geom" }
+fs-io = { path = "../fs-io" }
+fs-math = { path = "../fs-math" }
+fs-mbd = { path = "../fs-mbd" }
+fs-mbd-material = { path = "../fs-mbd-material" }
+fs-query = { path = "../fs-query" }
+fs-roofline = { path = "../fs-roofline" }
+fs-solver = { path = "../fs-solver" }
+fs-time = { path = "../fs-time" }
+fs-viz = { path = "../fs-viz" }
+
+[[test]]
+name = "fuel_pin_reactivity_step"
+required-features = ["nuclear-slices"]
+
+[[test]]
+name = "fuel_pin_fe_centreline"
+required-features = ["nuclear-slices", "conduction-slices"]
+
+[[test]]
+name = "rotor_spinup_bearing"
+required-features = ["aero-slices"]
+
+[[test]]
+name = "glider_phugoid"
+required-features = ["aero-slices"]
+
+[[test]]
+name = "planar_four_bar_linkage"
+required-features = ["machine-slices"]
+
+[[test]]
+name = "robotics_oracle_deck"
+required-features = ["robotics-import"]
+
+[[test]]
+name = "franken_robotics_boundary"
+required-features = ["robotics-import"]

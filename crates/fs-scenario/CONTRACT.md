@@ -10,6 +10,10 @@ Ambition tags: typed BCs/frames/signals/combos [S]; seeded ensembles
 (Dryden, Kanai–Tajimi, Carreau bands) [S]; canonical IR [S]; persistent entity
 identity with rebinding receipts [S].
 
+## Geometry-bound spatial boundary-condition fields (`spatial_bc`, bead `frankensim-sj31i.40`)
+
+`spatial_bc` extends the uniform typed scalar/vector/tensor execution lanes with geometry-bound spatially varying boundary fields (`SpatialBoundaryField`, `BoundarySupport`, `AdmittedSpatialBcToken`). Every profile carries explicit rank (`Scalar`/`Vector`/`Tensor`), SI `Dims`, `ComponentFrame` (`WorldCartesian`, `NamedFrame(FrameId)`, `SurfaceNormalTangent`), `NormalConvention` (`OutwardUnit`/`InwardUnit`), `OrientationParity`, and optional `TimeModulation`, and is refused without an explicit validated `BoundarySupport` (positive quadrature measure weights and right-handed orthonormal surface triads). `admit_spatial_bc` enforces the `(Physics, BcKind)` rank/dimension/parity contract (keeping integrated totals such as `MassFlowInlet` distinct from pointwise flux densities) and emits structured `SpatialBcDiagnostic` records naming expected rank, dimensions, frame, support, measure, sign convention, and suggested repair. `certify_profile_integral` / `normalize_profile_to_total` certify and normalize surface flux integrals against declared totals; `verify_chart_seam_consistency` checks world-frame continuity across multi-chart atlas seams; `conservative_transfer_to_support` transfers fields across coarse/fine or remeshed supports with exact componentwise surface-integral conservation; and `to_canonical_bytes`/`from_canonical_bytes` provide deterministic canonical wire round-trips. Verified in `crates/fs-scenario/tests/spatial_bc.rs`.
+
 ## Oriented scalar execution
 
 `ScalarPayload::oriented_scalar_at` shares the existing scalar history and
@@ -127,8 +131,20 @@ flagships.
   calibration authority, global topology certificate or specimen fidelity is
   implied by these generators.
 
-- `assembly` (IRP M6.1-W1a) is the generic, frozen `scenario.assembly` v1
-  sidecar bound to the exact canonical scenario IR hash (route B). Its parts
+- `assembly` (IRP M6.1-W1a; frozen at `scenario.assembly` v2 under bead
+  `frankensim-rc-1109-root-3gc12.11.6`) is the generic, frozen `scenario.assembly`
+  v2 sidecar bound to the exact canonical scenario IR hash (route B), superseding
+  legacy v1 with an explicit receipted `AssemblyDescription::migrate_v1` migration
+  (`LEGACY_ASSEMBLY_DESCRIPTION_SCHEMA_VERSION = 1` -> `ASSEMBLY_DESCRIPTION_SCHEMA_VERSION = 2`,
+  artifact kind `scenario-assembly-v2`). V2 adds a canonical length-framed named
+  typed-extension channel supporting the promoted `draft-assembly` section
+  (`AssemblyDescription::from_draft` / `with_draft` / `draft`) while refusing unknown
+  section names explicitly via `AssemblyError::UnknownSection`. Direct v2 decoding
+  refuses legacy v1 bytes (`UnknownVersion { found: 1 }`), while `migrate_v1` emits
+  an immutable `AssemblyMigrationReceipt` (`old_hash`, `new_hash`, rule
+  `PromoteV1ToV2WithExtensionChannel`) that `Performance::from_v1_bytes_and_rebind`,
+  `Performance::rebind_migrated_description`, and `gesture::rebind_migrated_aliases`
+  consume to re-bind downstream artifacts without losing provenance. Its parts
   cover strings, shells, solids, ducts, cavities, valve patterns and driven
   bodies; interfaces cite power-port schemas or contact/glue laws by content
   identity. Geometry names a parametric generator with dimensioned values or
@@ -148,19 +164,35 @@ flagships.
   the new sidecar: the old positional `scenario.ir` has no catalog/tolerance
   encoding. `attach_to_ir` retains exact source and canonical identities and
   an `AssemblyAttachmentReceipt` naming every applied dimension,
-  canonicalization, preservation and attachment rule. Existing scenario v1/v2
-  decode and canonical hashes are unchanged.
+  canonicalization, preservation and attachment rule (`AttachAssemblyV2`).
+  The additive `scenario.ir` minor bump adds `Physics::{RigidBody,Contact}` and
+  optional `Environment::{relative_humidity,fluid_medium}` (omitted when `None`
+  from both IR and `Debug` formatting so existing v1/v2 decode, canonical hashes,
+  and benchmark receipt hashes are bit-identical).
 
-  G0/G3/G5 tests in `tests/assembly_description.rs` cover every part/interface
-  kind, round-trip bytes/hash, IR pins, typed refusals, cap/cap+1, rename receipts
-  and bounded decoding. `sc_013_measured_tolerance_source_minor_bump_decodes_prior_with_receipt`
-  covers the additive authority/attachment route with existing migration receipts.
+  G0/G3/G5 tests in `tests/assembly_description.rs` (`ad_001`–`ad_013`) cover every
+  part/interface kind, round-trip bytes/hash, IR pins, typed refusals, cap/cap+1,
+  rename receipts, bounded decoding, `v1 -> v2` migration + `Performance`/gesture
+  re-binding (`ad_012`), and promoted `draft-assembly` + unknown-section refusal
+  (`ad_013`). `sc_013_measured_tolerance_source_minor_bump_decodes_prior_with_receipt`
+  and `sc_014_rigid_body_contact_physics_and_environment_minor_bump` cover the
+  additive authority/attachment and environment/physics minor-bump routes.
   This pure, finite metadata codec performs no simulation, file I/O, material
   resolution or geometry reconstruction; it has no unsafe boundary or new runtime
   dependency. No scientific validity, calibration authenticity, module-domain
   admission, legal source rights or playable instrument is implied. Rendering
   and its cancellation/refinement obligations remain downstream; no runtime
   kernel or mandatory compute scope is introduced by this schema item.
+
+- `assembly::draft::JointKind::Free` admits an unconstrained root joint whose
+  parent is the assembly root. The child part retains its declared initial
+  world pose and linear/angular velocity. A free joint has a zero axis and
+  refuses scalar pitch, limits, damping, stiffness, spring, and rest parameters.
+  The promoted `draft-assembly` wire appends joint-kind tag `4`; existing tags
+  `0`–`3` and existing assembly bytes are unchanged. Admission and serialization
+  declare the state only; the `fs-mbd` owner and `fs-system` lowering supply the
+  dynamics. `assembly_draft` checks full state/wire round trips and refusals;
+  `draft_wire` pins all five joint-kind tags.
 
 - `acoustic` — description-only types for composing generic physics
   (`AmbientGas`, `PrestressedString` as a 1-D prestressed waveguide
@@ -581,7 +613,9 @@ flagships.
   bow trajectories, hammer-strike events, sustain/una-corda/sostenuto
   pedal states, TERMINATION SWAPS by content digest with a D17 fade,
   and breath controls (pressure, pre-stress, rest aperture, jet
-  speed/angle). UNIT DISCIPLINE is type-level: each target names the
+  speed, angle, lip-to-edge distance, exit width and height). The last
+  three use length-valued paths `jet_length`, `jet_width` and `jet_height`.
+  UNIT DISCIPLINE is type-level: each target names the
   ONE `GestureValue` variant it accepts, so a pressure literally cannot
   enter a length control (`UnitMismatch` at admission). Bow normal load
   must be finite and nonnegative in both initial values and events;
@@ -2041,3 +2075,17 @@ parallel to mean flow. Under its existing scalar gradient-diffusion closure,
 `g dot grad(T)=0`, so no extra buoyant k production is introduced. No transverse
 stratification, axial heat transport, variable material, gravitational-potential
 inventory, transition or empirical general mixed-convection accuracy is claimed.
+
+## Nuclear physics token and `draft-nuclear` v2 minor extension (`3gc12.11.21.4`)
+
+- `assembly::draft::PhysicsDomain::Nuclear` (`"nuclear"`, wire tag `7`) adds the nuclear physics domain label without altering existing domain tags.
+- `DraftPartDecl::nuclear_data: Option<MaterialRef>` carries `:nuclear-data "<card>"` (required whenever `physics` contains `PhysicsDomain::Nuclear`, refused otherwise). `DraftInitialState::fission_power: Option<QtyAny>` carries optional initial fission power (`[2, 1, -3, 0, 0, 0]` W, finite and nonnegative). Both fields are omitted from `fmt::Debug` when `None` so existing non-nuclear `DraftAssembly::content_hash()` digests remain bit-identical.
+- In frozen `scenario.assembly` v2 (`ASSEMBLY_DESCRIPTION_SCHEMA_VERSION = 2`), nuclear fields serialize in the sorted typed named extension section `SECTION_DRAFT_NUCLEAR = "draft-nuclear"` only when at least one part sets `nuclear_data` or `fission_power`, keeping non-nuclear v2 wire bytes bit-identical (minor extension per `schema-policy.json`). Empty, unsorted, out-of-bounds, or orphaned `draft-nuclear` sections refuse explicitly.
+
+## Aerodynamics physics token, `Planform`/`Rotor` primitives, and `draft-aero` v2 minor extension (`3gc12.11.20.5`)
+
+- `assembly::draft::PhysicsDomain::Aerodynamics` (`"aerodynamics"`, wire tag `8`) adds the aerodynamics physics domain label without altering existing domain tags.
+- `PrimitiveShape::Planform` (wire tag `4`, generator `"Primitive.Planform.draft.v1"`) carries trapezoidal wingspan `span`, `root_chord`, `tip_chord` (`LENGTH`, `> 0`), `sweep` and `dihedral` (`Dims::NONE` [rad], `|.| < pi/2`), `twist` (`Dims::NONE` [rad], `|.| <= pi/2`), `camber` (`Dims::NONE`, `[0, 0.25]`), and airfoil section card reference `section: MaterialRef`. `PrimitiveShape::Rotor` (wire tag `5`, generator `"Primitive.Rotor.draft.v1"`) carries `radius` (`LENGTH`, `> 0`), `hub_radius` (`LENGTH`, `0 <= hub_radius < radius`), `blades` (`>= 1`), non-empty strictly ascending radial `chord` `(r/R, c [m])` and `twist` `(r/R, theta [rad])` tables over `[hub_radius/radius, 1]` (`|theta| <= pi/2`), and `section: MaterialRef`. Exact projected area, mean aerodynamic chord, aspect ratio, solid mass, and diagonal inertia helpers take explicit density and section thickness parameters with zero hidden defaults.
+- `DraftEnvironment::wind: Option<[QtyAny; 3]>` carries optional uniform ambient wind `[u, v, w]` (`[1, 0, -1, 0, 0, 0]` m/s). It is omitted from `fmt::Debug` when `None` so existing non-aero `DraftAssembly::content_hash()` digests remain bit-identical.
+- In frozen `scenario.assembly` v2 (`ASSEMBLY_DESCRIPTION_SCHEMA_VERSION = 2`), `DraftEnvironment::wind` serializes in the sorted typed named extension section `SECTION_DRAFT_AERO = "draft-aero"` (lexicographically before `"draft-assembly"`) only when `wind.is_some()`, keeping non-aero v2 wire bytes bit-identical (minor extension per `schema-policy.json`). Empty, unsorted, trailing-byte, or orphaned `draft-aero` sections refuse explicitly.
+- `assembly::draft::JointKind::Ball` (appended wire tag `5`, preserving tags `0..=4`) admits a spherical three-DOF joint on the root or any parent part with zero `axis`, no `pitch`/`spring`/`rest`, and optional cone half-angle limits `(0, max_angle_rad]` with `0 < max_angle_rad <= pi`. Optional `DraftPartDecl::gravcomp: Option<f64>` (finite, requiring `PhysicsDomain::Mechanics`) and `JointDecl::{armature, frictionloss}: Option<QtyAny>` (finite, nonnegative, matching `[kg*m^2]`/`[N*m]` for revolute/helical/ball and `[kg]`/`[N]` for prismatic; refused on `Free` and `Fixed`) are omitted from `fmt::Debug` when `None` (preserving existing draft hashes) and serialize in sorted typed named extension section `SECTION_DRAFT_MECHANICS = "draft-mechanics"` (`"draft-assembly" < "draft-mechanics" < "draft-nuclear"`) only when present (keeping existing v2 wire bytes bit-identical; empty, unsorted, out-of-bounds, non-finite, trailing-byte, and orphaned sections refuse).

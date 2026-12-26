@@ -10,7 +10,7 @@ import { LineChart, type Series } from "./chart";
 import { BoardView, buildKeyboard, type PianoModel } from "./board3d";
 import { ModalViewer } from "./modal3d";
 import { SoundboardMixer } from "./mixer";
-import { dpr, el, fmt, fmtSci, hidpi, json, noteName, onVisible, sciNode, asset } from "./util";
+import { dpr, el, fmt, fmtSci, hidpi, json, noteName, onVisible, onWidthChange, sciNode, asset } from "./util";
 
 // Right after a deploy, the CDN can serve the new page a little before the new lazily loaded chunks it names
 // (Cloudflare took up to a minute), and a browser never retries a module import that failed once. Vite reports
@@ -43,6 +43,12 @@ const pianoP = json<PianoModel>(asset("data/piano-model.json"));
 
 // ------------------------------------------------------------------- navigation
 function initNav(): void {
+  if (import.meta.env.VITE_HAS_HARPSICHORD) {
+    const link = document.createElement("a");
+    link.href = "./harpsichord.html";
+    link.textContent = "Explore the harpsichord";
+    document.querySelector('.topnav a[href="./cello.html"]')?.after(link);
+  }
   const links = $$<HTMLAnchorElement>(".topnav a");
   const byId = new Map(links.map((a) => [a.getAttribute("href")!.slice(1), a]));
   const io = new IntersectionObserver((entries) => {
@@ -114,7 +120,7 @@ async function initHero(): Promise<void> {
     g.font = `${10 * dpr()}px "JetBrains Mono", monospace`;
     g.fillText(`left microphone · peak ${fmt(peak)} Pa`, 8 * dpr(), 13 * dpr());
   };
-  new ResizeObserver(() => drawScope(player.time)).observe(scope);
+  onWidthChange(scope, () => drawScope(player.time));
   const clock = $("#hero-clock")!;
   const hud = $("#hero-hud-right")!;
   player.onTime = (t) => {
@@ -236,7 +242,8 @@ async function initCharts(): Promise<void> {
       const peak = Math.max(...bv.v.map(Math.abs)) || 1;
       const n = bv.t.findIndex((v) => v > 0.03);
       const end = n < 0 ? bv.t.length : n;
-      s.push({ label: `${["pp 0.6", "mf 2.0", "ff 4.5"][i]} m/s (peak ${fmt(peak * 1000)} mm/s)`, color: SPEED[i]!, x: bv.t.slice(0, end).map((v) => v * 1000), y: bv.v.slice(0, end).map((v) => v / peak + (2 - i) * 2.2), width: 1.4 });
+      s.push({ label: `${["pp 0.6", "mf 2.0", "ff 4.5"][i]} m/s (peak ${fmt(peak * 1000)} mm/s)`, color: SPEED[i]!, x: bv.t.slice(0, end).map((v) => v * 1000), y: bv.v.slice(0, end).map((v) => v / peak + (2 - i) * 2.2), width: 1.4,
+        readout: (index) => `${fmt(bv.v[index]! * 1000)} mm/s` });
     });
     new LineChart(bridge, { xLabel: "time [ms]", yLabel: "bridge velocity / peak (offset)", aspect: 0.62, xFormat: (v) => v.toFixed(0), yFormat: () => "" }, $('[data-legend="bridge"]')).set(s);
   });
@@ -302,6 +309,27 @@ function initLive(): void {
   // The sections only build DOM here; no wasm is fetched until a Start button is pressed.
   const kit = $("#live-kit-root");
   const piano = $("#live-piano-root");
+  const panel = $<HTMLDetailsElement>("#live-drum");
+  const drum = $("#live-drum-root");
+  if (panel && drum) {
+    // The 3D stage only needs a WebGL context when someone opens it.
+    const mount = async (): Promise<void> => {
+      if (!panel.open || drum.dataset.liveDrum) return;
+      try {
+        const section = await import("./live/drumSection");
+        if (panel.open) section.mountLiveDrum(drum);
+      } catch {
+        drum.textContent = "The drum controls could not load. Close and reopen the panel to retry.";
+      }
+    };
+    panel.addEventListener("toggle", () => void mount());
+    const openLinkedPanel = (): void => {
+      if (location.hash === "#live-drum") panel.open = true;
+    };
+    window.addEventListener("hashchange", openLinkedPanel);
+    openLinkedPanel();
+    if (panel.open) void mount();
+  }
   const opened = (root: HTMLElement): void => {
     const d = root.querySelector<HTMLDetailsElement>("details.evidence");
     if (d) d.open = true;

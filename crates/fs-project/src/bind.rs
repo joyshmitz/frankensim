@@ -350,6 +350,13 @@ fn render_uncertainty(uncertainty: &UncertaintyModel) -> String {
             fraction,
             confidence,
         } => format!("±{fraction} (relative) @ confidence {confidence}"),
+        UncertaintyModel::Range {
+            half_width,
+            relative,
+        } => format!(
+            "±{half_width}{} (the source gives no confidence level)",
+            if *relative { " (relative)" } else { "" }
+        ),
     }
 }
 
@@ -904,7 +911,15 @@ fn resolve_card_properties(
     let mut clean = true;
     for property in properties {
         match resolve_property(
-            resolution, &target, claims, &card_hex, range, pin, axis, property, declared_interface_state,
+            resolution,
+            &target,
+            claims,
+            &card_hex,
+            range,
+            pin,
+            axis,
+            property,
+            declared_interface_state,
         ) {
             Some(row) => resolved.push(row),
             None => clean = false,
@@ -916,7 +931,8 @@ fn resolve_card_properties(
             card: card_hex,
             card_identity,
             declared_source,
-            declared_interface_state: declared_interface_state.map(crate::spec::InterfaceState::render),
+            declared_interface_state: declared_interface_state
+                .map(crate::spec::InterfaceState::render),
             range_lo: range.lo,
             range_hi: range.hi,
             pinned_claim: pin.map(|claim| claim.0.to_hex()),
@@ -939,7 +955,9 @@ fn resolve_property(
     let EnvelopeAnswer {
         lower: low,
         upper: high,
-    } = query_range(resolution, target, claims, axis, range, pin, property, state)?;
+    } = query_range(
+        resolution, target, claims, axis, range, pin, property, state,
+    )?;
     let sample = &low.evidence.value;
     if sample.dims != property.dims {
         resolution.violations.push(violation(
@@ -1046,7 +1064,14 @@ fn query_range(
     );
     let answer = match state {
         Some(state) => crate::interface_state::query_envelope(
-            claims, &property.property, state, axis, range.lo, range.hi, selection),
+            claims,
+            &property.property,
+            state,
+            axis,
+            range.lo,
+            range.hi,
+            selection,
+        ),
         None => claims.query_envelope(&property.property, &lower, &upper, selection),
     };
     match answer {

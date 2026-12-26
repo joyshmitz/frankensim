@@ -6,6 +6,7 @@ license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "Elasticity core: small-strain and finite-strain hyperelasticity (via fs-material), locking-free B-bar, body-fitted and CutFEM frontends, Newton with globalization."
+autotests = false
 
 [package.metadata.frankensim]
 layer = "L3"
@@ -17,6 +18,15 @@ koiter-asymptotics = []
 # SDF-native IPC barrier contact: plan-flagged [F]; off by default per
 # the Ambition-Tag gating rule.
 contact = []
+# Topological multi-piece cutting splits across epoch boundaries: plan-flagged [F];
+# off by default per the Ambition-Tag gating rule.
+cutting-split = []
+# Thermo-elasto-plastic solid bar behind the frozen fs-ports::Component v1 contract.
+component = ["dep:fs-ports"]
+# 1D Discrete Elastic Rods (Bergou et al. 2008) with time-parallel Bishop
+# frames and St. Venant torsion: plan-flagged [F]; off by default per the
+# Ambition-Tag gating rule.
+der-rods = []
 
 [dependencies]
 fs-ad = { path = "../fs-ad" }
@@ -28,7 +38,9 @@ fs-exec = { path = "../fs-exec" }
 fs-feec = { path = "../fs-feec" }
 fs-fft = { path = "../fs-fft" }
 fs-ga = { path = "../fs-ga" }
+fs-geom = { path = "../fs-geom" }
 fs-la = { path = "../fs-la" }
+fs-ladder = { path = "../fs-ladder" }
 fs-modal = { path = "../fs-modal" }
 fs-material = { path = "../fs-material" }
 fs-matdb = { path = "../fs-matdb" }
@@ -36,8 +48,11 @@ fs-math = { path = "../fs-math" }
 fs-mesh = { path = "../fs-mesh" }
 fs-phs = { path = "../fs-phs" }
 fs-plate = { path = "../fs-plate" }
+fs-ports = { path = "../fs-ports", optional = true }
 fs-qty = { path = "../fs-qty" }
 fs-query = { path = "../fs-query" }
+fs-rand = { path = "../fs-rand" }
+fs-rep-mesh = { path = "../fs-rep-mesh" }
 fs-scenario = { path = "../fs-scenario" }
 fs-solver = { path = "../fs-solver" }
 fs-sparse = { path = "../fs-sparse" }
@@ -46,7 +61,6 @@ fs-time = { path = "../fs-time" }
 
 [dev-dependencies]
 fs-thermochem = { path = "../fs-thermochem" }
-fs-rand = { path = "../fs-rand" }
 fs-alloc = { path = "../fs-alloc" }
 fs-ivl = { path = "../fs-ivl" }
 fs-mms = { path = "../fs-mms" }
@@ -54,12 +68,87 @@ fs-thermal = { path = "../fs-thermal" }
 fs-tribo = { path = "../fs-tribo" }
 
 [[test]]
+name = "contact"
+path = "tests/contact.rs"
+required-features = ["contact"]
+
+[[test]]
+name = "contact_patch"
+path = "tests/contact_patch.rs"
+
+[[test]]
+name = "contact_weights_der_rod"
+path = "tests/contact_weights_der_rod.rs"
+
+[[test]]
+name = "cutfem_mixed"
+path = "tests/cutfem_mixed/main.rs"
+
+[[test]]
+name = "epoch_topological_split"
+path = "tests/epoch_topological_split.rs"
+required-features = ["cutting-split"]
+
+[[test]]
+name = "flexible_machine_e3"
+path = "tests/flexible_machine_e3.rs"
+
+[[test]]
+name = "fracture_damage"
+path = "tests/fracture_damage/main.rs"
+
+[[test]]
+name = "frames_rods_shells"
+path = "tests/frames_rods_shells/main.rs"
+
+[[test]]
+name = "hyperelastic_2d"
+path = "tests/hyperelastic_2d/main.rs"
+
+[[test]]
+name = "hyperelastic_3d"
+path = "tests/hyperelastic_3d/main.rs"
+
+[[test]]
+name = "impact_split_battery"
+path = "tests/impact_split_battery.rs"
+
+[[test]]
 name = "koiter"
+path = "tests/koiter.rs"
 required-features = ["koiter-asymptotics"]
 
 [[test]]
-name = "contact"
-required-features = ["contact"]
+name = "plasticity"
+path = "tests/plasticity/main.rs"
+
+[[test]]
+name = "rod_dynamics"
+path = "tests/rod_dynamics.rs"
+
+[[test]]
+name = "shell_moving_load_fidelity"
+path = "tests/shell_moving_load_fidelity.rs"
+
+[[test]]
+name = "solid_core_thermal"
+path = "tests/solid_core_thermal/main.rs"
+
+[[test]]
+name = "solid_life_ladder_e3"
+path = "tests/solid_life_ladder_e3.rs"
+
+[[test]]
+name = "solid_misc"
+path = "tests/solid_misc/main.rs"
+
+[[test]]
+name = "transient_dynamics"
+path = "tests/transient_dynamics/main.rs"
+
+[[test]]
+name = "viscoelasticity"
+path = "tests/viscoelasticity/main.rs"
 
 [lints]
 workspace = true

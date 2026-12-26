@@ -21,7 +21,7 @@ use relaxation::{ApertureRelaxation, MemoryTrial};
 use super::{BernoulliAperture, plate::{PlateApertureReduction, closure::{PlateClosure, PlateClosureSpec}}};
 use super::viscous::ViscousSlit;
 use crate::acoustic_realize::AcousticRealizeError;
-use crate::reed_bore::{FastSolveStats, ReedSolverMode, reed_pressure_face, reed_structural};
+use crate::reed_bore::{OpeningPropagator, reed_pressure_face, reed_structural};
 use crate::unilateral_contact::distributed::ApertureContactStep;
 use fs_dcontact::{ContactStorage, Obstacle};
 use fs_exec::CancelGate;
@@ -176,6 +176,8 @@ fn invalid(what: &'static str) -> AcousticRealizeError {
 
 // Ordinals remain exactly representable in the floating-point time projection.
 const MAX_EXACT_STEPS: u64 = 1_u64 << 53;
+// Relative work-balance limit of the manufactured distributed-contact test.
+const WINDOW_ENERGY_REL_TOL: f64 = 1.0e-10;
 
 struct ZeroStorage;
 impl Storage for ZeroStorage {
@@ -593,18 +595,23 @@ impl DynamicAperture {
         let has_memory=self.relaxation.as_ref().is_some_and(|m|!m.branches().is_empty());
         // Accepted arm memories enter the exact block as its own states.
         let arm_memory: &[f64] = self.relaxation.as_ref().map_or(&[], |m| m.memory_sqrt_j());
-        let (outgoing, opening, velocity) = if let Some(law) = self.viscous_slit {
-            let propagator = match &self.exact {
-                Some(blade) => crate::reed_bore::OpeningPropagator::Exact {
-                    blade, external_n: force_n, memory: arm_memory,
-                },
-                None => crate::reed_bore::OpeningPropagator::Midpoint,
+        let propagator = match &self.exact {
+            Some(blade) => OpeningPropagator::Exact {
+                blade, external_n: force_n, memory: arm_memory,
+            },
+            None => OpeningPropagator::Midpoint,
+        };
+        let material_force: Option<&dyn Fn(f64) -> Result<f64, AcousticRealizeError>> =
+            if self.exact.is_none() && (has_memory || force_n != 0.0) {
+                Some(&material_force)
+            } else {
+                None
             };
-            propagator.step_with_junction(self.reed, self.spec.density_kg_m3,
+        let step = if let Some(law) = self.viscous_slit {
+            propagator.step_junction_account(self.reed, self.spec.density_kg_m3,
                 self.load_impedance_pa_s_m3(), drive.incoming_pressure_pa, drive.upstream_pressure_pa,
                 old.opening_m, old.opening_velocity_m_s, dt, drive.body_flow_m3_s, &self.lay,
-                |opening| Ok(opening),
-                if self.exact.is_none() && (has_memory || force_n != 0.0) { Some(&material_force) } else { None },
+                |opening| Ok(opening), material_force,
                 |opening, moving| match &self.closure {
                     Some(closure) => super::viscous::profiled_characteristic_pressure(
                         self.load_impedance_pa_s_m3(), drive.incoming_pressure_pa, drive.upstream_pressure_pa, moving,
@@ -613,28 +620,13 @@ impl DynamicAperture {
                         self.spec.density_kg_m3, self.load_impedance_pa_s_m3(),
                         drive.incoming_pressure_pa, drive.upstream_pressure_pa, moving),
                 })?
-        } else if let Some(blade) = &self.exact {
-            // The prescribed force is held with the contact and pressure forces.
-            crate::reed_bore::step_profiled_aperture(self.reed,self.spec.density_kg_m3,
-                self.load_impedance_pa_s_m3(),drive.incoming_pressure_pa,drive.upstream_pressure_pa,
-                old.opening_m,old.opening_velocity_m_s,dt,drive.body_flow_m3_s,&self.lay,
-                |opening| self.flow_opening(opening), None,
-                crate::reed_bore::OpeningPropagator::Exact { blade, external_n: force_n, memory: arm_memory })?
-        } else if self.closure.is_some() || has_memory || force_n != 0.0 {
-            crate::reed_bore::step_profiled_aperture(self.reed,self.spec.density_kg_m3,
-                self.load_impedance_pa_s_m3(),drive.incoming_pressure_pa,drive.upstream_pressure_pa,
-                old.opening_m,old.opening_velocity_m_s,dt,drive.body_flow_m3_s,&self.lay,
-                |opening| self.flow_opening(opening),
-                if has_memory || force_n != 0.0 {Some(&material_force)} else {None},
-                crate::reed_bore::OpeningPropagator::Midpoint)?
         } else {
-            crate::reed_bore::step_massive_reed(
-                self.reed, self.spec.density_kg_m3, self.load_impedance_pa_s_m3(),
-                drive.incoming_pressure_pa, drive.upstream_pressure_pa,
-                old.opening_m, old.opening_velocity_m_s, dt, drive.body_flow_m3_s,
-                Some(&self.lay), ReedSolverMode::Strict, &mut FastSolveStats::default(),
-            )?
+            crate::reed_bore::step_opening_account(self.reed,self.spec.density_kg_m3,
+                self.load_impedance_pa_s_m3(),drive.incoming_pressure_pa,drive.upstream_pressure_pa,
+                old.opening_m,old.opening_velocity_m_s,dt,drive.body_flow_m3_s,&self.lay,
+                |opening| self.flow_opening(opening), material_force, propagator)?
         };
+        let (outgoing, opening, velocity) = (step.outgoing, step.opening, step.velocity);
         let state = ApertureState { opening_m: opening, opening_velocity_m_s: velocity };
         if let Some(plate) = &self.plate {
             // The admissible one-mode opening interval is convex, so checking
@@ -644,7 +636,9 @@ impl DynamicAperture {
         if let Some(closure) = &self.closure { closure.validate_opening(opening)?; }
         let midpoint_opening_m = self.flow_opening(f64::midpoint(old.opening_m, opening))?;
         // Step-mean velocity: dy/dt for the exact block; midpoint's own average.
-        let vm = if self.exact.is_some() {
+        let vm = if step.stop.is_some() {
+            step.mean_velocity
+        } else if self.exact.is_some() {
             (opening - old.opening_m) / dt
         } else {
             f64::midpoint(old.opening_velocity_m_s, velocity)
@@ -664,6 +658,15 @@ impl DynamicAperture {
         };
         let swept = -reed_pressure_face(self.reed) * vm;
         let wave = (outgoing - drive.incoming_pressure_pa) / self.load_impedance_pa_s_m3();
+        // With a separate body port the characteristic carries both flows.
+        // Subtracting the body flow after rounding the wave pressures can
+        // invent work even at a motionless, sealed slit. Use the local flux
+        // for both pressure ports and keep the independent wave residual.
+        let aperture_flow = if drive.body_flow_m3_s == 0.0 {
+            wave
+        } else {
+            jet + swept
+        };
         let contact = ApertureContactStep::new(&self.lay, old.opening_m)
             .and_then(|law| law.response(opening, vm))
             .map_err(|e| AcousticRealizeError::Nonlinear(e.to_string()))?;
@@ -672,8 +675,12 @@ impl DynamicAperture {
             displacement_m: old.opening_m - self.reed.rest_opening_m,
             velocity_m_s: old.opening_velocity_m_s,
         };
-        // The force the exact block held: prescribed, contact and pressure.
-        let held = force_n + contact.force - reed_pressure_face(self.reed) * dp;
+        // The constrained block holds the stop reaction as well as the
+        // prescribed, contact, and pressure forces.
+        let held = step.stop.map_or_else(
+            || force_n + contact.force - reed_pressure_face(self.reed) * dp,
+            |stop| stop.held_force_n,
+        );
         let memory = match (&self.exact, self.relaxation.as_ref()) {
             (Some(blade), Some(m)) => Some(m.exact_trial(
                 blade.end_memory(start, held, arm_memory),
@@ -687,6 +694,12 @@ impl DynamicAperture {
         let relaxation_energy_j=memory.as_ref().map_or(0.0,|m|m.energy);
         let relaxation_loss_j=memory.as_ref().map_or(0.0,|m|m.loss);
         let energy = self.energy_at(state)+relaxation_energy_j;
+        let dissipation = match &self.exact {
+            // The exact block integrates c*v^2 along its own trajectory.
+            Some(blade) => dt * (dp * jet + contact.dissipated_power) + relaxation_loss_j
+                + blade.viscous_loss_j(start, held, arm_memory),
+            None => dt * (dp * jet + damping * vm * vm + contact.dissipated_power) + relaxation_loss_j,
+        };
         let frame = ApertureFrame {
             step: self.accepted_steps + 1,
             time_s: (self.accepted_steps + 1) as f64 * dt,
@@ -700,13 +713,8 @@ impl DynamicAperture {
             flow_residual_m3_s: jet + swept + drive.body_flow_m3_s - wave,
             stored_energy_j: energy,
             storage_change_j: energy - self.stored_energy_j(),
-            dissipated_energy_j: match &self.exact {
-                // The exact block integrates c*v^2 along its own trajectory.
-                Some(blade) => dt * (dp * jet + contact.dissipated_power) + relaxation_loss_j
-                    + blade.viscous_loss_j(start, held, arm_memory),
-                None => dt * (dp * jet + damping * vm * vm + contact.dissipated_power) + relaxation_loss_j,
-            },
-            pressure_work_j: dt * dp * (wave - drive.body_flow_m3_s),
+            dissipated_energy_j: step.stop.map_or(dissipation, |stop| dissipation + stop.loss_j),
+            pressure_work_j: dt * dp * aperture_flow,
             mechanical_work_j: if force_n == 0.0 { 0.0 } else { dt * force_n * vm },
             relaxation_energy_j, relaxation_loss_j,
         };
@@ -717,16 +725,28 @@ impl DynamicAperture {
         {
             return Err(AcousticRealizeError::Reed { what: "dynamic aperture observation left the finite set" });
         }
-        let volume = dt * (wave - drive.body_flow_m3_s);
+        let volume = dt * aperture_flow;
         let transfers = [
             crate::port_adoption::PortTransfer::work(drive.upstream_pressure_pa * volume, true),
             crate::port_adoption::PortTransfer::work(-bore * volume, true),
             crate::port_adoption::PortTransfer::work(frame.mechanical_work_j, true),
         ];
+        let balance_tolerance_j = [
+            frame.stored_energy_j, frame.storage_change_j, frame.dissipated_energy_j,
+            frame.pressure_work_j, frame.mechanical_work_j,
+        ]
+        .into_iter()
+        .map(|energy| WINDOW_ENERGY_REL_TOL * energy.abs())
+        .sum::<f64>();
+        // The audit receives two separately rounded pressure/volume
+        // products. Account for cancellation of common-mode pressure.
+        let pressure_roundoff_j = 16.0 * f64::EPSILON * transfers[0].energy_j.abs()
+            + 16.0 * f64::EPSILON * transfers[1].energy_j.abs();
         Ok(ApertureTrial {
             frame,
             memory,
             transfers,
+            energy_tolerance_j: balance_tolerance_j + pressure_roundoff_j,
         })
     }
 
@@ -735,8 +755,8 @@ impl DynamicAperture {
         self.ports.accept(crate::port_adoption::StepAccount {
             tick:trial.frame.step,duration_s:self.spec.time_step_s,
             storage_change_j:Some(trial.frame.storage_change_j),loss_j:Some(trial.frame.dissipated_energy_j),
-            included_work_j:0.0,entropy_change_j_k:0.0,tolerance_j:None,
-            unavailable:Some("DynamicAperture owner reports an energy residual but has no declared energy tolerance [J]"),
+            included_work_j:0.0,entropy_change_j_k:0.0,
+            tolerance_j:Some(trial.energy_tolerance_j),unavailable:None,
         },trial.transfers);
         if let (Some(memory),Some(next))=(&mut self.relaxation,trial.memory) {memory.accept(next);}
         self.state = trial.frame.state;
@@ -808,6 +828,7 @@ pub(super) struct ApertureTrial {
     pub(super) frame: ApertureFrame,
     memory: Option<MemoryTrial>,
     transfers: [crate::port_adoption::PortTransfer; 3],
+    energy_tolerance_j: f64,
 }
 
 crate::port_adoption::impl_ported_module!(DynamicAperture, ports);

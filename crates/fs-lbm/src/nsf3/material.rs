@@ -1,7 +1,7 @@
 //! Frozen-composition material closure of the existing NSF solver.
 //!
-//! The original named-mixture or NASA9 and transport owners evaluate every
-//! actual cell/face state. The named near-ambient model has constant source
+//! Cell/face states use the original named-mixture or NASA9 and transport
+//! laws at actual conditions. The named near-ambient model has constant source
 //! heat capacities; NASA9 retains its original variable-cv caloric inversion.
 
 use super::{MAX_VERIFIED_LATTICE_VISCOSITY, NsfError, NsfLaw, NsfSpec};
@@ -10,12 +10,15 @@ use fs_material::gas::{GasSpec, GasState};
 use fs_material::gas_species::{GasSpecies, resolve_gas_mixture};
 use fs_material::thermochemical_gas::energy::GasEnergySolve;
 use fs_material::thermochemical_gas::energy::increment::GasCaloricBranch;
+use fs_material::thermochemical_gas::numerical::ThermochemicalGasNumerics;
 use fs_material::thermochemical_gas::{ResolvedThermochemicalGasState, ThermochemicalGasModel};
-use fs_qty::Temperature;
+use fs_qty::{Pressure, Temperature};
 use fs_qty::semantic::Composition;
 
 mod conductivity;
 pub use conductivity::NsfSourceConductivityControl;
+mod state_cache;
+use state_cache::GasStateCache;
 
 /// Original named species and composition of a frozen near-ambient mixture.
 ///
@@ -126,13 +129,14 @@ impl NamedMixtureNsfGas {
 /// stay fixed. This does not provide chemistry, species transport or phase change.
 #[derive(Clone, Debug)]
 pub struct ThermochemicalNsfGas {
-    model: ThermochemicalGasModel,
+    model: ThermochemicalGasNumerics,
     context: QueryPoint,
     energy_solve: GasEnergySolve,
     reference: GasState,
     energy_reference_j_kg: f64,
     sensible_reference_j_kg: f64,
     source_conductivity: Option<NsfSourceConductivityControl>,
+    state_cache: GasStateCache,
 }
 
 impl ThermochemicalNsfGas {
@@ -158,7 +162,7 @@ impl ThermochemicalNsfGas {
         energy_solve: GasEnergySolve,
     ) -> Result<Self, NsfError> {
         model.prepare_caloric_branch(energy_solve, || false).map_err(gas_error)?;
-        let resolved = model.evaluate(&context).map_err(gas_error)?;
+        let (model, resolved) = ThermochemicalGasNumerics::new(model, &context).map_err(gas_error)?;
         let reference = *resolved.state();
         let cv = reference.specific_heat_cp - reference.specific_gas_constant;
         let sensible_reference_j_kg = cv * reference.temperature;
@@ -175,6 +179,7 @@ impl ThermochemicalNsfGas {
             energy_reference_j_kg,
             sensible_reference_j_kg,
             source_conductivity: None,
+            state_cache: GasStateCache::default(),
         })
     }
 
@@ -204,7 +209,7 @@ impl ThermochemicalNsfGas {
     /// Original NASA9 mixture and source-selected transport materials.
     #[must_use]
     pub const fn model(&self) -> &ThermochemicalGasModel {
-        &self.model
+        self.model.model()
     }
 
     /// Reference typed conditions; extra material coordinates remain fixed.
@@ -234,22 +239,34 @@ impl ThermochemicalNsfGas {
         temperature_k: f64,
         pressure_pa: f64,
     ) -> Result<ResolvedThermochemicalGasState, NsfError> {
-        let point = self
-            .context
+        self.model().evaluate(&self.point(temperature_k, pressure_pa)?).map_err(gas_error)
+    }
+
+    fn point(&self, temperature_k: f64, pressure_pa: f64) -> Result<QueryPoint, NsfError> {
+        self.context
             .clone()
             .with("temperature", temperature_k)
             .and_then(|p| p.with("pressure", pressure_pa))
-            .map_err(gas_error)?;
-        self.model.evaluate(&point).map_err(gas_error)
+            .map_err(gas_error)
+    }
+
+    fn gas_state(&self, temperature_k: f64, pressure_pa: f64) -> Result<GasState, NsfError> {
+        self.state_cache.resolve(temperature_k, pressure_pa, || {
+            if let Some(result) = self.model.evaluate_on_reference_axes(
+                Temperature::new(temperature_k), Pressure::new(pressure_pa),
+            ) {
+                return result.map_err(gas_error);
+            }
+            self.model.evaluate(&self.point(temperature_k, pressure_pa)?).map_err(gas_error)
+        })
     }
 
     fn cell(
         &self,
         law: &NsfLaw,
         density_lattice: f64,
-        resolved: &ResolvedThermochemicalGasState,
+        state: GasState,
     ) -> Result<NsfCellMaterial, NsfError> {
-        let state = *resolved.state();
         let mu_lattice = state.dynamic_viscosity * law.transport_scale();
         // The relaxation rate depends on local kinematic viscosity, including
         // pressure/density changes, not only on the reference transport table.
@@ -263,7 +280,7 @@ impl ThermochemicalNsfGas {
         // Cancel the formation reference in the original caloric law BEFORE
         // floating-point evaluation. Subtracting absolute u values here would
         // let an arbitrary energy zero quantize thermal/acoustic perturbations.
-        let change = self.model.thermodynamics().specific_internal_energy_change(
+        let change = self.model().thermodynamics().specific_internal_energy_change(
             Temperature::new(self.reference.temperature),
             Temperature::new(state.temperature),
         ).map_err(gas_error)?.value();
@@ -300,7 +317,7 @@ impl ThermochemicalNsfGas {
                 || false,
             )
             .map_err(gas_error)?;
-        let material = self.cell(law, density_lattice, solved.state())?;
+        let material = self.cell(law, density_lattice, *solved.state().state())?;
         Ok((law.theta_of_kelvin(material.state.temperature), material))
     }
 
@@ -308,7 +325,7 @@ impl ThermochemicalNsfGas {
     // every fluid cell and corrector. No per-cell source cloning or separate
     // caloric solver is introduced; all endpoint transport queries remain live.
     pub(super) fn prepare_caloric_branch(&self) -> Result<GasCaloricBranch<'_>, NsfError> {
-        self.model.prepare_caloric_branch(self.energy_solve, || false).map_err(gas_error)
+        self.model().prepare_caloric_branch(self.energy_solve, || false).map_err(gas_error)
     }
 }
 
@@ -386,7 +403,7 @@ impl NsfGasMedium {
                 GasState::try_new(gas, temperature_k, pressure_pa).map_err(gas_error)
             }
             Self::NamedMixture(source) => source.at(temperature_k, pressure_pa),
-            Self::Thermochemical(source) => Ok(*source.at(temperature_k, pressure_pa)?.state()),
+            Self::Thermochemical(source) => source.gas_state(temperature_k, pressure_pa),
         }
     }
 
@@ -415,8 +432,8 @@ impl NsfGasMedium {
             Self::Thermochemical(source) => {
                 let temperature = law.kelvin_of_theta(theta);
                 let pressure = law.pressure_pa(density_lattice, theta);
-                let resolved = source.at(temperature, pressure)?;
-                source.cell(law, density_lattice, &resolved).map(Some)
+                let state = source.gas_state(temperature, pressure)?;
+                source.cell(law, density_lattice, state).map(Some)
             }
         }
     }
@@ -450,8 +467,8 @@ impl NsfGasMedium {
                 Ok(state.thermal_conductivity * law.transport_scale() / law.gas_constant)
             }
             Self::Thermochemical(source) => {
-                let state = source.at(law.kelvin_of_theta(theta), pressure_pa)?;
-                Ok(state.state().thermal_conductivity * law.transport_scale() / law.gas_constant)
+                let state = source.gas_state(law.kelvin_of_theta(theta), pressure_pa)?;
+                Ok(state.thermal_conductivity * law.transport_scale() / law.gas_constant)
             }
         }
     }

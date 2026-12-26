@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0d191d">
+<title>Allemande · A flute in motion · FrankenSim</title>
+</head>
+<body>
+<main>
+<header>
+  <a class="brand" href="https://frankensim.org/#studios" style="color:inherit;text-decoration:none"><svg width="30" height="24" viewBox="0 0 32 26" aria-hidden="true"><path d="M2 15Q9 -9 16 13T30 10M2 10Q9 34 16 13T30 16M2 13H30" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>FrankenSim <small>All instruments</small></a>
+  <button id="about">How it works <span>↗</span></button>
+  <!--live-flute-->
+</header>
+<div class="heading">
+  <h1>Flute<span>.</span></h1>
+  <div class="work">
+    <div class="eyebrow">J. S. Bach <i></i> BWV 1013</div>
+    <h2>Partita in A minor <span>·</span> <em>Allemande</em></h2>
+  </div>
+  <button id="experiment" disabled>
+    <svg viewBox="0 0 40 32" width="38" height="32" aria-hidden="true"><path d="M1 9 Q10 -5 20 9 T39 9 M1 24 Q6 11 11 24 T21 24 T30 24 T39 24" stroke="currentColor" fill="none" stroke-width="2"/></svg>
+    <span id="experiment-name">One fingering, two notes</span><span>↗</span>
+  </button>
+</div>
+<div id="shell">
+  <section class="metals" aria-label="Change the instrument material">
+    <button id="material" disabled aria-pressed="false">
+      <span class="assay" aria-hidden="true">14K</span>
+      <span id="material-name">What if the entire flute were made of 14K gold?</span>
+      <svg viewBox="0 0 22 22" width="21" height="21" aria-hidden="true"><path d="M3 7h15l-4-4M19 15H4l4 4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+    </button>
+    <div class="alloy-notes" aria-live="polite">
+      <strong id="stock">Silver</strong> <span id="assay-data"></span>
+      <small id="assay-note">Same player, same air. Compare the tube and key covers under pressure.</small>
+    </div>
+    <button id="compare" disabled>Compare walls ↗</button>
+  </section>
+  <section id="study" hidden>
+    <div><h3>The flute remembers</h3>
+      <p>Compare the two holds. Same keys, lips and breath pressure. Now move the lips back a quarter of a millimetre. Watch the second pressure node disappear while the breath stays at 700 Pa.</p></div>
+    <canvas id="ladder" aria-label="Measured frequency as breath rises and falls"></canvas>
+    <div class="pair"><button id="rising">↗ Rising to 700 Pa <b></b></button><button id="falling">↘ Falling to 700 Pa <b></b></button>
+    <button id="retreat">Move lips back <b>0.25 mm</b></button>
+    <button id="sweep">Hear the full sweep</button></div>
+  </section>
+  <div class="transport">
+    <button id="play" disabled aria-label="Play"><svg width="16" height="16" viewBox="0 0 24 24"><path id="icon" d="M6 3L21 12 6 21Z"/></svg><span>Play</span></button>
+    <button id="concert" aria-pressed="false" disabled>Concert view</button>
+    <div id="timeline"><canvas id="wave"></canvas><div id="needle"></div><input id="seek" type="range" aria-label="Seek" min="0" max="1" step=".00001" value="0"></div>
+    <div class="clock"><strong id="clock">0:00</strong> / <span id="duration">3:39</span></div>
+    <button id="loop" aria-pressed="false">↻ <span>Loop bar</span></button>
+  </div>
+  <div class="desk">
+    <div class="library">
+      <section class="score">
+        <div class="steps"><button id="prev" aria-label="Previous note">‹</button><select id="bar" aria-label="Jump to bar"></select><button id="next" aria-label="Next note">›</button></div>
+        <canvas id="staff" aria-label="Current measure. Click a note to inspect it."></canvas>
+        <strong id="pitch">—</strong>
+      </section>
+      <div class="strip" id="views" role="group" aria-label="Physics views">
+        <button aria-pressed="true">Flute</button><button>Keys</button><button>Jet</button><button>Bore</button><button>Radiation</button><button>Power</button><button>Spectrum</button><button>Walls</button>
+        <button>Waves</button><button>Player</button>
+      </div>
+      <div id="workbench">
+        <div id="bill"><span>J. S. Bach &nbsp; · &nbsp; BWV 1013</span><em>Allemande</em></div>
+        <div id="stage"><canvas aria-label="Rotatable concert flute"></canvas></div>
+        <canvas id="overlay"></canvas>
+        <canvas id="physics" hidden></canvas>
+        <button id="feedback" aria-label="Open the jet at the edge" hidden>
+          <span>Jet split <b>↗</b></span>
+          <canvas id="orbit"></canvas>
+          <small id="split"></small>
+        </button>
+        <div id="scene-error" role="alert"></div>
+        <div id="camera">
+          <button id="wide" aria-pressed="false" aria-label="Wide view" title="Wide view">⤢</button>
+          <button id="closer" aria-label="Zoom in">+</button><button id="further" aria-label="Zoom out">−</button><button id="home" aria-label="Reset camera">⟲</button>
+        </div>
+        <div id="renderer"></div>
+        <div id="angles3d" role="group" aria-label="Flute cameras">
+          <button data-focus="0" aria-pressed="true">Full flute</button><button data-focus="1">Crown</button><button data-focus="2">Action</button><button data-focus="3">Foot</button>
+        </div>
+        <div id="legend"></div>
+      </div>
+      <div id="programme"><strong id="scene-title"></strong><span id="scene-caption"></span><span id="supply"></span></div>
+      <div class="lab">
+        <div class="strip" id="zoom" role="group" aria-label="Select an instant">
+          <button aria-pressed="true">Real time</button><button>Attack</button><button>Mid-note</button>
+        </div>
+        <button id="slow" aria-pressed="false">Slow motion</button>
+        <button id="air" aria-pressed="true">Airflow</button>
+        <div id="hand-view" role="group" aria-label="Show the player" hidden>
+          <button aria-pressed="false" title="Follow the fingers as they press and release the keys">Hands</button>
+          <button aria-pressed="false" title="Look inside the hand at joints, tendons and soft pads">Anatomy</button>
+          <button aria-pressed="false" title="See the tongue against the ridge behind the teeth">Mouth</button>
+          <button aria-pressed="false" title="Follow the air between the lips and the blowing edge">Lips</button>
+          <button aria-pressed="false" title="Watch the diaphragm and the air left in each lung">Lungs</button>
+        </div>
+        <button id="section" hidden>Cut through bore</button>
+        <button id="solo" hidden>All openings</button>
+        <button id="pin" hidden>Back to mic</button>
+        <button id="strongest" hidden>Find peak flexure</button>
+        <button id="repeat" hidden>Hear the repeat</button>
+        <button id="inhale" hidden>Next breath</button>
+        <button id="stroke" hidden>Next stroke</button>
+        <button id="release" hidden>Release</button>
+        <label class="micro" id="gesture" hidden>
+          <input type="range" id="gesture-step" min="-90" max="90" value="0" aria-label="Step through the gesture in milliseconds">
+          <output for="gesture-step" id="gesture-ms"></output>
+        </label>
+        <button id="split-next" hidden>Next split</button>
+        <button id="hear-note" hidden>Hear note</button>
+        <button id="refine" title="Finish lighting probes and refine this paused view" hidden>Refine still</button>
+        <div class="micro" id="probes" hidden><button id="back" aria-label="Previous probe">−1</button><input type="range" aria-label="Step through 24 milliseconds" id="instant" min="0" max="1151" value="576"><button id="forward" aria-label="Next probe">+1</button><output id="ms"></output></div>
+        <span class="hint" id="hint">Drag to rotate · Click a key</span>
+      </div>
+      <p id="caption"></p>
+    </div>
+    <aside>
+      <div class="mic"><span id="mic-title">Mic · 5 ft</span>
+        <div class="strip" id="angles" role="group" aria-label="Microphone">
+          <button data-m="1">−45°</button><button data-m="0" aria-pressed="true">Stereo</button><button data-m="2">+45°</button>
+          <button data-m="3" title="Same stereo pair without the reflections">Direct</button>
+        </div>
+      </div>
+      <section class="aside-body">
+        <div class="eyebrow" id="scale">Player &amp; sound</div>
+        <div class="stats"><div>Breath <strong id="breath"><span id="air-pressure"></span> <small>Pa</small></strong></div><div>Jet speed <strong id="speed"><span id="jet-speed"></span> <small>m/s</small></strong></div></div>
+        <div class="trace"><h3>Jet deflection</h3><b id="excursion"></b></div>
+        <canvas class="scope" id="jet"></canvas>
+        <div class="trace"><select id="probe" aria-label="Probe"><option>Mouth flow</option><option>Jet drive</option><option>Bore pressure</option><option>Vent flow</option></select><b id="flow"></b></div>
+        <canvas class="scope" id="response"></canvas>
+        <div class="trace"><h3>Mic <button id="channel" title="Switch the plotted channel. Sound stays in stereo.">L</button></h3><b id="pressure"></b></div>
+        <canvas class="scope" id="sound"></canvas>
+        <div id="pad-label"><span>Open vents</span><span id="vent-info"></span></div>
+        <div id="pads"></div>
+        <div class="compare">
+          <div class="strip" id="gas" aria-label="Choose air column" role="group">
+            <button aria-pressed="true">Warm · 26 °C</button><button>Cold · 5 °C</button>
+          </div>
+          <div id="medium">Loading the performance…</div>
+        </div>
+      </section>
+    </aside>
+  </div>
+</div>
+<footer><span id="status" role="status">Checking sound and probes…</span><span>FrankenSim · 48 kHz</span></footer>
+<section class="guide">
+  <h2>Listen for the change</h2>
+  <nav aria-label="Explore Bach">
+    <button data-at="1" data-view="2"><small>01 · ATTACK</small><strong>Across the edge</strong>Trace the jet as it starts the first E.</button>
+    <button data-at="6" data-index="6" data-view="1"><small>06 · REGISTER</small><strong>The split E</strong>Compare vents 7 and 8. The lower G cup stays shut.</button>
+    <button data-at="12" data-view="3"><small>12 · LENGTH</small><strong>Low D to high G</strong>Follow the pressure through the long tube, then step ahead.</button>
+    <button data-at="19" data-index="7" data-view="4"><small>19 · INTERFERENCE</small><strong>Out into the room</strong>Find a quiet spot where the waves cancel.</button>
+    <button data-at="33" data-view="5"><small>33 · WORK</small><strong>Who drives whom?</strong>Watch the jet give energy back to the bore.</button>
+    <button data-at="47" data-index="8" data-view="6"><small>47 · COLOUR</small><strong>The last high A</strong>Find the sustained note and its overtones.</button>
+    <button data-at="1" data-view="9" data-onset><small>01 · PHRASING</small><strong>Two voices, one player</strong>Hear A–G♯–A in one breath. Listen for the bass A between the turns, then compare the repeat.</button>
+    <button data-at="12" data-view="8"><small>12 · REFLECTION</small><strong>Against the stream</strong>Trace a stripe of pressure to the foot and back. Freeze it where the two waves meet.</button>
+    <button data-at="19" data-index="5" data-view="1"><small>19 · TRILL</small><strong>A flick of two cups</strong>Play through the cadence. Follow the G and E vents as the right hand rocks.</button>
+    <button data-at="12" data-view="7"><small>12 · METAL</small><strong>Silver beside gold</strong>Look across cover 4 on the low D. Find its largest bend and compare the two centres.</button>
+    <button data-at="47" data-index="8" data-view="3" data-slow><small>47 · NODES</small><strong>Air in motion</strong>Freeze the final A. Do the fastest arrows coincide with the brightest bands of pressure?</button>
+    <button data-at="1" data-view="2" data-split><small>01 · TIMING</small><strong>Just past the knife</strong>Step back one tick. See how much of the stream still enters when its centre clears the edge.</button>
+  </nav>
+</section>
+</main>
+<dialog>
+  <form method="dialog"><button aria-label="Close">×</button></form>
+  <div class="eyebrow">Inside the performance</div><h2>How a flute sings</h2>
+  <p>A returning pressure wave pushes the jet sideways at the lips. The disturbance grows on its way to the far edge. There it changes how much air goes inside. If that push comes at the right time, the next wave grows stronger.</p>
+  <h3>Hear an octave without moving a key</h3>
+  <p>Choose <b>One fingering, two notes</b>. The supply climbs and falls in one uninterrupted experiment, with two 1.5-second stops at 700 Pa. At the second stop, a different vibration survives. This dependence on the route to the same conditions is called hysteresis.</p>
+  <h3>How much can the metal change the sound?</h3>
+  <p>The air column sets most of the pitch. The tube expands a little under pressure. A closed cover bends farther. Try <b>Walls</b> and pause on the low D in bar 12. Both flutes play the same gesture, at the same instant, with the same microphone calibration. The traces show displacements in nanometres. The effect on sound can be hard to hear.</p>
+  <p>Switch from a pure silver reference to 14K yellow gold throughout the instrument. Both use 0.40 mm sheet. The displayed mass is the tube before drilling and fitting keys. PX0314 supplies the gold density. Elastic constants are estimates and both metals assume a resonance quality factor of 1,000. The tube, stub, chimneys and covers flex against the gas. All fittings change finish. Key travel stays prescribed, seals remain ideal and the model omits bending of the entire frame and direct sound from the walls.</p>
+  <h3>Follow a note</h3>
+  <p>Switch views while the music plays to follow the same passage from different angles. Choose <b>Attack</b>, <b>Mid-note</b> or <b>Slow motion</b> to pause and examine 24 ms in detail. Press Play to continue in the same view.</p>
+  <p>In <b>Jet</b>, follow the white centreline. At playing speed the lines bound the recorded edge positions. Inside a capture the dots show the 13 computed positions and the two fine lines mark one jet half-width either side. The split bar integrates the air speed above and below the edge. It describes the supply from the player. The air at the mouth can oscillate in either direction.</p>
+  <p>In <b>Bore</b>, the section magnifies height threefold. Colour shows pressure. At playing speed each mint stem grows with the square root of RMS volume flow. Inside a capture, arrows point with the moving air. Select a vent. Multiplying the pressure by air speed along the tube and cross-sectional area gives the instantaneous acoustic power there. A negative reading means energy is travelling back towards the player.</p>
+  <p>In <b>Radiation</b>, compare the relief and flat map. Blue troughs and amber ridges show the sign of pressure. At playing speed you see up to 30 snapshots a second. Use Slow motion to follow a single wave. Height compresses the scale by a square root, up to 0.6 Pa. The entire surface is lowered to reveal the flute. Pick any point to compare the waves arriving there. The probe stays put when you change views.</p>
+  <p>In <b>Power</b>, follow the energy from the jet into the bore. During playback the curves span one second. Each bar averages 8.33 ms at the white line. In a close-up the bars average the whole 24 ms capture.</p>
+  <p>In <b>Walls</b>, choose <b>3D covers</b>. Both models use the same clamped circular plate shape. The bending is enlarged 100,000 times. A 10 nm mean deflection produces 30 nm at the centre, so the picture shows a 3 mm rise.</p>
+  <p>On WebGPU, pause and choose <b>Refine still</b> to finish the room lighting and accumulate 16 samples. Dragging or playing cancels the refinement.</p>
+  <p>In <b>Player</b>, the line jumps between low notes in mint and high notes in amber. Bach can make you hear two parts even though the flute plays one note at a time. Each blue arc marks a slur in this performance. Under it, the fingers change pitch on a continuous jet. Watch the pressure dip for a light brush of the tongue, a full tongue stroke or a longer lift. A green hill marks a breath drawn in through the mouth. Click anywhere on the plot to begin there.</p>
+  <p>In <b>Waves</b>, time runs down. Each row shows 8.33 ms of RMS pressure during playback or one signed sample in a close-up. In a straight pipe a rightward wave has pressure equal to air velocity times the acoustic impedance ρc. A returning wave has the opposite sign. Add and subtract ρc times the measured velocity from the pressure, then halve each result to separate the two. Near vents and the taper this is a local estimate. Both panels share a square-root colour scale. The section exaggerates height and key travel.</p>
+  <p>In Jet split, read left to right for the fraction flowing above the edge, and up for outward acoustic flow. The curve closes on itself when a note settles. A big loop indicates a delay between the two signals. At musical speed it uses the slot at the start of the exposure. Click it to see the same relationship using the moving slot at each instant.</p>
+  <p>Play follows the musical clock. The staff shows the score, including both endings. The pitch in the experiment comes from measured mouth flow. Select a note to pause, choose Attack or Mid-note and step through a 24 ms capture. Slow motion advances the picture in silence. Each step is one audio sample. In Jet, the four steps within that sample reveal a crossing of the edge. Hear note plays the passage at its original speed.</p>
+  <p>Live traces span 8.33 ms. The first two are point samples at 9.6 kHz, so very high harmonics can alias. The close-ups use 48 kHz and 33 bore stations sampled from a 128-cell solution. Jet shows all thirteen stations at 192 kHz. The other probes retain the enclosing 48 kHz sample. In the recital, fingertip pressure and return springs move the keys. The two-note experiment holds one fingering fixed. The metalwork, leather, hinge angles and room décor illustrate the mechanism.</p>
+  <p>In Flute or Keys, choose Hands and then Anatomy. Watch the tendon pull and the soft pad compress. Step through an attack to see the finger let go as the spring returns. The hand uses the same forces and travel as the <a href="https://frankensim.org/flute/play/">live keyboard</a>. Each finger has one driven bend. The drawing reconstructs its joints from that reach and an assumed adult grip. The right thumb is a fixed support.</p>
+  <p>In Mouth or Lips, choose Next stroke to stop at the peak force of the tongue on the ridge behind the teeth. Release finds the first millisecond of renewed flow at the lips. Contact takes you back. Compare two strokes and listen for how long the tongue holds back the air. In Lungs, Next breath finds the peak inward flow. Switch to Lips to see how far the corners open around the narrow central slot. Hear breath and Hear stroke return to the instant you selected.</p>
+  <h3>What you hear</h3>
+  <p>One continuous offline performance for each air column and metal. The same gestures drive humid air at 26.15 °C and dry air at 5 °C. The exterior stays at 20 °C. Four cardioid microphones point at the embouchure from 1.524 m away in a model gallery. The stereo pair sits 16 cm apart at 28° and 34° towards the foot. Choose Direct for the same pair with only the direct paths through air. The other two positions are mono. Use L or R to choose which ear to plot. All tracks share one pressure scale. Radiation maps just the 18 flute openings in free space.</p>
+  <p>The estimated Pearl PF-661 bore has 16 vents, including a simplified single G♯ branch. The player starts with measured lip dimensions. The score and Pahud’s timing guide the gestures. The simulation supplies every sound, including the intake through a separate open airway. The noise model adapts speech measurements to the flute edge and the throat. The airway shape, lip motion and room are estimates. Pad impacts are absent.</p>
+  <p><a href="https://www.mutopiaproject.org/cgibin/piece-info.cgi?id=1528" target="_blank" rel="noopener">Mutopia score ↗</a> · <a href="https://www.youtube.com/watch?v=BQE9_Sb24io" target="_blank" rel="noopener">Emmanuel Pahud ↗</a></p>
+</dialog>
+<script type="module" src="./src/flute.ts"></script>
+</body>
+</html>

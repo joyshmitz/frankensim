@@ -1,0 +1,26 @@
+frankensim.struck-vessel.v1
+# A 73 cm kettledrum at A2. The pitch is an output: no row holds a frequency of the drum.
+# key	value	unit	provenance	source
+vessel.radius	0.357	m	measured	bearing edge of Kolberg Pauke Nr. 2 with kettle B, Fleischer, Heft 1/08 (2008), Abb. 23
+vessel.depth	0.53	m	measured	kettle B of the same drum, Fleischer, Heft 1/08 (2008), Abb. 23
+vessel.far_end	rigid	-	simplification	copper bowl taken as rigid; the 26 mm vent is closed
+vessel.wall	0:0.357,0.007:0.356,0.053:0.346,0.101:0.338,0.149:0.329,0.197:0.319,0.244:0.311,0.292:0.3,0.34:0.283,0.388:0.264,0.437:0.224,0.481:0.171,0.515:0.096,0.53:0	m	measured	kettle B of the same drum, Fleischer, Heft 1/08 (2008), Abb. 23; taken as the inner surface
+film.thickness	2e-4	m	measured	Remo Weather King 0.2 mm film, Fleischer Sec. 6.2
+film.young	4.903325e9	Pa	measured	Mylar 92A, DuPont Teijin H-37232-3, matdb head-film-pet-mylar-dupont-matsuzawa1959
+film.poisson	0.38	1	measured	the same data sheet
+film.density	1390	kg/m^3	measured	the same data sheet
+film.tension	2668	N/m	measured	Fleischer's finite-element tension for A2 on this drum
+film.loss_tangent	20:0.0158,40:0.0165,80:0.0182,160:0.0196,315:0.0213,630:0.0239,1250:0.0266,2500:0.0292,5000:0.0317,10000:0.0343,20000:0.0372	Hz:1	derived	PET film card, loss-tangent-tensile-20c (Hitachi High-Tech DMA brief 9)
+probe.mass	0.015	kg	derived	what a 49 g, 335 mm beech stick weighs at its head when it turns about a hand 255 mm from there; baroque timpani stick with a leather-covered head 24.5 mm across and 8 mm high, Kaufmann Barock 125 (https://www.thomann.co.uk/kaufmann_barock_timpani_mallet_125.htm)
+probe.contact	5.67e11,2.46,0.20	N/m^a,1,s/m	derived	stiffness: the side of that head under 1.2 mm of leather (estimate), with the pressure and compression of sole leather, Weir, RP1672, J. Res. NBS 35 (1945) 257, Fig. 6 (https://nvlpubs.nist.gov/nistpubs/jres/35/jresv35n4p257_A1b.pdf); no curve for deerskin was found, which is softer. Loss: settled leather gives back 56 % of the energy put into it, Liu, Latona, DiMaio and Cooke, JALCA 102 (2007) 191, Fig. 6, cycles 2 to 5 (https://journals.uc.edu/index.php/JALCA/article/view/1690), measured in tension at 20 % strain and taken over for the squeeze; the coefficient that loses this share of a 2.5 m/s stroke
+probe.face	0.004	m	derived	half the height of the head, whose side meets the film
+pad.mass	0.12	kg	estimate	four fingers laid on the head to damp it
+pad.suspension	400,14	N/m,N s/m	estimate	the hand's return to its rest above the head, near critical damping
+pad.place	0.21,-0.15	m	choice	between the centre and the rim, beside the player
+pad.radius	0.035	m	estimate	four fingertips side by side
+pad.clearance	0.004	m	choice	rest height of the hand
+pad.contact	2.24e8,2.862,1.5	N/m^a,1,s/m	derived	four times crates/fs-biomech pulp::FINGERTIP (8 mm pad) reduced to a power law, within 30 % from 1 to 5 mm; the loss is an estimate
+receiver	0.8,0.4,1.0	m	choice	a listener's height above the head
+floor	-0.85	m	estimate	playing height of the head
+numerics.grid	0.012	m	numerical	thirty cells across the radius
+numerics.cavity_cutoff	1400	Hz	numerical	as the measured-bowl card of descriptions/timpani

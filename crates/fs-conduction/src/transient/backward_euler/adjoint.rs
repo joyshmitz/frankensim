@@ -169,13 +169,13 @@ impl BackwardEuler<'_> {
     // Only an in-crate residual- and energy-checked state reaches this helper;
     // a caller-constructed StepSolution is never accepted.
     #[allow(clippy::too_many_arguments)]
-    fn linearize_primal<'a>(
+    pub(crate) fn linearize_primal<'a>(
         &'a self, cx: &Cx<'_>, problem: ConductionProblem<'_>,
         interfaces: Option<&ThermalInterfaces>, old: &[f64], dt_s: f64,
         config: StepConfig, regions: &[&str], primal: StepSolution,
     ) -> Result<StepLinearization<'a>, ConductionError> {
-        let dofs = DofMap::new(problem.boundary, self.mesh.vertex_count())?;
-        let jacobian = assemble_jacobian_with_optional_interfaces(cx, self.mesh,
+        let dofs = DofMap::new_allow_fully_prescribed(problem.boundary, self.mesh.vertex_count())?;
+        let jacobian = assemble_jacobian_with_optional_interfaces(cx, &self.mesh,
             problem.boundary, problem.material, &primal.temperature, interfaces, problem.element_materials)?;
         let inverse_dt = finite(1.0 / dt_s)?;
         let full = axpy_csr(&self.capacity, inverse_dt, &jacobian, 1.0);
@@ -202,7 +202,7 @@ impl BackwardEuler<'_> {
         poll(cx, 0)?;
         Ok(StepLinearization { primal, response, capacity: &self.capacity,
             volume_capacity: self.volume_capacity.as_ref().unwrap_or(&self.capacity),
-            mesh: self.mesh, dofs, old: old.to_vec(), dt_s, source_load_w })
+            mesh: &self.mesh, dofs, old: old.to_vec(), dt_s, source_load_w })
     }
 }
 
@@ -210,6 +210,10 @@ impl StepLinearization<'_> {
     /// The actual residual- and energy-checked transient primal.
     #[must_use]
     pub const fn primal(&self) -> &StepSolution { &self.primal }
+
+    /// Extract the owned response operator (with its cached preconditioner slot).
+    #[cfg(feature = "component")]
+    pub(crate) fn into_response(self) -> RobinResponse { self.response }
 
     /// Differentiate a nodal-temperature goal through complete mean-Robin feedback.
     ///

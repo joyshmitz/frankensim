@@ -12,6 +12,8 @@
 //! arms `g s/(s+p)`. This retains resistance AND stored energy, without
 //! fitting real loss alone, clipping residues, or inventing a tail load.
 //! Increasing the pole count is the physical diffusion discretization axis.
+//! At order 19 a positive fit to the same Bessel laws is also available when
+//! the Jacobi spectrum fails the requested band accuracy.
 //! The declared band is admitted against the existing exact Bessel owner;
 //! passivity alone never establishes approximation accuracy.
 //!
@@ -22,6 +24,11 @@ use super::{zk_one_minus_f, zwikker_kosten_f};
 use crate::PhsError;
 use fs_la::eigen::jacobi_eigh;
 use fs_math::{c64::C64, det};
+
+#[path = "diffusive/wide_band.rs"]
+mod wide_band;
+
+const UNRESOLVED_BAND: &str = "ZK diffusive pole count does not resolve the declared band";
 
 /// Bounded cold eigensolve; a consumer must also admit its augmented state size.
 /// 128 poles resolve the excess wall operators of radii up to about 0.1 m on 20 to 8000 Hz to 0.1 %;
@@ -67,6 +74,9 @@ pub struct ZkDiffusiveBasis {
 }
 
 impl ZkDiffusiveBasis {
+    /// Pole count with a second spectrum fitted over the full shear range.
+    pub const FITTED_WIDE_BAND_POLES: usize = wide_band::POLE_COUNT;
+
     /// Prepare the original positive spectral measures, with no physical gas
     /// or frequency band implied. The original pole cap and residual checks
     /// apply. This performs exactly two bounded real symmetric eigensolves.
@@ -110,6 +120,7 @@ impl ZkDiffusiveBasis {
             band_rad_s,
             maximum_relative_error,
             Some(self),
+            true,
         )
     }
 }
@@ -194,7 +205,8 @@ impl ZkDiffusive {
     /// It does not claim an interval enclosure or accuracy outside the band.
     /// `maximum_relative_error` must lie strictly between zero and one; increase
     /// the supplied pole count or narrow the physical band when admission fails.
-    /// No coefficient or error budget is silently repaired.
+    /// At 19 poles a Jacobi resolution refusal tries the positive wide-band
+    /// Bessel fit at the same order and under the same error budget.
     ///
     /// # Errors
     /// Invalid physical data/band/pole count; unresolved positive decomposition;
@@ -220,6 +232,40 @@ impl ZkDiffusive {
             band_rad_s,
             maximum_relative_error,
             None,
+            true,
+        )
+    }
+
+    /// Admit only the original Jacobi spectrum, optionally using a prepared
+    /// basis for the requested pole count. An adaptive search can therefore
+    /// preserve the Jacobi stiffness hierarchy and try the fitted spectrum
+    /// separately if the hierarchy cannot admit the band.
+    ///
+    /// # Errors
+    /// As in [`Self::new`], including a prepared basis of the wrong order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_jacobi(
+        radius_m: f64,
+        density_kg_m3: f64,
+        viscosity_pa_s: f64,
+        gamma: f64,
+        prandtl: f64,
+        poles: usize,
+        band_rad_s: [f64; 2],
+        maximum_relative_error: f64,
+        basis: Option<&ZkDiffusiveBasis>,
+    ) -> Result<Self, PhsError> {
+        Self::build(
+            radius_m,
+            density_kg_m3,
+            viscosity_pa_s,
+            gamma,
+            prandtl,
+            poles,
+            band_rad_s,
+            maximum_relative_error,
+            basis,
+            false,
         )
     }
 
@@ -234,8 +280,10 @@ impl ZkDiffusive {
         band_rad_s: [f64; 2],
         maximum_relative_error: f64,
         basis: Option<&ZkDiffusiveBasis>,
+        allow_wide_band_fit: bool,
     ) -> Result<Self, PhsError> {
         if !(1..=MAX_ZK_DIFFUSIVE_POLES).contains(&poles)
+            || basis.is_some_and(|basis| basis.poles_per_field() != poles)
             || ![
                 radius_m,
                 density_kg_m3,
@@ -278,6 +326,45 @@ impl ZkDiffusive {
             direct_series = measure(6.0, poles)?;
             &direct_series
         };
+        let direct_thermal;
+        let thermal_measure = if gamma == 1.0 {
+            &[][..]
+        } else if let Some(basis) = basis {
+            &basis.thermal
+        } else {
+            direct_thermal = measure(2.0, poles)?;
+            &direct_thermal
+        };
+        let admit = |series, thermal| {
+            Self::admit_spectra(
+                series,
+                thermal,
+                [tau_s, thermal_tau],
+                gamma,
+                prandtl,
+                band_rad_s,
+                maximum_relative_error,
+            )
+        };
+        match admit(series_measure, thermal_measure) {
+            Err(PhsError::Unadmitted {
+                what: UNRESOLVED_BAND,
+            }) if allow_wide_band_fit && poles == ZkDiffusiveBasis::FITTED_WIDE_BAND_POLES => {
+                admit(&wide_band::SERIES, &wide_band::THERMAL)
+            }
+            result => result,
+        }
+    }
+
+    fn admit_spectra(
+        series_measure: &[(f64, f64)],
+        thermal_measure: &[(f64, f64)],
+        [tau_s, thermal_tau]: [f64; 2],
+        gamma: f64,
+        prandtl: f64,
+        band_rad_s: [f64; 2],
+        maximum_relative_error: f64,
+    ) -> Result<Self, PhsError> {
         let series = series_measure
             .iter()
             .map(|&(pole, weight)| ZkDiffusiveTerm {
@@ -288,13 +375,6 @@ impl ZkDiffusive {
         let shunt = if gamma == 1.0 {
             Vec::new()
         } else {
-            let direct_thermal;
-            let thermal_measure = if let Some(basis) = basis {
-                &basis.thermal
-            } else {
-                direct_thermal = measure(2.0, poles)?;
-                &direct_thermal
-            };
             thermal_measure
                 .iter()
                 .map(|&(pole, weight)| ZkDiffusiveTerm {
@@ -351,9 +431,7 @@ impl ZkDiffusive {
                     || complex > maximum_relative_error
                     || real > maximum_relative_error
                 {
-                    return Err(invalid(
-                        "ZK diffusive pole count does not resolve the declared band",
-                    ));
+                    return Err(invalid(UNRESOLVED_BAND));
                 }
                 model.max_complex_error = model.max_complex_error.max(complex);
                 model.max_real_loss_error = model.max_real_loss_error.max(real);

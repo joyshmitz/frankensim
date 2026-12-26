@@ -14,9 +14,15 @@
 
 pub mod basis;
 pub mod boolean;
+/// Independent structural, topological, coverage, and Lipschitz verifier for certified NURBS charts.
+pub mod certified_checker;
+/// Certified outward-rounded affine-arithmetic rational NURBS unsigned distance enclosures.
+pub mod certified_distance;
+/// Homotopy-guarded certified signed distance classification and uniform field charts for closed NURBS shells.
+pub mod certified_sign;
 pub mod closest;
 pub mod curve;
-#[cfg(feature = "nurbs-sdf")]
+#[cfg(feature = "nurbs-distance")]
 pub mod distance;
 pub mod rat;
 #[cfg(feature = "nurbs-refit")]
@@ -40,7 +46,7 @@ pub use curve::{
     CurveDerivativesRun, CurveElevationRun, CurveEvaluationRun, CurveHomogeneousEvaluationRun,
     CurveInsertionRun, CurveRemovalRun, CurveSpanBoxesRun, NurbsCurve,
 };
-#[cfg(feature = "nurbs-sdf")]
+#[cfg(feature = "nurbs-distance")]
 pub use distance::{
     SegmentDistance, SegmentDistanceBudget, SegmentDistanceRun, SegmentDistanceStop,
     SegmentDistanceWitness, SegmentDistanceWork, SurfaceDistanceBudget, SurfaceDistanceEnclosure,
@@ -79,6 +85,13 @@ pub enum NurbsError {
         /// Diagnosis.
         what: String,
     },
+    /// The current execution context lacks the required geometry memory capability.
+    MemoryCapability {
+        /// The operation that requires a compatible lease.
+        stage: &'static str,
+    },
+    /// Geometry storage was refused by the caller's shared memory lease.
+    MemoryLease(fs_alloc::LeaseRefusal),
     /// The exact-arithmetic domain was exceeded. Fallible exact helpers return
     /// this refusal; current `Rat` operator traits cannot transport it and fail
     /// with a named panic at that boundary rather than wrapping.
@@ -93,9 +106,30 @@ impl fmt::Display for NurbsError {
         match self {
             NurbsError::Structure { what } => write!(f, "invalid spline: {what}"),
             NurbsError::Domain { what } => write!(f, "parameter out of domain: {what}"),
+            NurbsError::MemoryCapability { stage } => {
+                write!(f, "{stage} requires the admitted geometry memory lease")
+            }
+            NurbsError::MemoryLease(refusal) => fmt::Display::fmt(refusal, f),
             NurbsError::Exactness { what } => write!(f, "exact-arithmetic overflow: {what}"),
         }
     }
 }
 
 impl std::error::Error for NurbsError {}
+
+fn reserve_geometry_bytes(
+    lease: Option<&fs_alloc::OperationMemoryLease>,
+    site: &'static str,
+    bytes: u128,
+) -> Result<Option<fs_alloc::LeaseCharge>, NurbsError> {
+    let Some(lease) = lease.filter(|_| bytes != 0) else {
+        return Ok(None);
+    };
+    let bytes = u64::try_from(bytes).map_err(|_| NurbsError::Domain {
+        what: format!("{site} storage does not fit the shared lease's byte accounting"),
+    })?;
+    lease
+        .reserve(site, bytes)
+        .map(Some)
+        .map_err(NurbsError::MemoryLease)
+}

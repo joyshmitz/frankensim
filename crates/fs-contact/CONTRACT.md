@@ -1,5 +1,43 @@
 # CONTRACT: fs-contact
 
+## IPC-family smooth log-barrier body-body lane (`ipc_barrier`, bead `frankensim-ext-contact-ipc-lane-wmwt`)
+
+`ipc_barrier` hoists the reusable Incremental Potential Contact (IPC) smooth log-barrier (`LogBarrier`), scalar Huber and 2D $C^1$ IPC friction mollifiers (`HuberFrictionKernel`, `IpcFrictionMollifier`), feature-aware body-body distance evaluation (`pair_distance`), outward-rounded interval trajectory distance enclosures (`pair_distance_interval`), conservative broad-phase candidate generation, interval-checked CCD-limited filtered Newton line search (`step_ipc_barrier`), conditional non-intersection certificates (`NonIntersectionCertificate`), local feature-regime sensitivity classification (`SensitivityDisposition`), and Rep-Router-style explainable lane selection (`select_contact_lane`) into `fs-contact`. `fs-solid::contact` consumes `fs_contact::ipc_barrier::{LogBarrier, HuberFrictionKernel}` directly (strict `fs-solid -> fs-contact` dependency direction).
+
+Non-intersection is claimed **only conditionally** (`NonIntersectionDisposition::ConditionalVerified`) when all five audited preconditions hold: initially admissible geometry (`d_lo > 0`), complete conservative candidate set, interval-certified CCD-limited steps on every accepted iterate, converged Newton/friction optimization within budget, and independent post-step all-pairs outward-rounded interval verification over `[x_n, x_{n+1}]`. Any violation emits `NonIntersectionDisposition::Withheld` naming every failed precondition. Smooth sensitivities are scoped strictly to fixed smooth feature/friction interiors (`SensitivityDisposition::LocalSmoothVerified`); topology, crease/medial-axis, and stick-slip transitions emit `SensitivityDisposition::NoClaimGeneralizedNeeded`. Verified in `crates/fs-contact/tests/ipc_barrier.rs` and `crates/fs-solid/tests/contact.rs`.
+
+## Complete symmetric narrowphase coverage for `ConvexHull`, `TriangleMesh`, `HeightField`, and `Sdf` (`sdf`, `dispatch`)
+
+`sdf` provides exact 1-Lipschitz Euclidean polyhedron signed distance/gradient (`hull_signed_distance_and_gradient`) and three warm-zero-allocation narrowphase kernels complementing `collide_sdf_into` and `collide_mesh_sdf_into`:
+- `collide_hull_sdf` / `collide_hull_sdf_into` (`NarrowphaseRoute::HullSdf`): `ConvexHull` vs `PosedSdf` (parametric & octree SDFs) with origin bounding-sphere culling, direct hull vertex evaluation, tetrahedron circumsphere pruning, and SDF anchor projections.
+- `collide_mesh_hull` / `collide_mesh_hull_into` (`NarrowphaseRoute::MeshHull`): concave `TriangleBvh` vs `ConvexHull` with BVH circumsphere pruning, Halton-seeded Frank–Wolfe, and flat-face inset vertex projection (suppressing phantom zero-depth side-wall normals on resting manifolds).
+- `collide_heightfield_sdf` / `collide_heightfield_sdf_into` (`NarrowphaseRoute::HeightFieldSdf`): `HeightFieldChart` vs `PosedSdf` with tight `aabb_in_frame` subgrid extraction, 2×2 min/max pyramid & 2-bit `zmin` culling, and smooth SDF-gradient normals free of internal-edge ghost catches.
+- `dispatch::collide_geom_pair` additionally routes `(TriangleMesh, Primitive)` symmetrically via `SdfGeometry::Primitive` (`NarrowphaseRoute::MeshSdf`) with primitive/parametric anchor projection and flat-face inset support, propagates `ContactQuery::tangent_hint_world` into SDF frames, and preserves exact swap symmetry across `collide_geom_pair`, `geom_distance`, and `object_distance`. Verified in `crates/fs-contact/src/dispatch.rs` and `crates/fs-contact/tests/sdf_narrowphase.rs`.
+
+## Dynamic BVH refit & 3-way self-collision midphase (`broad_phase::mid_phase::BodyBvh`)
+
+`BodyBvh` supports zero-allocation, single-pass reverse-DFS-preorder bottom-up dynamic
+refitting (`refit_from_bounds`, `refit_from_fixed_elements<K>` matching MuJoCo
+`flexElemAABB` + `updateDynamicBVH`), fixed-arity deformable element construction
+(`build_from_fixed_elements<K>` for 1D rods, 2D shell triangles, and 3D tetrahedra),
+iterative AABB overlap queries (`query_aabb_overlaps[_with_scratch]`), and MuJoCo-style
+3-way self-collision midphase (`query_self_overlaps[_with_scratch]`) with topological
+adjacency skipping, `(contype, conaffinity)` pruning, canonical ascending output, and
+atomic fail-closed validation. Verified against exact `O(N^2)` brute-force oracles in
+`crates/fs-contact/tests/sap_broad_phase.rs`.
+
+## Unified signed surface distance & multi-geom proximity (`dispatch::{geom_distance, object_distance}`)
+
+`dispatch::geom_distance` computes exact signed surface distance (`< 0` penetrating,
+`> 0` separated up to `distmax >= 0`, `== distmax` beyond cutoff) and MuJoCo-compatible
+`fromto[6]` closest witness points (`from_a`, `to_b`) across all `GeomCollider` shapes
+(analytic primitives, general convex hulls, heightfields, SDFs, and mesh-SDFs) with
+pure geometric surfaces (stripping per-geom solver margins) and exact swap symmetry.
+`dispatch::object_distance` computes the minimum signed distance across two multi-geom
+bodies/subtrees with dynamic cutoff tightening, skipping `UnsupportedPair` combinations
+while failing closed on invalid cutoffs or malformed poses. Verified in
+`crates/fs-contact/src/dispatch.rs`.
+
 ## Original source history after admitted finite contact motion
 
 `SourceThermalEllipticCoulomb::accept_postcontact_motion` accepts an independently resolved finite phase without solving another impulse, compliance or traction response. Its declared first-order quadrature uses delta-slip = h v_post and unsigned path = |h v_post|. The original source query owner replaces speed and accumulated-distance coordinates from that motion, retains each principal source's accepted path origin and pinned claims, and refreshes coefficients for the next phase. Explicit temperature/pressure conditions retain their original schema and range checks. The original native law records the same resolved slip.
@@ -4815,3 +4853,92 @@ outward fold requests, detached tails, collapsed/rounded clocks, source budget
 and cancellation. Formatting/parser and whitespace checks passed; integration
 compilation/execution remains blocked by the missing constellation siblings and
 unavailable DSR/RCH runners in this environment.
+
+## Analytic primitive narrowphase dispatch
+
+`primitives` (bead `frankensim-mujoco-robotics-k6d9k.15`) dispatches the
+`fs-query::primitives` pair kernels through a symmetric 6x6 route table.
+`route(a, b)` classifies every pair as `Analytic { max_contacts }`,
+`GeneralConvex` or `NoContactModel` (plane-plane). `collide` validates the
+query and orders the pair canonically: by shape rank first; two shapes of the
+same kind by size, then by pose. It then runs the kernel and flips the result
+when it swapped the arguments. `collide(B, A)` therefore returns the exact
+bitwise mirror of `collide(A, B)`: the normal and second tangent are negated
+and the witnesses swapped. Pairs without an analytic kernel are refused as
+`NeedsGeneralConvexRoute`, and plane-plane as `NoContactModel`. Dispatch never
+allocates. `ContactQuery::tangent_hint_world` (a mecanum or omni roller axis,
+for example) sets the first tangent of every contact. Without a hint,
+plane-capsule contacts use the capsule axis and all other contacts use the
+default axis.
+
+No claims: there is no friction, solver, broadphase, warm start or persistence
+across steps. The contacts are nominal geometry. Integration tests cover rigid
+motion invariance over 10,000 poses per analytic pair (count, depth, normal,
+position and witnesses to 1e-12), exact swap symmetry, the frame law on every
+contact, and oracles built independently of the kernels: signed distance,
+support points, golden-section segment distances, zonotope depth and
+world-frame SAT. They also cover these regressions: parallel capsules, a
+capsule through a box centre, a flat cylinder cap on a tilted plane,
+coincident sphere centres, the 8-point octagon manifold, crossed edges, and a
+capsule lying on a box face. A resting four-plate stack keeps its 4 + 8 + 8 + 8
+manifold under 1e-13 pose noise with less than 1e-12 jitter.
+`tests/primitive_narrowphase_alloc.rs` counts heap allocations per thread and
+finds none.
+
+## Opt-in `primal_proximal` (`Estimate` authority, soft-normal associated-cone)
+
+- `fs_contact::primal_proximal` provides a unified `condim in {1, 3, 4, 6}` primal Newton / Hager-Zhang CG solver with MuJoCo cost-comparison warmstart gating (`PrimalProximalReceipt::warmstart_accepted`, falling back bit-identically to unconstrained `qacc_smooth` whenever `initial_qacc` does not strictly lower the initial primal objective), translated-cone contact adhesion (`PrimalContact::adhesion >= 0`, shifting the friction budget to `||f_T / mu||_2 <= f_n + adhesion` while explicitly reporting passive pull in `PrimalProximalReceipt::total_adhesion_pull`), closed-form rank-`(dim - 1)` elliptic cone Hessian factors, dense/sparse incremental rank-1 Cholesky updates (`MAX_DOWNDATE = 32` cancellation guard for `f64`, `8` for `f32`, `10 * U_quad > L_flops` refactor gate, adaptive cone folding), 3-tier safeguarded linesearch, and opt-in `primalnoslip` proximal friction tightening (`R_F -> 0`, retaining soft `R_N > 0`).
+- **Default referee preserved (non-associated vs associated duality)**: Exact non-associated Signorini-Coulomb (`fs_contact::frictional_multicontact::solve_frictional_contacts`) remains the default `f64` referee solver. Associated-cone primal optimization is strictly opt-in, carries `NumericalKind::Estimate` / `ColorRank::Estimated` (`estimator = "fs-contact::primal_proximal"`, `model_form = "soft-normal associated-cone"`), and induces normal dilation `d_normal ~ mu * ||jar_T||` on sliding contacts (`audit_normal_dilation_discrepancy` quantifies this discrepancy directly against the non-associated referee).
+- **No-claim boundary**: `primal_proximal` does not mint `Verified` or `UniqueImpulses` authority, does not eliminate normal dilation on sliding associated-cone contacts, and enforces hard elliptic cone membership `||f_T / mu||_2 <= f_n` via max-scaled tangent norms, diagonal Jacobi equilibration for badly scaled `condim = 6` rolling coefficients, and `solve_elliptic_qcqp_scaled`.
+
+## Soft-constraint impedance, material combination, manifold culling, and islands (`impedance`)
+
+- `fs_contact::impedance` (`#![forbid(unsafe_code)]`, `wasm32`-clean, deterministic `fs_math::det::{sqrt, pow}`) provides MuJoCo-class regularized contact-parameter helpers:
+  - `SolverRef` (`Standard { timeconst_s, dampratio }` with optional `refsafe` `2 * dt` floor, or `Direct { stiffness, damping }`, plus `from_mj_array`), `SolverImp` (5-parameter `C^1` piecewise power-sigmoid `d(|r|)` clamped to `[1e-4, 1 - 1e-4]`), `make_impedance` (mass-scaled compliance `R = max(min_r, ((1 - d) / d) * diag_approx)`, spring-damper `(k, b)`, speculative and penetrating `aref_normal`, and `aref_tangent`), `point_contact_diag_approx`, and `joint_space_diag_approx`.
+  - `ContactMaterial` (`condim`, 5-tuple `friction`, `priority`, `solmix`, `solref`, `solimp`, `margin_m`, `gap_m`), `ContactPairOverride` (`<pair>`), `FrictionMix::{Max, Geometric}`, and `combine_contact_materials` (exact priority dominance, `solmix` blending, `includemargin = margin_m - gap_m`).
+  - `cull_contact_manifold` (deterministic deepest-first normal-aligned near-coincident deduplication + greedy farthest-point spread down to `max_contacts`) and `discover_contact_islands` (deterministic union-find partitioning coupled dynamic trees and constraint edges into `ConstraintIsland`s).
+- **No-claim boundary**: All impedance outputs describe regularized soft-constraint approximations (`Estimate` authority), not certified contact separation or exact non-associated Signorini-Coulomb complementarity. Invalid/non-finite parameters refuse atomically via `ImpedanceError`.
+
+## Barrier-free Augmented Lagrangian IPC (`ipc_al`, `feature = "ipc-al"`, `[M]` Moonshot)
+
+- **Claim (within admitted linear-motion domain)**: Opt-in barrier-free AL normal contact (`mu = omega^2 * m_min`, `scale = 0.9^cexp * mu`, `dd = g_raw - lambda / mu < 0`), midsurface CCD for 2D/3D cloth/shell (`delta_cap <= 1 mm`, flex radii never subtracted from CCD gap), physical-radius standoffs for circular 1D DER rods (`r1 + r2` rod-rod, `r` rod-geom), deterministic `BTreeMap` seam deduplication retaining all duplicates for CCD, order-independent per-vertex warm start (`flexvert_lambda`, `flexvert_conage`, `flexvert_engaged`), lagged regularized Coulomb friction with 1D rod axial twist coupling (`tau_twist = -sgn * r * ((e_hat x n) . f_t)`), and FMA-free conservative advancement CCD (`<= 32` iters, `<= 80%` gap closure per outer step, `same_body`-only mean removal). Pure safe Rust (`#![forbid(unsafe_code)]`), no `HashMap`/`HashSet`/`RefCell`, no FMA.
+- **Explicit `[M]` No-Claim Boundary**:
+  - Not part of the default certified `fs-contact` workspace contract; requires explicit `--features ipc-al`.
+  - No certification for vertices attached to nonlinearly rotating parent joint chains (`Hinge`, `Ball`, `Free`, `CustomNonlinear`) or free vertices beneath jointed trees (both refused via `IpcAlError::UnsupportedParentJointChain` / `FreeVertexUnderJointedTree`).
+  - No exact non-smooth Coulomb stick-slip complementarity or adjoint-uniqueness claim (friction is lagged, viscously regularized `Estimate`-grade damping for `DiscreteMetric`).
+  - No initial-interpenetration repair claim (`g0 <= 0` fails closed with `IpcAlError::InitialInterpenetration`).
+  - Default length/frequency/slip constants (`1 mm`, `3 mm`, `5e7 s^-2`, `1e-3 m/s`) are metre-scale defaults for mm-thick flexes at 1–2 ms timesteps; no automatic scale-invariance claim without rescaling `IpcAlConfig`.
+  - Active-set overflow fails closed with `IpcAlError::ActiveSetBudgetExceeded` (never silently truncates).
+
+
+## Multi-bearing indeterminate support redistribution (`support_balance`, `frankensim-physika-uplift-root-0vyf4.6`)
+
+- `fs_contact::support_balance` (`#![deny(unsafe_code)]`, deterministic `fs_math::det::sqrt`) implements Davis--Yin 3-operator splitting minimizing residual bearing bending energy `0.5 * sum_b ||M_b(f)||^2` about each bearing's joint-stiffness centroid subject to exact 3D Coulomb friction cones `K_{mu_j}(n_j)` (`C_1`, closed-form Euclidean projection guarding `s == 0`) and exact 6-DOF rigid-body resultant force and torque conservation (`C_2`, twice-orthogonalized modified Gram--Schmidt nullspace projection).
+- **Bearing-scale determinacy short-circuit:** For `<= 6` bearings, linear independence is checked on bearing-aggregated normal wrench columns (so a 3-leg tripod with 4-point foot patches short-circuits in `0` iterations with `SupportBalanceStatus::StaticallyDeterminate`).
+- **Determinism & zero-alloc warm path:** Canonical lexicographical contact sorting + fixed sequential reduction make output bitwise-invariant to input permutation; caller-owned `SupportBalanceWorkspace` performs `0` heap allocations on warm calls; `Cx::checkpoint()` is polled every 16 iterations.
+- **No-claim boundary (`NumericalKind::Estimate`):** Redistribution selects a minimum-bending feasible rigid-support distribution and reports `max_cone_violation_ns` directly on post-`C_2`-projection impulses; it does not model true deformable foundation compliance.
+
+## Continuous-time swept moving-solid BVH & exponential-drag tracer transport (`swept_solids`, `frankensim-physika-uplift-root-0vyf4.12`)
+
+- `fs_contact::swept_solids` (`#![deny(unsafe_code)]`, deterministic `fs_math::det` + `fs_math::decay::decayed_fraction` + `fs_math::{next_up, next_down}`) provides:
+  - `subdivide_rotation_chords`: adaptive `<= 15°` SLERP rotation-chord subdivision (`cos_min < 0.99144486` => `ceil(24 * acos(cos_min) / pi)` uniform chords) with exact arc-sag AABB inflation and **sphere-spin elision** stripping rotation from spherical leaves so fast-spinning spheres never generate false curved-chord hits.
+  - `SweptSolidScene`: flat preorder escape-index BVH over arc-sag-expanded swept body AABBs + propagated `OrientedSlab3` thin-axis secondary slabs + watertight exact-volume Plücker triangle mesh raycast (`SweptTriMesh`) + `birth_substep..retire_substep` mid-frame shard life windows.
+  - Multi-contact local-frame departure tracking (`MAX_TRACER_CONTACTS = 4`), static-wall pinch guard, embedded-start outward reverse-cast recovery, typed `TracerOutcome::Trapped` on pinch overflow, and ULP-safe surface separation `separated(point, normal, skin)` valid up to `|point| = 1e9 m`.
+  - Unconditionally stable `integrate_stokes_drag_exact` matching the analytical exponential relaxation ODE to `< 1e-13` across `dt / tau in [1e-9, 1e6]`, continuous two-branch `unwrap_euler_xyz`, zero-alloc `compact_active_tracers`, and mass-conserving `QuarticDensityGrid3` splatting.
+- **Explicit coupling no-claim boundary (`Color::Estimated`):** Particle-solid transport is explicitly one-way coupled (solids deflect tracers; tracers exert zero back-reaction force on solids unless coupled externally). Ambient fluid velocities come exclusively from a caller-supplied `VelocityField`.
+
+## Post-step leaf-center thin-sheet anti-tunneling recovery (`thin_sheet_recovery`, `frankensim-physika-uplift-root-0vyf4.5`)
+
+- `fs_contact::thin_sheet_recovery` (`#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, deterministic `fs_math::det` + `fs_blake3::DomainHasher`) provides an explicit opt-in post-stabilization geometric containment guard against tunneling through zero-thickness static triangle sheets (`StaticThinSheet`) and moving kinematic thin panels (`MovingThinPanel`):
+  - **Leaf-level swept crossing:** Operates per convex leaf (`ThinSheetBodyLeaf`) using `fs-rep-mesh`'s `DualWindingMeshBvh` (watertight `ray_triangle_exact_volume` strict-positive `t > 0` crossings) with flat preorder escape-index sheet BVH pruning and `is_thin_collider` gating so thick-body scenes pay zero sweep overhead.
+  - **Support projection & multi-pass concave-corner recovery:** Projects crossed leaves back onto the incident side by `s = support_local(R^T(-n)) · R^T(-n) + margin`, strips only closing normal velocity relative to the sheet/panel while preserving tangential sliding and angular spin, resolves acute concave dihedral troughs over up to `max_corner_passes` (default `6`, with 2-plane active-set projection and final-pass prefix clamping), and shape-casts moving-panel pushes against `StaticObstacle`s so a moving gate cannot crush a body through a static wall.
+  - **Zero warm-step allocations & explicit energy receipts:** Caller-owned `ThinSheetRecoveryWorkspace` performs `0` heap allocations on warm substeps, polls `Cx::checkpoint()` per body batch, and books every joule of stripped/imparted kinetic energy (`total_kinetic_delta_j`) and gravitational potential shift (`total_potential_delta_j = -sum m g · dx_recovery`) into a BLAKE3-bound `ThinSheetRecoveryReceipt`.
+- **Explicit no-claim boundary (`NumericalKind::Estimate`):** `thin_sheet_recovery` is an `Estimate`-authority post-step geometric containment guard, NOT a certified spacetime non-intersection theorem (`crate::certified_ccd`). It does not claim certified global non-penetration across arbitrary nonlinear rotational trajectories or deformable meshes.
+
+## Geometry-Scaled Tolerances, Scale-Free Inertia Floor & Direct Patch Reaction Records (`frankensim-physika-uplift-root-0vyf4.4`)
+
+- `fs_contact::speculative::{GeometryTolerances, slender_velocity_iterations_override}` derive thin-part slop `clamp(0.02 * h_min, 1e-12, 1e-4)` m, speculative distance `min(h_min, 5e-3)` m, and per-island slender-sheet sweep elevation (`20` sweeps when `max_half_extent > 50 * inner_radius`).
+- `fs_contact::frictional_multicontact::{InertiaTraceFloor, compute_inertia_scale_with_floor, island_inertia_scale_with_floor, mobility_inertia_scale_with_floor}` preserve `InertiaTraceFloor::MujocoMinVal` (`MIN_INERTIA_TRACE = 1e-15`) as the default on `FrictionalContactConfig` (preserving exact MuJoCo parity) while offering opt-in `InertiaTraceFloor::ScaleFreePositive` (`> f64::MIN_POSITIVE * 1e6`) for micro-scale MEMS/watch islands (`<= 1e-18 kg·m^2`) across both cold and warm-started island solves.
+- `fs_contact::frictional_multicontact::{ContactReactionRecord, PatchReactionPointInput, toi_lever_arm_world, distribute_patch_friction_normal_weighted, build_patch_reaction_records}` extract converged direct solver impulses (`lambda_n * n + lambda_t * t`), compute exact TOI lever arms `p_hit - (com0 + f_toi * delta)`, distribute patch friction strictly in proportion to each contact point's normal impulse (`sum_k lambda_{n,k} == 0 -> [0.0; 3]`, zero heap allocations), and sort canonically for bitwise permutation invariance.
+
+

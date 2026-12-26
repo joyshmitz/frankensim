@@ -6,6 +6,22 @@ mod gas_sources;
 #[cfg(test)]
 #[path = "../../render/schedule/reed/field_input/tests/support.rs"]
 mod gas_fixture;
+
+#[cfg(test)]
+pub(super) fn card_species_pack_bytes() -> Vec<(String, Vec<u8>, Vec<u8>, Vec<u8>)> {
+    gas_fixture::card_species()
+        .into_iter()
+        .map(|p| {
+            let name = p.species.association().species().as_str().to_owned();
+            (
+                name,
+                p.species.to_bytes(),
+                p.nasa9.to_bytes(),
+                p.transport.to_bytes(),
+            )
+        })
+        .collect()
+}
 #[path = "wind_input/finite_gas_heat.rs"]
 mod finite_gas_heat;
 #[path = "wind_input/observation_filter.rs"]
@@ -16,7 +32,9 @@ use std::io::{Read, Write};
 use std::path::Path;
 use fs_blake3::ContentHash;
 use fs_couple::pcm_wav::observation::{DecimatedRenderer, ObservationPolicy, PressureRenderer};
-use fs_couple::render::schedule::reed::{OutletLatency, ReedPerformance, REED_PERFORMANCE_SCHEMA};
+use fs_couple::render::schedule::reed::{
+    OutletLatency, REED_PERFORMANCE_SCHEMA, REED_PERFORMANCE_SCHEMA_V2, ReedPerformance,
+};
 use fs_couple::bernoulli_aperture::performance::{ApertureObservation, AperturePerformance, CoupledAperture};
 use fs_couple::bernoulli_aperture::performance::file::{PlateValvePerformance, MAX_PLATE_VALVE_PERFORMANCE_BYTES, PLATE_VALVE_PERFORMANCE_SCHEMA};
 use fs_couple::bernoulli_aperture::radiation::BaffledRadiationLoad;
@@ -71,14 +89,15 @@ fn outlet_mutual_provenance(mutual: Option<&fs_couple::flue_loop::network::outle
         r.max_band_error, r.max_band_error_hz, r.min_pivot_ratio, r.min_pivot_hz, r.min_weight_half_taps, r.max_free_field_deviation)
 }
 
-// The aperture-flow path, and whether `--labium` adds the labium displacement to it.
-type FlowsOption<'a> = Option<(&'a str, bool)>;
+use fs_couple::flue_loop::network::performance::aperture_flows::ApertureChannels;
+type FlowsOption<'a> = Option<(&'a str, ApertureChannels)>;
+type FlowSink = (Box<dyn Write + Send>, ApertureChannels);
 
 #[allow(clippy::type_complexity)]
 fn options(args: &[String]) -> Result<(&str, &str, usize, bool, ObservationPolicy, FlowsOption<'_>, bool, Vec<&str>, OutletLatency), String> {
     let mut paths = Vec::new();
     let mut flows = None;
-    let mut labium = false;
+    let mut channels = ApertureChannels::Flows;
     let mut block = None;
     let mut decimate = false;
     let mut outlet_latency = OutletLatency::Retain;
@@ -109,9 +128,11 @@ fn options(args: &[String]) -> Result<(&str, &str, usize, bool, ObservationPolic
                 flows = Some(iter.next().map(String::as_str).filter(|v| !v.starts_with('-'))
                     .ok_or_else(|| "--aperture-flows needs an output path".to_string())?);
             }
-            "--labium" => {
-                if labium { return Err("--labium may only be supplied once".into()); }
-                labium = true;
+            "--labium" | "--mouth-work" => {
+                if channels != ApertureChannels::Flows {
+                    return Err("supply --labium or --mouth-work once, mouth work already includes the labium".into());
+                }
+                channels = if arg == "--labium" { ApertureChannels::Labium } else { ApertureChannels::MouthWork };
             }
             "--decimate" => {
                 if decimate { return Err("--decimate may only be supplied once".into()); }
@@ -138,13 +159,13 @@ fn options(args: &[String]) -> Result<(&str, &str, usize, bool, ObservationPolic
     if !attached_sources.is_empty() && !self_contained {
         return Err("--attached-source requires --self-contained".into());
     }
-    if labium && flows.is_none() {
-        return Err("--labium adds the labium jet displacement to --aperture-flows".into());
+    if channels != ApertureChannels::Flows && flows.is_none() {
+        return Err("--labium and --mouth-work require --aperture-flows FILE".into());
     }
     let [input, output] = paths.as_slice() else {
-        return Err("usage: music_render wind INPUT.performance OUT.wav [--block N] [--decimate] [--acceptance] [--compensate-outlet-latency] [--aperture-flows FLOWS [--labium]]  (on a reed file FLOWS gets the blade opening and velocity per solver sample, no --labium) [--self-contained [--attached-source RELATIVE_PATH]...]".into());
+        return Err("usage: music_render wind INPUT.performance OUT.wav [--block N] [--decimate] [--acceptance] [--compensate-outlet-latency] [--aperture-flows FLOWS [--labium | --mouth-work]]  (on a reed file FLOWS gets only the blade opening and velocity per solver sample) [--self-contained [--attached-source RELATIVE_PATH]...]".into());
     };
-    Ok((*input, *output, block.unwrap_or(512), decimate, policy, flows.map(|f| (f, labium)), self_contained, attached_sources, outlet_latency))
+    Ok((*input, *output, block.unwrap_or(512), decimate, policy, flows.map(|f| (f, channels)), self_contained, attached_sources, outlet_latency))
 }
 
 // A physical propagation delay is source geometry, not an output/filter latency
@@ -716,8 +737,8 @@ fn flue_duct_provenance(p: &fs_couple::flue_loop::network::performance::FlueOutl
         }
     }).collect::<Vec<_>>().join(",");
     let sections = source.graph.sections.iter().zip(&source.gases).map(|(s,g)| format!(
-        "{{\"nodes\":[{},{}],\"length_m\":{:e},\"radius_m\":{:e},\"temperature_k\":{:e},\"pressure_pa\":{:e},\"density_kg_m3\":{:e},\"sound_speed_m_s\":{:e},\"dynamic_viscosity_pa_s\":{:e}}}",
-        s.nodes[0],s.nodes[1],s.length_m,s.radius_m,g.temperature,g.pressure,g.density,g.sound_speed,g.dynamic_viscosity
+        "{{\"nodes\":[{},{}],\"length_m\":{:e},\"radius_m\":{:e},\"temperature_k\":{:e},\"pressure_pa\":{:e},\"density_kg_m3\":{:e},\"sound_speed_m_s\":{:e},\"dynamic_viscosity_pa_s\":{:e},\"gamma\":{:e},\"prandtl\":{:e}}}",
+        s.nodes[0],s.nodes[1],s.length_m,s.radius_m,g.temperature,g.pressure,g.density,g.sound_speed,g.dynamic_viscosity,g.gamma,g.prandtl
     )).collect::<Vec<_>>().join(",");
     let radiation = p.radiation_input().expect("explicit flue exterior");
     let mut outlets = format!("{{\"node\":{},\"center_m\":[0,0]}}",p.config().outlet_node);
@@ -1163,6 +1184,33 @@ pub(super) fn flue_dg_provenance(
     source_json
 }
 
+fn window_memory(sampling: fs_couple::flue_loop::window_radiation::WindowRadiationSampling) -> &'static str {
+    use fs_couple::flue_loop::window_radiation::WindowRadiationSampling;
+    match sampling {
+        WindowRadiationSampling::BilinearMidpoint => "fs-vfit parallel-cell midpoint chain",
+        WindowRadiationSampling::ExactHeldFlow => "fs-vfit parallel-cell exact-held-flow chain",
+    }
+}
+
+fn flue_momentum_json(
+    lumped: Option<&fs_couple::flue_loop::momentum_drive::MomentumDrive>,
+    profile: Option<&fs_couple::flue_loop::momentum_drive::BickleyMomentumDrive>,
+    aspect: f64,
+) -> String {
+    use fs_couple::flue_loop::momentum_drive::{LAW, TRANSFER_CAVEATS};
+    // The two attachments are mutually exclusive. A profile has no scalar kappa.
+    if let Some(drive) = profile {
+        return format!(
+            ",\"momentum_drive\":{{\"kind\":\"bickley-profile\",\"law\":\"p = (J_cut - J_rest) / S_p, J = rho U^2 b H (2/3 + s - s^3/3), s = tanh((eta-offset)/b)\",\"bore_area_m2\":{:e},\"cut_up_over_flue_height\":{:e},\"transfer_caveats\":\"Complete deposition into the bore is assumed. Labium reaction and entrainment are unresolved.\"}}",
+            drive.bore_area_m2(), aspect
+        );
+    }
+    lumped.map_or_else(String::new, |drive| format!(
+        ",\"momentum_drive\":{{\"kappa\":{},\"source\":{},\"law\":{},\"bore_area_m2\":{:e},\"cut_up_over_flue_height\":{:e},\"transfer_caveats\":{}}}",
+        drive.kappa(), json_string(drive.source()), json_string(LAW),
+        drive.bore_area_m2(), aspect, json_string(TRANSFER_CAVEATS)))
+}
+
 pub(super) fn flue_provenance(p: &FlueFilePerformance) -> String {
     let i = p.info();
     let renderer = p.renderer();
@@ -1201,7 +1249,7 @@ pub(super) fn flue_provenance(p: &FlueFilePerformance) -> String {
                 renderer.voice().cut_half_width_m(),
                 json_string(fs_couple::flue_loop::forced_jet::JET_CUT_WIDTH_STATION_SOURCE))
         } else { String::new() },
-        // Named only when a jet-length track prepared the forced jet; the lengths are the track's.
+        // A declared domain can include stations a particular take never visits.
         jet.jet_length_span_m().map_or_else(String::new, |(near, far)| {
             let rate = renderer.jet_length_rate_m_s().unwrap_or(0.0);
             let stated = fs_couple::flue_loop::forced_jet::JET_LENGTH_STATED;
@@ -1211,12 +1259,36 @@ pub(super) fn flue_provenance(p: &FlueFilePerformance) -> String {
                 json_string(fs_couple::flue_loop::forced_jet::JET_LENGTH_HELD),
                 json_string(stated[0]), json_string(stated[1]), json_string(stated[2]))
         })));
-    // Named only when the opt-in momentum drive is attached; every field is the card's own or the printed weight's.
-    let momentum_json = renderer.voice().momentum_drive().map_or_else(String::new, |drive| format!(
-        ",\"momentum_drive\":{{\"kappa\":{},\"source\":{},\"law\":{},\"bore_area_m2\":{:e},\"cut_up_over_flue_height\":{:e},\"transfer_caveats\":{}}}",
-        drive.kappa(), json_string(drive.source()), json_string(fs_couple::flue_loop::momentum_drive::LAW),
-        drive.bore_area_m2(), geometry.cut_up_m / geometry.flue_height_m,
-        json_string(fs_couple::flue_loop::momentum_drive::TRANSFER_CAVEATS)));
+    let jet_json = match renderer.voice().elliptical_jet_edge() {
+        None => jet_json,
+        Some(([across, along], angle)) => format!("{jet_json},\"jet_edge\":{{\"shape\":\"ellipse\",\"across_m\":{across:e},\"along_m\":{along:e},\"incidence_rad\":{angle:e},\"law\":\"projected far rim, centred sheet, eight-point Gauss-Legendre span average, common station and delay, unchanged acoustic window\"}}"),
+    };
+    let jet_json = match renderer.voice().jet_feedback_path() {
+        None => jet_json,
+        Some((path, n)) => format!("{jet_json},\"jet_feedback\":{{\"kind\":\"acoustic\",\"path_m\":{path:e},\"round_trip_samples\":{n},\"law\":\"subtract two cascaded past round-trip means from transverse velocity only, fixed bore path, approximate through-flow\"}}"),
+    };
+    let jet_json = if renderer.voice().bickley_momentum_drive().is_some()
+        && renderer.voice().elliptical_jet_edge().is_some_and(|(_, angle)| angle != 0.0)
+    {
+        format!("{jet_json},\"jet_edge_momentum\":\"eight-point span average of local Bickley momentum differences at the volume cut nodes\"")
+    } else {
+        jet_json
+    };
+    let height_domain = renderer.voice().jet_height_domain_m();
+    let jet_json = match height_domain {
+        None => jet_json,
+        Some((lo, hi)) => format!("{jet_json},\"jet_height\":{{\"target\":\"jet-height\",\"domain_m\":[{lo:e},{hi:e}],\"law\":\"free Kutta sheet, b=0.75 h, station W/b, accepted convective increments U dt/b, Reynolds number frozen at reference pressure and maximum height, no moving-wall work\"}}"),
+    };
+    let jet_json = match renderer.jet_width_span_m() {
+        None => jet_json,
+        Some((lo, hi)) if height_domain.is_some() => format!("{jet_json},\"jet_width\":{{\"target\":\"jet-width\",\"span_m\":[{lo:e},{hi:e}],\"law\":\"instantaneous planar sheet span in volume and momentum at current exit height, fixed acoustic window, contraction and forcing area, no lateral edge flow\"}}"),
+        Some((lo, hi)) => format!("{jet_json},\"jet_width\":{{\"target\":\"jet-width\",\"span_m\":[{lo:e},{hi:e}],\"law\":\"instantaneous planar sheet span in volume and momentum at fixed exit height, acoustic window, contraction and forcing area, no lateral edge flow\"}}"),
+    };
+    let momentum_json = flue_momentum_json(
+        renderer.voice().momentum_drive(),
+        renderer.voice().bickley_momentum_drive(),
+        geometry.cut_up_m / geometry.flue_height_m,
+    );
     // Named only when the opt-in feeds the card the exit's centre speed instead of the bulk speed.
     let card_speed_json = renderer.voice().card_centreline_speed().map_or_else(String::new, |speed| format!(
         ",\"jet_card_speed\":{{\"definition\":\"centreline\",\"law\":{},\"held_pressure_pa\":{:e},\"held_bulk_speed_m_s\":{:e},\"held_card_speed_m_s\":{:e}}}",
@@ -1278,12 +1350,13 @@ pub(super) fn flue_provenance(p: &FlueFilePerformance) -> String {
             let cells = load.load().cells().iter().map(|c| format!("[{:e},{:e},{:e}]",
                 c.resistance_pa_s_m3, c.inertance_pa_s2_m3, c.compliance_m3_pa)).collect::<Vec<_>>().join(",");
             let [band_lo, band_hi] = fs_couple::flue_loop::window_radiation::WINDOW_RADIATION_BAND_HZ;
-            format!(",\"window_radiation\":{{\"model\":\"window-on-rigid-outer-cylinder-v1\",\"flux\":\"{}\",\"legacy_load_replaced\":\"mouth_loss_rel\",\"outer_radius_m\":{:e},\"opening_cells\":{},\"open_area_m2\":{:e},\"exterior_density_kg_m3\":{:e},\"exterior_sound_speed_m_s\":{:e},\"band_hz\":[{band_lo:e},{band_hi:e}],\"ka_band\":[{:e},{:e}],\"static_mass_kramers_kronig_pa_s2_m3\":{:e},\"static_mass_realized_pa_s2_m3\":{:e},\"static_mass_tail_share\":{:e},\"high_frequency_resistance_pa_s_m3\":{:e},\"band_error\":{:e},\"discrete_band_error\":{:e},\"tail_error\":{:e},\"tail_top_hz\":{:e},\"cells_r_l_c\":[{cells}],\"memory\":\"fs-vfit parallel-cell midpoint chain\"}}",
+            format!(",\"window_radiation\":{{\"model\":\"window-on-rigid-outer-cylinder-v1\",\"flux\":\"{}\",\"legacy_load_replaced\":\"mouth_loss_rel\",\"outer_radius_m\":{:e},\"opening_cells\":{},\"open_area_m2\":{:e},\"exterior_density_kg_m3\":{:e},\"exterior_sound_speed_m_s\":{:e},\"band_hz\":[{band_lo:e},{band_hi:e}],\"ka_band\":[{:e},{:e}],\"static_mass_kramers_kronig_pa_s2_m3\":{:e},\"static_mass_realized_pa_s2_m3\":{:e},\"static_mass_tail_share\":{:e},\"high_frequency_resistance_pa_s_m3\":{:e},\"band_error\":{:e},\"discrete_band_error\":{:e},\"tail_error\":{:e},\"tail_top_hz\":{:e},\"cells_r_l_c\":[{cells}],\"memory\":\"{}\"}}",
                 load.flux().label(), load.outer_radius_m(), load.cells(), load.open_area_m2(),
                 load.exterior().density, load.exterior().sound_speed, load.ka_band()[0], load.ka_band()[1],
                 load.static_mass_pa_s2_m3(), load.load().static_inertance_pa_s2_m3(),
                 load.static_mass_tail_share(), load.high_frequency_resistance_pa_s_m3(),
-                load.band_error(), load.discrete_band_error(), load.tail_error(), load.tail_top_hz())
+                load.band_error(), load.discrete_band_error(), load.tail_error(), load.tail_top_hz(),
+                window_memory(load.sampling()))
         }
         None => ",\"window_radiation\":null".to_string(),
     };
@@ -1327,8 +1400,13 @@ pub(super) fn flue_provenance(p: &FlueFilePerformance) -> String {
     // Named only when the card adds `jet_forcing_area`.
     let jet_forcing_json = p.jet_forcing_area_m2().map_or_else(String::new, |area| {
         let (still, source) = if p.jet_source_on_strip() {
-            ("mouth contraction, any authored linear mouth loss",
-                format!(",\"source_coefficient_on_strip_pa_s2_m3\":{:e}", p.renderer().voice().jet_source_coefficient()))
+            let mut source = format!(",\"source_coefficient_on_strip_pa_s2_m3\":{:e}", p.renderer().voice().jet_source_coefficient());
+            if p.contraction_on_strip() {
+                source.push_str(",\"contraction_on_strip\":true");
+                ("any authored linear mouth loss", source)
+            } else {
+                ("mouth contraction, any authored linear mouth loss", source)
+            }
         } else {
             ("source coefficient, mouth contraction, any authored linear mouth loss", String::new())
         };
@@ -1460,15 +1538,20 @@ fn load_with_all_sources(
     sources: Option<&ThermochemicalSources<'_>>,
     load_material: impl FnMut(&str) -> Result<NormalizedMaterialCardPack, String>,
     load_radiation: impl FnMut(&str) -> Result<Vec<u8>, String>,
-    flow_tap: Option<(Box<dyn Write + Send>, bool)>,
+    flow_tap: Option<FlowSink>,
     outlet_latency: OutletLatency,
 ) -> Result<Loaded, String> {
-    let reed_file = bytes.strip_prefix(REED_PERFORMANCE_SCHEMA.as_bytes()).is_some_and(|rest| rest.starts_with(b"\n"));
+    let reed_file = bytes
+        .strip_prefix(REED_PERFORMANCE_SCHEMA.as_bytes())
+        .is_some_and(|rest| rest.starts_with(b"\n"))
+        || bytes
+            .strip_prefix(REED_PERFORMANCE_SCHEMA_V2.as_bytes())
+            .is_some_and(|rest| rest.starts_with(b"\n"));
     if flow_tap.is_some() && !reed_file && !bytes.starts_with(b"frankensim-flue-performance-v1\n") {
         return Err("--aperture-flows observes flue files (the aperture flows) and reed files (the blade opening and velocity per solver sample) only".into());
     }
-    if reed_file && matches!(flow_tap, Some((_, true))) {
-        return Err("--labium adds the labium jet displacement to the flue aperture flows; a reed file has no labium".into());
+    if reed_file && matches!(flow_tap, Some((_, ApertureChannels::Labium | ApertureChannels::MouthWork))) {
+        return Err("--labium and --mouth-work require a flue file, a reed file has no labium".into());
     }
     // Exact versioned source header selects the existing owner; filenames and
     // instrument labels never choose geometry or material constants.
@@ -1584,7 +1667,7 @@ fn load_flue_dg_branch(
     policy: ObservationPolicy,
     sources: Option<&ThermochemicalSources<'_>>,
     load_material: impl FnMut(&str) -> Result<NormalizedMaterialCardPack, String>,
-    flow_tap: Option<&(Box<dyn Write + Send>, bool)>,
+    flow_tap: Option<&FlowSink>,
 ) -> Result<Loaded, String> {
         use fs_couple::flue_loop::dg::performance::file::FlueDgFilePerformance;
         if policy == ObservationPolicy::Acceptance {
@@ -1611,7 +1694,7 @@ fn load_flue_branch(
     sources: Option<&ThermochemicalSources<'_>>,
     load_material: impl FnMut(&str) -> Result<NormalizedMaterialCardPack, String>,
     load_radiation: impl FnMut(&str) -> Result<Vec<u8>, String>,
-    flow_tap: Option<(Box<dyn Write + Send>, bool)>,
+    flow_tap: Option<FlowSink>,
 ) -> Result<Loaded, String> {
         if policy == ObservationPolicy::Acceptance {
             return Err("flue files retain an explicitly estimated tonal-jet/cylindrical-graph image; --acceptance requires an independently qualified physical model".into());
@@ -1632,8 +1715,7 @@ fn load_flue_branch(
             propagation.1,ratio-1);
         let airway_head = airway_report::head(&p);
         let renderer = match flow_tap {
-            Some((sink, false)) => p.into_renderer().with_aperture_flow_tap(sink).map_err(|e| e.to_string())?,
-            Some((sink, true)) => p.into_renderer().with_aperture_flow_and_labium_tap(sink)
+            Some((sink, channels)) => p.into_renderer().record_apertures(sink, channels)
                 .map_err(|e| e.to_string())?,
             None => p.into_renderer(),
         };
@@ -1707,7 +1789,7 @@ fn load_reed_branch(
     sources: Option<&ThermochemicalSources<'_>>,
     load_material: impl FnMut(&str) -> Result<NormalizedMaterialCardPack, String>,
     outlet_latency: OutletLatency,
-    flow_tap: Option<(Box<dyn Write + Send>, bool)>,
+    flow_tap: Option<FlowSink>,
 ) -> Result<Loaded, String> {
         let mut p=ReedPerformance::from_bytes_with_sources_and_outlet_latency(bytes,block,policy,sources,load_material,outlet_latency).map_err(|e|e.to_string())?;
         if let Some((tap, _)) = flow_tap { p.record_reed_opening(tap).map_err(|e| e.to_string())?; }
@@ -1725,7 +1807,15 @@ fn load_reed_branch(
                 slit.length_m(), gas.temperature, gas.pressure, gas.density, gas.dynamic_viscosity)
         });
         let policy_name=if policy==ObservationPolicy::Acceptance {"acceptance"} else {"diagnostic"};
-        let source_json=format!("\"reed_input\":{{\"schema\":\"{REED_PERFORMANCE_SCHEMA}\",\"observation_policy\":\"{policy_name}\",\"blake3\":\"{}\",\"segments\":{},\"tone_holes\":{},\"massive_reed\":{},\"gesture_events\":{},\"compiled_controls\":{}{observer_json}{slit_json}{observer_receipt}}}",
+        let schema_name = if bytes
+            .strip_prefix(REED_PERFORMANCE_SCHEMA_V2.as_bytes())
+            .is_some_and(|rest| rest.starts_with(b"\n"))
+        {
+            REED_PERFORMANCE_SCHEMA_V2
+        } else {
+            REED_PERFORMANCE_SCHEMA
+        };
+        let source_json=format!("\"reed_input\":{{\"schema\":\"{schema_name}\",\"observation_policy\":\"{policy_name}\",\"blake3\":\"{}\",\"segments\":{},\"tone_holes\":{},\"massive_reed\":{},\"gesture_events\":{},\"compiled_controls\":{}{observer_json}{slit_json}{observer_receipt}}}",
             i.input_hash.to_hex(),i.segments,i.tone_holes,i.massive_reed,i.gesture_events,i.compiled_controls);
         Ok(Loaded{source:Box::new(p),rate:i.sample_rate_hz,samples:i.samples,
             full_scale_pa:i.full_scale_pa,hash:i.input_hash,fixture:"reed-input",source_json,observation_json:None,airway:None})
@@ -1804,8 +1894,10 @@ fn render_resolved_thermoviscous(
         ).map_err(fs_couple::nsf_dg::thermoviscous::performance::file::ResolvedThermoviscousInputError::Build)?;
         let input_hash = info.input_hash.to_hex();
         let wav_hash = rendered.hash.to_hex();
+        let interface_json = info.uniform_effort_bracket_pa.map_or_else(String::new, |[lower, upper]|
+            format!(",\"interface\":{{\"kind\":\"uniform-effort\",\"pressure_bracket_pa\":[{lower:e},{upper:e}]}}"));
         let source_json = format!(
-            "\"resolved_thermoviscous_input\":{{\"schema\":\"{}\",\"blake3\":\"{}\",\"vertices\":{},\"tetrahedra\":{},\"wall_faces\":{},\"isothermal_faces\":{},\"source_port\":{},\"primary_duct_port\":{},\"band_hz\":[{:e},{:e}],\"bulk_to_shear_ratio\":{:e},\"model_scope\":\"original nonlinear NSF source into complete 3-D thermoviscous field and original DG radiation; manufactured geometry, no measured-flute qualification\"}}",
+            "\"resolved_thermoviscous_input\":{{\"schema\":\"{}\",\"blake3\":\"{}\",\"vertices\":{},\"tetrahedra\":{},\"wall_faces\":{},\"isothermal_faces\":{},\"source_port\":{},\"primary_duct_port\":{},\"band_hz\":[{:e},{:e}],\"bulk_to_shear_ratio\":{:e}{interface_json},\"model_scope\":\"original nonlinear NSF source into complete 3-D thermoviscous field and original DG radiation; manufactured geometry, no measured-flute qualification\"}}",
             fs_couple::nsf_dg::thermoviscous::performance::file::RESOLVED_THERMOVISCOUS_DG_PERFORMANCE_SCHEMA,
             input_hash, info.vertices, info.tetrahedra, info.wall_faces, info.isothermal_faces,
             info.source_port, info.primary_duct_port, info.band_hz[0], info.band_hz[1],
@@ -1841,12 +1933,12 @@ fn run_with_prepared_sources(
     if output == sidecar.as_path() || output.exists() || sidecar.exists() {
         return Err("output/sidecar paths must be distinct and must not already exist".into());
     }
-    let flow_tap: Option<(Box<dyn Write + Send>, bool)> = match flows.map(|(p, l)| (Path::new(p), l)) {
+    let flow_tap: Option<FlowSink> = match flows.map(|(p, l)| (Path::new(p), l)) {
         Some((path, _)) if path == output || path == sidecar.as_path() => {
             return Err("--aperture-flows must name a file distinct from the WAV and its sidecar".into());
         }
-        Some((path, labium)) => Some((Box::new(std::io::BufWriter::new(std::fs::File::create_new(path)
-            .map_err(|e| format!("aperture flow file {} create failed: {e}", path.display()))?)), labium)),
+        Some((path, channels)) => Some((Box::new(std::io::BufWriter::new(std::fs::File::create_new(path)
+            .map_err(|e| format!("aperture flow file {} create failed: {e}", path.display()))?)), channels)),
         None => None,
     };
     let file = std::fs::File::open(input).map_err(|e| format!("wind input open failed: {e}"))?;
@@ -1970,6 +2062,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mouth_work_requires_one_explicit_flow_sink() {
+        let mut args = vec!["in.performance".into(), "out.wav".into(), "--mouth-work".into()];
+        assert!(options(&args).is_err());
+        args.extend(["--aperture-flows".into(), "out.flows".into()]);
+        assert_eq!(options(&args).unwrap().5, Some(("out.flows", ApertureChannels::MouthWork)));
+        args.push("--labium".into());
+        assert!(options(&args).is_err());
+    }
+
+    #[test]
     fn wind_observation_policy_is_explicit_and_duplicate_flag_refuses() {
         let args = vec!["source.performance".into(), "out.wav".into()];
         assert_eq!(options(&args).unwrap().4, ObservationPolicy::Diagnostic);
@@ -2078,6 +2180,53 @@ mod tests {
         assert!(piston.source_json.contains("\"open_hole_interaction_fallback\":{\"bead\":\"frankensim-1xe5t\""), "{}", piston.source_json);
     }
 
+    #[test]
+    fn flue_record_open_strip_binds_the_loss_and_its_mach_limit() {
+        // G3. Use the built-in bore gas and a coarse window for this geometry
+        // check. No assertion about timbre or the accuracy of this mass.
+        let card = include_str!("../../../../../data/instruments/descriptions/flute/flute-d4-forced-jet-momentum-jet-noise-re700.performance");
+        let gas = card.lines().find(|line| line.starts_with("gas ")).unwrap();
+        let trial = card.replace(gas, "gas pack breath-woodwind-exhaled-coltman1966-nederveen1969")
+            .replace("jet_response forced-bickley 0.1 90\n", "jet_response forced-bickley 0.1 90 reference-pa 3.32e2\n")
+            .replace("mouth_reaction window-cylinder\n", "")
+            .replace("window embouchure 16 ", "window embouchure 4 ")
+            .replace("\ncontrols ", "\njet_forcing_area open-strip source contraction\ncontrols ");
+        let parse = |text: &str| FlueFilePerformance::from_bytes(text.as_bytes(), 256, &CancelGate::new());
+        let row = trial.lines().find(|line| line.starts_with("mouth_loss ")).unwrap();
+        let error = parse(&trial.replace(row, "mouth_loss none")).err().unwrap();
+        assert!(error.to_string().contains("requires mouth_loss contraction"), "{error}");
+        let p = parse(&trial).unwrap();
+        let loss = p.renderer().voice().mouth_contraction().unwrap();
+        assert_eq!((loss.width_m(), loss.opening_m()), (0.0118488, 0.0058387));
+        let area = 0.6 * 0.0118488 * 0.0058387;
+        assert_eq!(loss.effective_area_m2(), area);
+        let limit = 0.3 * area * loss.gas().sound_speed;
+        assert!(loss.at_flow(0.99 * limit).is_ok());
+        assert!(loss.at_flow(1.01 * limit).is_err());
+        assert!(flue_provenance(&p).contains("\"contraction_on_strip\":true"));
+    }
+
+    #[test]
+    fn flue_record_names_the_window_sampling_law() {
+        use fs_couple::flue_loop::window_radiation::WindowRadiationSampling;
+        assert!(window_memory(WindowRadiationSampling::BilinearMidpoint).contains("midpoint"));
+        assert!(window_memory(WindowRadiationSampling::ExactHeldFlow).contains("exact-held-flow"));
+    }
+
+    #[test]
+    fn flue_record_distinguishes_profile_lumped_and_no_momentum() {
+        use fs_couple::flue_loop::momentum_drive::{BickleyMomentumDrive, MomentumDrive};
+        let profile = BickleyMomentumDrive::new(1.2, 0.00012).unwrap();
+        let lumped = MomentumDrive::new(1.0, 1.2, 0.00012).unwrap();
+        let row = flue_momentum_json(None, Some(&profile), 5.0);
+        assert!(row.contains("\"kind\":\"bickley-profile\""));
+        assert!(row.contains("\"bore_area_m2\":1.2e-4"));
+        assert!(!row.contains("kappa"));
+        let row = flue_momentum_json(Some(&lumped), None, 5.0);
+        assert!(row.contains("\"kappa\":1,") && !row.contains("bickley-profile"));
+        assert!(flue_momentum_json(None, None, 5.0).is_empty());
+    }
+
     /// `outlet_mutual` (MB 20806): a flue card with the row names the row, its law and its admission on the receipt and
     /// no longer excludes mutual radiation; apart from that record, the two scope phrases and the input hash, its receipt
     /// is the plain card's byte for byte, and the plain card names no mutual term.
@@ -2095,6 +2244,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("a1: {error}")).source_json;
         let hash = |json: &str| json.split("\"blake3\":\"").nth(1).and_then(|rest| rest.split('"').next()).unwrap().to_owned();
         let plain = receipt(A1);
+        assert!(plain.contains("\"gamma\":") && plain.contains("\"prandtl\":"));
         assert!(!plain.contains("\"outlet_mutual\"") && !plain.contains(COUPLED), "{plain}");
         assert_eq!((plain.matches(INDEPENDENT).count(), plain.matches(EXCLUDED).count()), (1, 1), "{plain}");
         for form in ["free-field", "pritchard"] {

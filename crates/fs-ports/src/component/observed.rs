@@ -6,8 +6,8 @@ use fs_exec::Cx;
 use fs_exec::solver::snapshot_v2::StateIdentityCharterV2;
 
 use super::{
-    Class, Component, ContractViolation, EndOfStep, LoadLine, PortLayout, PortRole, PortSpec,
-    PortTangent, Proposal, Receipt, StageResidual,
+    Class, Component, ContractViolation, EndOfStep, GuardDirection, HeatImpulseReceipt, LoadLine,
+    PortLayout, PortRole, PortSpec, PortTangent, Proposal, Receipt, ResetReceipt, StageResidual,
 };
 
 /// A physical owner's refusal or a failure of its added state observations.
@@ -233,6 +233,21 @@ where
             EndOfStep::Untold
         }
     }
+    fn output_input_mask(&self, output_port: usize) -> u64 {
+        if output_port < self.inner.ports().len() {
+            self.inner.output_input_mask(output_port)
+        } else {
+            // Appended SignalOut ports observe accepted `old` state only.
+            0
+        }
+    }
+    fn output_nonlinear_mask(&self, output_port: usize) -> u64 {
+        if output_port < self.inner.ports().len() {
+            self.inner.output_nonlinear_mask(output_port)
+        } else {
+            0
+        }
+    }
     fn propose(
         &self,
         old: &Self::State,
@@ -285,6 +300,42 @@ where
                 words.push(u64::from_le_bytes(word));
             }
         }
+    }
+    fn guard_count(&self) -> usize {
+        self.inner.guard_count()
+    }
+    fn guard_direction(&self, index: usize) -> GuardDirection {
+        self.inner.guard_direction(index)
+    }
+    fn eval_guards(&self, state: &Self::State, out: &mut [f64]) -> Result<(), Self::Error> {
+        self.inner
+            .eval_guards(state, out)
+            .map_err(ObservationError::Owner)
+    }
+    fn apply_reset(
+        &self,
+        old: &Self::State,
+        inputs: &[f64],
+        triggered: &[usize],
+        new: &mut Self::State,
+        cx: &Cx<'_>,
+    ) -> Result<ResetReceipt, Self::Error> {
+        self.length("inputs", self.inputs, inputs.len())?;
+        self.inner
+            .apply_reset(old, inputs, triggered, new, cx)
+            .map_err(ObservationError::Owner)
+    }
+    fn receive_heat_impulse(
+        &self,
+        old: &Self::State,
+        port: usize,
+        heat_j: f64,
+        new: &mut Self::State,
+        cx: &Cx<'_>,
+    ) -> Result<Option<HeatImpulseReceipt>, Self::Error> {
+        self.inner
+            .receive_heat_impulse(old, port, heat_j, new, cx)
+            .map_err(ObservationError::Owner)
     }
 }
 
@@ -346,6 +397,9 @@ where
     }
     fn line_ends(&self) -> &[Option<usize>] {
         self.inner.line_ends()
+    }
+    fn reads_mean_flows_only(&self) -> bool {
+        self.inner.reads_mean_flows_only()
     }
     fn propose_on_line(
         &self,
@@ -458,10 +512,11 @@ where
         inputs: &[f64],
         z: &[f64],
         new: &mut Self::State,
+        cx: &Cx<'_>,
     ) -> Result<Receipt, Self::Error> {
         self.length("inputs", self.inputs, inputs.len())?;
         self.inner
-            .accept(old, dt_s, inputs, z, new)
+            .accept(old, dt_s, inputs, z, new, cx)
             .map_err(ObservationError::Owner)
     }
 }

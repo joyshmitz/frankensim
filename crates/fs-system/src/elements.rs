@@ -76,14 +76,18 @@ use std::sync::Arc;
 use fs_exec::solver::snapshot_v2::StateIdentityCharterV2;
 use fs_exec::{Cancelled, Cx};
 use fs_ports::component::{
-    Class, Component, ContractViolation, PortRole, PortSpec, PortTangent, Proposal, Receipt,
+    Carrier, Class, Component, ContractViolation, HeatImpulseReceipt, PortRole, PortSpec,
+    PortTangent, Proposal, Receipt, StageResidual,
 };
 use fs_ports::{PortKind, StableId};
+use fs_qty::Dims;
 
 use crate::ledger::Sum;
 
 mod affine_signal;
 pub use affine_signal::AffineSignal;
+mod chain_bank;
+pub use chain_bank::{LumpedChainBank, LumpedChainState};
 mod node;
 pub use node::HeatNode;
 mod conductance_matrix;
@@ -96,10 +100,25 @@ mod dissipation;
 pub use dissipation::DissipationLaw;
 mod electrical;
 pub use electrical::{IdealDiode, IdealSwitch};
+mod escapement;
+pub use escapement::{Escapement, EscapementParams, EscapementState};
+mod events;
+pub use events::{
+    BouncingBody, BouncingState, PhaseChangeCell, PhaseChangeState, PhaseMode, SwitchMode,
+    ThresholdSwitch, ThresholdSwitchState,
+};
 mod gap_field;
 pub use gap_field::{GapField, GapFieldState};
+mod lookup_signal;
+pub use lookup_signal::LookupSignal;
+mod modal_bank;
+pub use modal_bank::{ModalBank, ModalBankState};
 mod modulated_transformer;
 pub use modulated_transformer::ModulatedTransformer;
+mod multiport_inertia;
+pub use multiport_inertia::MultiportInertia;
+mod pose_gap;
+pub use pose_gap::{Pose, PoseGap};
 mod resistance;
 pub use resistance::Resistance;
 mod sampled_controller;
@@ -221,6 +240,16 @@ fn heat(name: &str, role: PortRole) -> PortSpec {
     port(name, None, role)
 }
 
+fn integrated_flow_dims(p: &PortSpec) -> Option<Dims> {
+    match p.carrier() {
+        Carrier::Power(k) => k
+            .canonical_flow_dimensions()
+            .checked_plus(Dims([0, 0, 1, 0, 0, 0])),
+        _ => None,
+    }
+}
+
+#[inline]
 fn positive(name: &'static str, value: f64) -> Result<f64, ElementError> {
     if value.is_finite() && value > 0.0 {
         Ok(value)
@@ -229,6 +258,7 @@ fn positive(name: &'static str, value: f64) -> Result<f64, ElementError> {
     }
 }
 
+#[inline]
 fn nonnegative(name: &'static str, value: f64) -> Result<f64, ElementError> {
     if value.is_finite() && value >= 0.0 {
         Ok(value)
@@ -245,6 +275,7 @@ fn finite(name: &'static str, value: f64) -> Result<f64, ElementError> {
     }
 }
 
+#[inline]
 fn inputs_finite(inputs: &[f64]) -> Result<(), ElementError> {
     match inputs.iter().find(|value| !value.is_finite()) {
         Some(&value) => Err(ElementError::Input { value }),
@@ -252,6 +283,7 @@ fn inputs_finite(inputs: &[f64]) -> Result<(), ElementError> {
     }
 }
 
+#[inline]
 fn temperature(kelvin: f64) -> Result<f64, ElementError> {
     if kelvin.is_finite() && kelvin > 0.0 {
         Ok(kelvin)
@@ -569,7 +601,7 @@ fn held_table_mean(knots: &[(f64, f64)], start: f64, end: f64) -> f64 {
     let mut value = held_table_value(knots, start);
     let mut from = start;
     let mut total = Sum::default();
-    let next = knots.partition_point(|knot| knot.0 <= start);
+    let next = knots.partition_point(|knot| knot.0 <= start).max(1);
     for &(time_s, next_value) in &knots[next..] {
         if time_s >= end {
             break;
@@ -737,6 +769,13 @@ impl Component for Mass {
         words.push(self.mass_kg.to_bits());
     }
 
+    fn state_dimensions(&self) -> Option<Dims> {
+        match self.ports[0].carrier() {
+            Carrier::Power(k) => Some(k.canonical_flow_dimensions()),
+            _ => None,
+        }
+    }
+
     fn ports(&self) -> &[PortSpec] {
         &self.ports
     }
@@ -761,8 +800,12 @@ impl Component for Mass {
         cx.checkpoint()?;
         inputs_finite(inputs)?;
         let force_n = inputs[0];
-        let velocity = old.velocity_m_s + dt_s * force_n / self.mass_kg;
-        let mean = 0.5 * (old.velocity_m_s + velocity);
+        // Evaluate the midpoint from the same impulse as the endpoint.
+        // Averaging the rounded endpoint with the start rounds twice. In
+        // a held load line that bias can alternate until the next release.
+        let delta = dt_s * force_n / self.mass_kg;
+        let velocity = old.velocity_m_s + delta;
+        let mean = 0.5_f64.mul_add(delta, old.velocity_m_s);
         *new = Motion {
             position_m: old.position_m + dt_s * mean,
             velocity_m_s: velocity,
@@ -812,6 +855,109 @@ impl PortTangent for Mass {
     ) -> Result<(), ElementError> {
         bar_inputs[0] = 0.5 * dt_s / self.mass_kg * bar_outputs[0];
         Ok(())
+    }
+}
+
+impl StageResidual for Mass {
+    fn unknowns(&self) -> usize {
+        1
+    }
+
+    fn initial_guess(
+        &self,
+        old: &Motion,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)?;
+        z[0] = old.velocity_m_s + dt_s * inputs[0] / self.mass_kg;
+        Ok(())
+    }
+
+    fn residual(
+        &self,
+        old: &Motion,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(inputs)?;
+        inputs_finite(z)?;
+        r[0] = self.mass_kg * (z[0] - old.velocity_m_s) - dt_s * inputs[0];
+        outputs[0] = 0.5 * (old.velocity_m_s + z[0]);
+        if self.ports.len() > 1 {
+            outputs[1] = old.position_m;
+            outputs[2] = old.velocity_m_s;
+        }
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &Motion,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        dz: &[f64],
+        dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(z)?;
+        dr[0] = self.mass_kg * dz[0];
+        d_outputs[0] = 0.5 * dz[0];
+        if self.ports.len() > 1 {
+            d_outputs[1] = 0.0;
+            d_outputs[2] = 0.0;
+        }
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &Motion,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        bar_r: &[f64],
+        bar_outputs: &[f64],
+        bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(z)?;
+        bar_z[0] = self.mass_kg * bar_r[0] + 0.5 * bar_outputs[0];
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        old: &Motion,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        new: &mut Motion,
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        inputs_finite(z)?;
+        let velocity = z[0];
+        let mean = 0.5 * (old.velocity_m_s + velocity);
+        *new = Motion {
+            position_m: old.position_m + dt_s * mean,
+            velocity_m_s: velocity,
+        };
+        let stored_change_j = self.mass_kg * mean * (velocity - old.velocity_m_s);
+        let scale = self.stored_energy_j(old)?
+            + self.stored_energy_j(new)?
+            + (dt_s * inputs[0] * mean).abs();
+        Ok(Receipt::lossless(stored_change_j, roundoff(scale)))
     }
 }
 
@@ -883,6 +1029,10 @@ impl Component for Storage {
         words.push(self.capacity.to_bits());
     }
 
+    fn state_dimensions(&self) -> Option<Dims> {
+        integrated_flow_dims(&self.ports[0])
+    }
+
     fn ports(&self) -> &[PortSpec] {
         &self.ports
     }
@@ -939,6 +1089,96 @@ impl PortTangent for Storage {
         cx: &Cx<'_>,
     ) -> Result<(), ElementError> {
         self.jvp(old, dt_s, inputs, bar_outputs, bar_inputs, cx)
+    }
+}
+
+impl StageResidual for Storage {
+    fn unknowns(&self) -> usize {
+        1
+    }
+
+    fn initial_guess(
+        &self,
+        old: &f64,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)?;
+        z[0] = old + dt_s * inputs[0];
+        Ok(())
+    }
+
+    fn residual(
+        &self,
+        old: &f64,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(inputs)?;
+        inputs_finite(z)?;
+        r[0] = (z[0] - old) - dt_s * inputs[0];
+        outputs[0] = (0.5 * old + 0.5 * z[0]) / self.capacity;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &f64,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        dz: &[f64],
+        dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(z)?;
+        dr[0] = dz[0];
+        d_outputs[0] = 0.5 * dz[0] / self.capacity;
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &f64,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        bar_r: &[f64],
+        bar_outputs: &[f64],
+        bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(z)?;
+        bar_z[0] = bar_r[0] + 0.5 * bar_outputs[0] / self.capacity;
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        old: &f64,
+        _dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        new: &mut f64,
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        inputs_finite(z)?;
+        *new = z[0];
+        let mean = (0.5 * old + 0.5 * *new) / self.capacity;
+        let change_j = mean * (*new - old);
+        let scale =
+            self.stored_energy_j(old)?.abs() + self.stored_energy_j(new)?.abs() + change_j.abs();
+        Ok(Receipt::lossless(change_j, roundoff(scale)))
     }
 }
 
@@ -1036,6 +1276,10 @@ impl Component for Spring {
         words.extend([self.stiffness_n_m.to_bits(), self.cubic_n_m3.to_bits()]);
     }
 
+    fn state_dimensions(&self) -> Option<Dims> {
+        integrated_flow_dims(&self.ports[0])
+    }
+
     fn ports(&self) -> &[PortSpec] {
         &self.ports
     }
@@ -1110,6 +1354,102 @@ impl PortTangent for Spring {
     ) -> Result<(), ElementError> {
         // The Jacobian is s [[1, -1], [-1, 1]]: symmetric.
         self.jvp(old, dt_s, inputs, bar_outputs, bar_inputs, cx)
+    }
+}
+
+impl StageResidual for Spring {
+    fn unknowns(&self) -> usize {
+        1
+    }
+
+    fn initial_guess(
+        &self,
+        old: &f64,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)?;
+        z[0] = old + dt_s * (inputs[0] - inputs[1]);
+        Ok(())
+    }
+
+    fn residual(
+        &self,
+        old: &f64,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(inputs)?;
+        inputs_finite(z)?;
+        r[0] = (z[0] - old) - dt_s * (inputs[0] - inputs[1]);
+        let force_n = self.discrete_force(*old, z[0]);
+        outputs[0] = force_n;
+        outputs[1] = -force_n;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        old: &f64,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        dz: &[f64],
+        dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(z)?;
+        dr[0] = dz[0];
+        let d_force = self.discrete_slope(*old, z[0]) * dz[0];
+        d_outputs[0] = d_force;
+        d_outputs[1] = -d_force;
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        old: &f64,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        bar_r: &[f64],
+        bar_outputs: &[f64],
+        bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(z)?;
+        bar_z[0] = bar_r[0] + self.discrete_slope(*old, z[0]) * (bar_outputs[0] - bar_outputs[1]);
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        old: &f64,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        new: &mut f64,
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        inputs_finite(z)?;
+        let (a, b) = (*old, z[0]);
+        *new = b;
+        let force_n = self.discrete_force(a, b);
+        let stored_change_j = force_n * (b - a);
+        let paired = dt_s * force_n.abs() * (inputs[0].abs() + inputs[1].abs());
+        let scale =
+            self.potential_size(a) + self.potential_size(b) + stored_change_j.abs() + paired;
+        Ok(Receipt::lossless(stored_change_j, roundoff(scale)))
     }
 }
 
@@ -1202,6 +1542,31 @@ impl Component for Damper {
 
     fn class(&self) -> Class {
         Class::Smooth
+    }
+
+    fn output_input_mask(&self, _output_port: usize) -> u64 {
+        if self.law.is_none() {
+            // Constant damping: forces and heat rate depend only on end
+            // velocities (ports 0 and 1); port 2 (temperature) enters only
+            // entropy accounting in the receipt.
+            (1_u64 << 0) | (1_u64 << 1)
+        } else {
+            u64::MAX
+        }
+    }
+
+    fn output_nonlinear_mask(&self, output_port: usize) -> u64 {
+        if self.law.is_none() {
+            // End forces (ports 0, 1) are linear in end velocities; only the
+            // dissipated heat rate (port 2) is quadratic in velocity difference.
+            if output_port == 2 {
+                (1_u64 << 0) | (1_u64 << 1)
+            } else {
+                0
+            }
+        } else {
+            u64::MAX
+        }
     }
 
     fn stored_energy_j(&self, _state: &()) -> Result<f64, ElementError> {
@@ -1321,6 +1686,113 @@ impl PortTangent for Damper {
     }
 }
 
+impl StageResidual for Damper {
+    fn unknowns(&self) -> usize {
+        0
+    }
+
+    fn initial_guess(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)
+    }
+
+    fn residual(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(inputs)?;
+        let rate = inputs[0] - inputs[1];
+        let kelvin = temperature(inputs[2])?;
+        let force_n = match &self.law {
+            None => self.damping_n_s_m * rate,
+            Some(law) => {
+                dissipation::response(self.damping_n_s_m, law.as_ref(), kelvin, rate)?.effort
+            }
+        };
+        outputs[0] = force_n;
+        outputs[1] = -force_n;
+        outputs[2] = -(force_n * rate);
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        d_outputs.fill(0.0);
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        _old: &(),
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _new: &mut (),
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        let rate = inputs[0] - inputs[1];
+        let kelvin = temperature(inputs[2])?;
+        let force_n = match &self.law {
+            None => self.damping_n_s_m * rate,
+            Some(law) => {
+                dissipation::response(self.damping_n_s_m, law.as_ref(), kelvin, rate)?.effort
+            }
+        };
+        let dissipated_j = dt_s * force_n * rate;
+        Ok(Receipt {
+            stored_change_j: 0.0,
+            dissipated_j,
+            numerical_loss_j: 0.0,
+            entropy_generated_j_per_k: dissipated_j / kelvin,
+            energy_tolerance_j: roundoff(
+                dt_s * (force_n * inputs[0]).abs()
+                    + dt_s * (force_n * inputs[1]).abs()
+                    + dissipated_j,
+            ),
+            residual: 0.0,
+            tolerance: 0.0,
+        })
+    }
+}
+
 /// A dissipative branch driven by an effort difference. Ports `a` and `b`
 /// receive effort and return opposite flows `g (e_a - e_b)`, positive into
 /// the branch at `a`. All absorbed power leaves through port `heat`.
@@ -1390,6 +1862,23 @@ impl Component for Admittance {
 
     fn class(&self) -> Class {
         Class::Smooth
+    }
+
+    fn output_input_mask(&self, _output_port: usize) -> u64 {
+        // Constant conductance: currents and Joule heat rate depend only on
+        // terminal voltages (ports 0 and 1); port 2 (temperature) enters only
+        // entropy accounting in the receipt.
+        (1_u64 << 0) | (1_u64 << 1)
+    }
+
+    fn output_nonlinear_mask(&self, output_port: usize) -> u64 {
+        // Terminal currents (ports 0, 1) are linear in terminal voltages; only
+        // Joule heat (port 2) is quadratic in voltage difference.
+        if output_port == 2 {
+            (1_u64 << 0) | (1_u64 << 1)
+        } else {
+            0
+        }
     }
 
     fn stored_energy_j(&self, _state: &()) -> Result<f64, ElementError> {
@@ -1463,6 +1952,94 @@ impl PortTangent for Admittance {
         bar_inputs[1] = -along;
         bar_inputs[2] = 0.0;
         Ok(())
+    }
+}
+
+impl StageResidual for Admittance {
+    fn unknowns(&self) -> usize {
+        0
+    }
+
+    fn initial_guess(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)
+    }
+
+    fn residual(
+        &self,
+        old: &(),
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        self.propose(old, dt_s, inputs, &mut (), outputs, cx)?;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        d_outputs.fill(0.0);
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        _old: &(),
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _new: &mut (),
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        let difference = inputs[0] - inputs[1];
+        let kelvin = temperature(inputs[2])?;
+        let flow = self.conductance * difference;
+        let dissipated_j = dt_s * (flow * difference);
+        Ok(Receipt {
+            stored_change_j: 0.0,
+            dissipated_j,
+            numerical_loss_j: 0.0,
+            entropy_generated_j_per_k: dissipated_j / kelvin,
+            energy_tolerance_j: roundoff(
+                dt_s * (flow * inputs[0]).abs() + dt_s * (flow * inputs[1]).abs() + dissipated_j,
+            ),
+            residual: 0.0,
+            tolerance: 0.0,
+        })
     }
 }
 
@@ -1669,6 +2246,85 @@ impl PortTangent for Force {
     }
 }
 
+impl StageResidual for Force {
+    fn unknowns(&self) -> usize {
+        0
+    }
+
+    fn initial_guess(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)
+    }
+
+    fn residual(
+        &self,
+        old: &SourceAccount,
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(inputs)?;
+        outputs[0] = prescribed(&self.force_n, old, dt_s)?;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        d_outputs[0] = 0.0;
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        old: &SourceAccount,
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        new: &mut SourceAccount,
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        let force_n = prescribed(&self.force_n, old, dt_s)?;
+        let (next, receipt) = source_step(old, dt_s, dt_s * force_n * inputs[0]);
+        *new = next;
+        Ok(receipt)
+    }
+}
+
 /// A prescribed flow at port `p`, receiving the effort against which it acts.
 /// The output is the waveform's exact average over the step. Positive flow
 /// enters the source; an electrical current source supplying a positive
@@ -1824,6 +2480,86 @@ impl PortTangent for FlowSource {
     }
 }
 
+impl StageResidual for FlowSource {
+    fn unknowns(&self) -> usize {
+        0
+    }
+
+    fn initial_guess(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)
+    }
+
+    fn residual(
+        &self,
+        old: &SourceAccount,
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        // Reuse the exact mean and optional endpoint signal, discarding the
+        // private candidate: source clocks advance only when the step accepts.
+        let mut candidate = *old;
+        self.propose(old, dt_s, inputs, &mut candidate, outputs, cx)?;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        d_outputs.fill(0.0);
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        old: &SourceAccount,
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        new: &mut SourceAccount,
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        let flow = prescribed(&self.flow, old, dt_s)?;
+        let (next, receipt) = source_step(old, dt_s, dt_s * inputs[0] * flow);
+        *new = next;
+        Ok(receipt)
+    }
+}
+
 /// A body of constant heat capacity [J/K]. Port `heat` receives the heat rate
 /// into it [W] and returns its mean temperature over the step [K]. Its stored
 /// energy is measured from absolute zero, `C T`.
@@ -1895,6 +2631,10 @@ impl Component for HeatCapacity {
         words.push(self.capacity_j_k.to_bits());
     }
 
+    fn state_dimensions(&self) -> Option<Dims> {
+        Some(Dims([0, 0, 0, 1, 0, 0]))
+    }
+
     fn ports(&self) -> &[PortSpec] {
         &self.ports
     }
@@ -1934,6 +2674,39 @@ impl Component for HeatCapacity {
         let scale = self.capacity_j_k * (old.abs() + next.abs());
         Ok(Proposal::Step(Receipt::lossless(heat_j, roundoff(scale))))
     }
+
+    fn receive_heat_impulse(
+        &self,
+        old: &f64,
+        port: usize,
+        heat_j: f64,
+        new: &mut f64,
+        cx: &Cx<'_>,
+    ) -> Result<Option<HeatImpulseReceipt>, ElementError> {
+        cx.checkpoint()?;
+        if port != 0 {
+            return Ok(None);
+        }
+        nonnegative("heat impulse [J]", heat_j)?;
+        let old_k = temperature(*old)?;
+        let delta_k = finite(
+            "heat impulse temperature rise [K]",
+            heat_j / self.capacity_j_k,
+        )?;
+        let next_k = temperature(old_k + delta_k)?;
+        *new = next_k;
+        let ratio = delta_k / old_k;
+        let rep_k = if ratio == 0.0 {
+            old_k
+        } else {
+            delta_k / ratio.ln_1p()
+        };
+        let scale = self.capacity_j_k * (old_k.abs() + next_k.abs()) + heat_j;
+        Ok(Some(HeatImpulseReceipt {
+            receipt: Receipt::lossless(heat_j, roundoff(scale)),
+            temperature_k: rep_k,
+        }))
+    }
 }
 
 impl PortTangent for HeatCapacity {
@@ -1966,6 +2739,105 @@ impl PortTangent for HeatCapacity {
     ) -> Result<(), ElementError> {
         bar_inputs[0] = 0.5 * dt_s / self.capacity_j_k * bar_outputs[0];
         Ok(())
+    }
+}
+
+impl StageResidual for HeatCapacity {
+    fn unknowns(&self) -> usize {
+        1
+    }
+
+    fn initial_guess(
+        &self,
+        old: &f64,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)?;
+        let next = old + dt_s * inputs[0] / self.capacity_j_k;
+        z[0] = if next.is_finite() && next > 0.0 {
+            next
+        } else {
+            *old
+        };
+        Ok(())
+    }
+
+    fn residual(
+        &self,
+        old: &f64,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        inputs_finite(inputs)?;
+        let next = temperature(z[0])?;
+        r[0] = self.capacity_j_k * (next - old) - dt_s * inputs[0];
+        outputs[0] = 0.5 * (old + next);
+        if let Some(published) = outputs.get_mut(1) {
+            *published = *old;
+        }
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &f64,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        dz: &[f64],
+        dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        let _ = temperature(z[0])?;
+        dr[0] = self.capacity_j_k * dz[0];
+        d_outputs[0] = 0.5 * dz[0];
+        if let Some(published) = d_outputs.get_mut(1) {
+            *published = 0.0;
+        }
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &f64,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        bar_r: &[f64],
+        bar_outputs: &[f64],
+        bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        let _ = temperature(z[0])?;
+        bar_z[0] = self.capacity_j_k * bar_r[0] + 0.5 * bar_outputs[0];
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        old: &f64,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        new: &mut f64,
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        let next = temperature(z[0])?;
+        *new = next;
+        let heat_j = dt_s * inputs[0];
+        let scale = self.capacity_j_k * (old.abs() + next.abs()) + heat_j.abs();
+        Ok(Receipt::lossless(heat_j, roundoff(scale)))
     }
 }
 
@@ -2090,14 +2962,103 @@ impl PortTangent for Conductance {
     }
 }
 
-/// A Joule heater: prescribed electrical power [W] turned into heat at the
-/// temperature port `heat` receives. Its stored energy is the account of the
-/// energy it has delivered (negative), and the conversion generates
-/// `P / T` of entropy per second.
+impl StageResidual for Conductance {
+    fn unknowns(&self) -> usize {
+        0
+    }
+
+    fn initial_guess(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)
+    }
+
+    fn residual(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        let (hot, cold) = (temperature(inputs[0])?, temperature(inputs[1])?);
+        let rate_w = self.conductance_w_k * (hot - cold);
+        outputs[0] = rate_w;
+        outputs[1] = -rate_w;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        d_outputs.fill(0.0);
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        _old: &(),
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _new: &mut (),
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        let (hot, cold) = (temperature(inputs[0])?, temperature(inputs[1])?);
+        let rate_w = self.conductance_w_k * (hot - cold);
+        Ok(Receipt {
+            stored_change_j: 0.0,
+            dissipated_j: 0.0,
+            numerical_loss_j: 0.0,
+            entropy_generated_j_per_k: dt_s * self.conductance_w_k * (hot - cold) * (hot - cold)
+                / (hot * cold),
+            energy_tolerance_j: roundoff(dt_s * rate_w.abs()),
+            residual: 0.0,
+            tolerance: 0.0,
+        })
+    }
+}
+
+/// A Joule heater: electrical power [W], prescribed or commanded, turned into
+/// heat at the temperature port `heat` receives. Its stored energy is the
+/// account of the energy it has delivered (negative), and the conversion
+/// generates `P / T` of entropy per second.
 #[derive(Debug, Clone)]
 pub struct Heater {
-    power_w: Waveform,
-    ports: [PortSpec; 1],
+    /// The prescribed power, or `None` when the signal input `command` sets it.
+    power_w: Option<Waveform>,
+    ports: Vec<PortSpec>,
 }
 
 impl Heater {
@@ -2109,9 +3070,34 @@ impl Heater {
     pub fn new(power_w: Waveform) -> Result<Self, ElementError> {
         nonnegative("power_w", power_w.lowest())?;
         Ok(Self {
-            power_w,
-            ports: [heat("heat", PortRole::EffortIn)],
+            power_w: Some(power_w),
+            ports: vec![heat("heat", PortRole::EffortIn)],
         })
+    }
+
+    /// A heater whose power [W] the signal input `command` sets, held over
+    /// the step. A negative command refuses, as Joule heating only turns work
+    /// into heat: a feedback law that can ask for cooling reaches it through
+    /// a [`SignalLimiter`] with lower bound 0.
+    #[must_use]
+    pub fn commanded() -> Self {
+        let id = StableId::new("command").expect("element port names are valid stable ids");
+        Self {
+            power_w: None,
+            ports: vec![
+                heat("heat", PortRole::EffortIn),
+                PortSpec::signal_in(id, NonZeroUsize::MIN),
+            ],
+        }
+    }
+
+    /// The power over the step: the prescribed mean, non-negative by
+    /// construction, or the command.
+    fn power(&self, old: &SourceAccount, dt_s: f64, inputs: &[f64]) -> Result<f64, ElementError> {
+        match &self.power_w {
+            Some(wave) => Ok(prescribed(wave, old, dt_s)?.max(0.0)),
+            None => nonnegative("commanded heater power [W]", inputs[1]),
+        }
     }
 }
 
@@ -2137,7 +3123,10 @@ impl Component for Heater {
     }
 
     fn identity_words(&self, words: &mut Vec<u64>) {
-        self.power_w.identity_words(words);
+        match &self.power_w {
+            Some(wave) => wave.identity_words(words),
+            None => words.push(u64::from_le_bytes(*b"command ")),
+        }
     }
 
     fn ports(&self) -> &[PortSpec] {
@@ -2153,11 +3142,12 @@ impl Component for Heater {
     }
 
     fn next_event_s(&self, state: &SourceAccount) -> Option<f64> {
-        self.power_w.next_event_s(state.clock_s)
+        self.power_w.as_ref()?.next_event_s(state.clock_s)
     }
 
     fn limit_dt_s(&self, state: &SourceAccount, proposed_s: f64) -> Result<f64, ElementError> {
-        Ok(self.power_w.limit_dt_s(state.clock_s, proposed_s))
+        let wave = self.power_w.as_ref();
+        Ok(wave.map_or(proposed_s, |w| w.limit_dt_s(state.clock_s, proposed_s)))
     }
 
     fn propose(
@@ -2171,9 +3161,7 @@ impl Component for Heater {
     ) -> Result<Proposal, ElementError> {
         cx.checkpoint()?;
         let kelvin = temperature(inputs[0])?;
-        // Non-negative by construction; the mean of a non-negative waveform
-        // is non-negative.
-        let power_w = prescribed(&self.power_w, old, dt_s)?.max(0.0);
+        let power_w = self.power(old, dt_s, inputs)?;
         outputs[0] = -power_w;
         let (next, mut receipt) = source_step(old, dt_s, -dt_s * power_w);
         *new = next;
@@ -2189,11 +3177,15 @@ impl PortTangent for Heater {
         _old: &SourceAccount,
         _dt_s: f64,
         _inputs: &[f64],
-        _d_inputs: &[f64],
+        d_inputs: &[f64],
         d_outputs: &mut [f64],
         _cx: &Cx<'_>,
     ) -> Result<(), ElementError> {
-        d_outputs[0] = 0.0;
+        d_outputs[0] = if self.power_w.is_some() {
+            0.0
+        } else {
+            -d_inputs[1]
+        };
         Ok(())
     }
 
@@ -2202,12 +3194,97 @@ impl PortTangent for Heater {
         _old: &SourceAccount,
         _dt_s: f64,
         _inputs: &[f64],
-        _bar_outputs: &[f64],
+        bar_outputs: &[f64],
         bar_inputs: &mut [f64],
         _cx: &Cx<'_>,
     ) -> Result<(), ElementError> {
         bar_inputs[0] = 0.0;
+        if self.power_w.is_none() {
+            bar_inputs[1] = -bar_outputs[0];
+        }
         Ok(())
+    }
+}
+
+impl StageResidual for Heater {
+    fn unknowns(&self) -> usize {
+        0
+    }
+
+    fn initial_guess(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)
+    }
+
+    fn residual(
+        &self,
+        old: &SourceAccount,
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        let _ = temperature(inputs[0])?;
+        let power_w = self.power(old, dt_s, inputs)?;
+        outputs[0] = -power_w;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        d_outputs[0] = 0.0;
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &SourceAccount,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        old: &SourceAccount,
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        new: &mut SourceAccount,
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        let kelvin = temperature(inputs[0])?;
+        let power_w = self.power(old, dt_s, inputs)?;
+        let (next, mut receipt) = source_step(old, dt_s, -dt_s * power_w);
+        *new = next;
+        receipt.dissipated_j = dt_s * power_w;
+        receipt.entropy_generated_j_per_k = dt_s * power_w / kelvin;
+        Ok(receipt)
     }
 }
 
@@ -2335,5 +3412,82 @@ impl PortTangent for Gyrator {
         bar_inputs[0] = -self.ratio * bar_outputs[1];
         bar_inputs[1] = self.ratio * bar_outputs[0];
         Ok(())
+    }
+}
+
+impl StageResidual for Gyrator {
+    fn unknowns(&self) -> usize {
+        0
+    }
+
+    fn initial_guess(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        inputs: &[f64],
+        _z: &mut [f64],
+    ) -> Result<(), ElementError> {
+        inputs_finite(inputs)
+    }
+
+    fn residual(
+        &self,
+        old: &(),
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        self.propose(old, dt_s, inputs, &mut (), outputs, cx)?;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        d_outputs.fill(0.0);
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &(),
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), ElementError> {
+        cx.checkpoint()?;
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        _old: &(),
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _new: &mut (),
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, ElementError> {
+        inputs_finite(inputs)?;
+        Ok(Receipt::lossless(
+            0.0,
+            roundoff(2.0 * dt_s * (self.ratio * inputs[0] * inputs[1]).abs()),
+        ))
     }
 }

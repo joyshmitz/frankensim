@@ -27,6 +27,10 @@ pub enum Physics {
     Electrics,
     /// Multispecies gas exchange and characteristic boundaries.
     GasExchange,
+    /// Rigid-body mechanics (translational/rotational motion and wrench loads).
+    RigidBody,
+    /// Mechanical contact and unilateral/frictional interfaces.
+    Contact,
 }
 
 /// The boundary-condition kind.
@@ -183,6 +187,7 @@ mod dims {
     pub const HEAT_FLUX: Dims = Dims([0, 1, -3, 0, 0, 0]);
     pub const HTC: Dims = Dims([0, 1, -3, -1, 0, 0]);
     pub const DISPLACEMENT: Dims = Dims([1, 0, 0, 0, 0, 0]);
+    pub const FORCE: Dims = Dims([1, 1, -2, 0, 0, 0]);
     pub const MAGNETIC_VECTOR_POTENTIAL: Dims = Dims([1, 1, -2, 0, -1, 0]);
     pub const MAGNETIC_FLUX_DENSITY: Dims = Dims([0, 1, -2, 0, -1, 0]);
     pub const ELECTRIC_POTENTIAL: Dims = Dims([2, 1, -3, 0, -1, 0]);
@@ -194,8 +199,10 @@ mod dims {
 /// The dimensional contract of every supported (physics, kind) pair.
 #[must_use]
 pub fn expectation(physics: Physics, kind: BcKind) -> Expectation {
-    use Expectation::{NoValue, Typed, Unsupported, Value, ValueOrScalar, ValueOrScalarOrVector, ValueOrVector,
-        ValueOrVectorOrTensor};
+    use Expectation::{
+        NoValue, Typed, Unsupported, Value, ValueOrScalar, ValueOrScalarOrVector, ValueOrVector,
+        ValueOrVectorOrTensor,
+    };
     match (physics, kind) {
         (Physics::IncompressibleFlow, BcKind::Dirichlet) => ValueOrVector(dims::VELOCITY),
         (Physics::IncompressibleFlow, BcKind::Neumann) => Typed {
@@ -246,6 +253,12 @@ pub fn expectation(physics: Physics, kind: BcKind) -> Expectation {
             kind: PayloadKind::CharacteristicState,
             dims: None,
         },
+        (Physics::RigidBody, BcKind::Dirichlet) => ValueOrVector(dims::DISPLACEMENT),
+        (Physics::RigidBody, BcKind::Neumann) => ValueOrVector(dims::FORCE),
+        (Physics::RigidBody, BcKind::Traction) => ValueOrVector(dims::PRESSURE),
+        (Physics::Contact, BcKind::Dirichlet) => ValueOrVector(dims::DISPLACEMENT),
+        (Physics::Contact, BcKind::Traction) => ValueOrVectorOrTensor(dims::PRESSURE),
+        (Physics::Contact, BcKind::WallNoSlip | BcKind::WallSlip) => NoValue,
         _ => Unsupported,
     }
 }
@@ -377,11 +390,22 @@ impl BoundaryCondition {
                 {
                     self.check_typed_payload(payload, PayloadKind::Vector, Some(expected), ctx, out);
                     if let Payload::Vector(vector) = payload {
-                        let (quantity, components_code, parity_code) = match self.physics {
-                            Physics::Elasticity => (
+                        let (quantity, components_code, parity_code) = match (self.physics, self.kind) {
+                            (Physics::Elasticity | Physics::Contact, _)
+                            | (Physics::RigidBody, BcKind::Dirichlet) => (
                                 "displacement",
                                 "bc-displacement-components",
                                 "bc-displacement-parity",
+                            ),
+                            (Physics::RigidBody, BcKind::Neumann) => (
+                                "force",
+                                "bc-force-components",
+                                "bc-force-parity",
+                            ),
+                            (Physics::RigidBody, BcKind::Traction) => (
+                                "traction",
+                                "bc-traction-components",
+                                "bc-traction-parity",
                             ),
                             _ => ("velocity", "bc-velocity-components", "bc-velocity-parity"),
                         };
@@ -507,7 +531,8 @@ impl BoundaryCondition {
                     out.push(Violation {
                         code: "bc-heat-flux-components",
                         what: format!("{ctx}: Cartesian heat flux requires three components"),
-                        fix: "supply all three signed components in the declared Cartesian frame".into(),
+                        fix: "supply all three signed components in the declared Cartesian frame"
+                            .into(),
                     });
                 }
                 PayloadKind::Vector
@@ -515,7 +540,9 @@ impl BoundaryCondition {
             _ => {
                 out.push(Violation {
                     code: "bc-heat-flux-payload",
-                    what: format!("{ctx}: heat flux requires an outward scalar or Cartesian vector"),
+                    what: format!(
+                        "{ctx}: heat flux requires an outward scalar or Cartesian vector"
+                    ),
                     fix: "declare a scalar normal flux or three physical flux components".into(),
                 });
                 return;
@@ -526,7 +553,8 @@ impl BoundaryCondition {
             out.push(Violation {
                 code: "bc-thermal-semantics",
                 what: format!("{ctx}: heat flux requires its exact W/m² dimensional contract"),
-                fix: "declare heat-flux density, not total power or another semantic quantity".into(),
+                fix: "declare heat-flux density, not total power or another semantic quantity"
+                    .into(),
             });
         }
         if payload.meta().orientation() != OrientationParity::Even {
@@ -547,7 +575,10 @@ impl BoundaryCondition {
     ) {
         let (kind, shape_ok) = match payload {
             Payload::Vector(value) => (PayloadKind::Vector, value.components() == 3),
-            Payload::Tensor(value) => (PayloadKind::Tensor, value.rows() == 3 && value.columns() == 3),
+            Payload::Tensor(value) => (
+                PayloadKind::Tensor,
+                value.rows() == 3 && value.columns() == 3,
+            ),
             _ => {
                 out.push(Violation {
                     code: "bc-traction-payload",
@@ -568,7 +599,9 @@ impl BoundaryCondition {
         if !crate::tensor::stress_contract(payload.meta().contract()) {
             out.push(Violation {
                 code: "bc-traction-semantics",
-                what: format!("{ctx}: traction requires Pa or static/instantaneous Stress semantics"),
+                what: format!(
+                    "{ctx}: traction requires Pa or static/instantaneous Stress semantics"
+                ),
                 fix: "declare Stress rather than Pressure or an acoustic amplitude".to_string(),
             });
         }

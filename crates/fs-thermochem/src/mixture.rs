@@ -10,6 +10,7 @@ use core::fmt;
 
 use fs_qty::{MolarMass, Pressure, Temperature};
 
+pub use crate::enthalpy::SingleRegionMixtureCaloric;
 pub use crate::{MassSpecificGasConstantV1, MassSpecificThermalQuantityV1};
 
 use crate::{
@@ -24,6 +25,30 @@ use crate::{
 pub const FROZEN_IDEAL_GAS_MIXTURE_EVALUATOR_VERSION_V1: u32 = 1;
 /// Hard resource bound checked before any declared component is otherwise admitted.
 pub const MAX_FROZEN_IDEAL_GAS_COMPONENTS_V1: usize = 128;
+
+/// Check the canonical sum of mole fractions returned by `Composition::to_mole_fractions`.
+///
+/// Declared `MoleFraction` and single-component mixtures retain bit-exact `1.0` equality.
+/// For multi-component compositions declared in `MassFraction` (whose *declared* sum has
+/// already passed bit-exact `1.0`), `fl(w_i / fl(sum w_j))` satisfies Higham's forward
+/// rounding bound `|sum x_i - 1.0| <= (2*(n-1) + 1) * u + O(u^2) < 2 * n * EPSILON`
+/// (`frankensim-mixture-derived-mole-sum-khuz8`, Option A: leaves every previously
+/// accepted composition and its receipt words bit-identical).
+#[inline]
+pub(crate) fn derived_mole_sum_within_rounding(
+    declared_basis: CompositionBasis,
+    component_count: usize,
+    mole_sum: f64,
+) -> bool {
+    if mole_sum.to_bits() == 1.0_f64.to_bits() {
+        return true;
+    }
+    if declared_basis != CompositionBasis::MassFraction || component_count <= 1 {
+        return false;
+    }
+    let tol = (component_count as f64) * 2.0 * f64::EPSILON;
+    mole_sum.is_finite() && (mole_sum - 1.0).abs() <= tol
+}
 
 macro_rules! thermal_quantity {
     ($(#[$meta:meta])* $name:ident, $quantity:ty) => {
@@ -392,7 +417,7 @@ impl FrozenIdealGasMixtureModelV1 {
             }
         }
         let mole_sum: f64 = mole_composition.fractions().iter().sum();
-        if mole_sum.to_bits() != 1.0_f64.to_bits() {
+        if !derived_mole_sum_within_rounding(basis, paired.len(), mole_sum) {
             return Err(FrozenIdealGasMixtureErrorV1::FractionSumNotExact {
                 basis: CompositionBasis::MoleFraction,
                 sum_bits: mole_sum.to_bits(),
@@ -542,6 +567,22 @@ impl FrozenIdealGasMixtureModelV1 {
         &self,
         temperature: Temperature,
     ) -> Result<FrozenIdealGasMixtureHeatCapacitiesV1, FrozenIdealGasMixtureErrorV1> {
+        let t = temperature.value();
+        if !t.is_finite() || t <= 0.0 {
+            let model = &self.components[0];
+            return Err(FrozenIdealGasMixtureErrorV1::ComponentEvaluation {
+                component: 0,
+                species: model.species().clone(),
+                source: Box::new(ThermochemErrorV1::InvalidEvaluationTemperature {
+                    bits: t.to_bits(),
+                }),
+            });
+        }
+        let inverse_t = 1.0 / t;
+        let inverse_t2 = inverse_t * inverse_t;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let t4 = t2 * t2;
         let mut cp = 0.0;
         let mut molar_mass = 0.0;
         for (component, (model, &fraction)) in self
@@ -550,14 +591,14 @@ impl FrozenIdealGasMixtureModelV1 {
             .zip(self.mole_composition.fractions())
             .enumerate()
         {
-            let capacity = model.evaluate_heat_capacity(temperature).map_err(|source| {
-                FrozenIdealGasMixtureErrorV1::ComponentEvaluation {
+            let capacity = model
+                .evaluate_heat_capacity_with_powers(t, inverse_t, inverse_t2, t2, t3, t4)
+                .map_err(|source| FrozenIdealGasMixtureErrorV1::ComponentEvaluation {
                     component,
                     species: model.species().clone(),
                     source: Box::new(source),
-                }
-            })?;
-            cp += fraction * capacity.value();
+                })?;
+            cp += fraction * capacity;
             molar_mass += fraction * model.molar_mass().value();
         }
         if !molar_mass.is_finite() || molar_mass <= 0.0 {
@@ -565,28 +606,7 @@ impl FrozenIdealGasMixtureModelV1 {
                 bits: molar_mass.to_bits(),
             });
         }
-        let cv = cp - UNIVERSAL_GAS_CONSTANT_J_PER_MOL_K;
-        let mass_specific_cp = cp / molar_mass;
-        let mass_specific_cv = cv / molar_mass;
-        for (property, value) in [
-            (FrozenMixturePropertyV1::MolarCp, cp),
-            (FrozenMixturePropertyV1::MolarCv, cv),
-            (FrozenMixturePropertyV1::MassSpecificCp, mass_specific_cp),
-            (FrozenMixturePropertyV1::MassSpecificCv, mass_specific_cv),
-        ] {
-            if !value.is_finite() {
-                return Err(FrozenIdealGasMixtureErrorV1::NonFiniteEvaluation {
-                    property,
-                    bits: value.to_bits(),
-                });
-            }
-        }
-        Ok(FrozenIdealGasMixtureHeatCapacitiesV1 {
-            cp: MolarHeatCapacityV1::new(cp),
-            cv: MolarIsochoricHeatCapacityV1::new(cv),
-            mass_specific_cp: MassSpecificIsobaricHeatCapacityV1::new(mass_specific_cp),
-            mass_specific_cv: MassSpecificIsochoricHeatCapacityV1::new(mass_specific_cv),
-        })
+        FrozenIdealGasMixtureHeatCapacitiesV1::from_molar_cp(cp, molar_mass)
     }
 
     /// Evaluate frozen ideal-gas mixture properties at absolute `T` and `p`.
@@ -785,6 +805,34 @@ pub struct FrozenIdealGasMixtureHeatCapacitiesV1 {
 }
 
 impl FrozenIdealGasMixtureHeatCapacitiesV1 {
+    pub(crate) fn from_molar_cp(
+        cp: f64,
+        molar_mass: f64,
+    ) -> Result<Self, FrozenIdealGasMixtureErrorV1> {
+        let cv = cp - UNIVERSAL_GAS_CONSTANT_J_PER_MOL_K;
+        let mass_specific_cp = cp / molar_mass;
+        let mass_specific_cv = cv / molar_mass;
+        for (property, value) in [
+            (FrozenMixturePropertyV1::MolarCp, cp),
+            (FrozenMixturePropertyV1::MolarCv, cv),
+            (FrozenMixturePropertyV1::MassSpecificCp, mass_specific_cp),
+            (FrozenMixturePropertyV1::MassSpecificCv, mass_specific_cv),
+        ] {
+            if !value.is_finite() {
+                return Err(FrozenIdealGasMixtureErrorV1::NonFiniteEvaluation {
+                    property,
+                    bits: value.to_bits(),
+                });
+            }
+        }
+        Ok(Self {
+            cp: MolarHeatCapacityV1::new(cp),
+            cv: MolarIsochoricHeatCapacityV1::new(cv),
+            mass_specific_cp: MassSpecificIsobaricHeatCapacityV1::new(mass_specific_cp),
+            mass_specific_cv: MassSpecificIsochoricHeatCapacityV1::new(mass_specific_cv),
+        })
+    }
+
     /// Frozen molar heat capacity at constant pressure.
     #[must_use]
     pub const fn cp(self) -> MolarHeatCapacityV1 {
@@ -1714,6 +1762,106 @@ mod tests {
                 composition(CompositionBasis::MoleFraction, over_limit_fractions),
             ),
             Err(FrozenIdealGasMixtureErrorV1::TooManyComponents { .. })
+        ));
+    }
+
+    #[test]
+    fn g3_mass_fraction_derived_mole_sum_ulp_rounding_accepted_without_mutating_bits() {
+        // Declared MassFraction compositions summing to bit-exact 1.0 can yield derived
+        // mole fractions summing to 1.0 - 2^-53 (0x3fefffffffffffff) or 1.0 + 2^-52
+        // (0x3ff0000000000001) after `weight / total` division (khuz8).
+        let a = standard_state_model("Air", 0.028_964_7, 3.5, REFERENCE_PRESSURE, "ref");
+        let b = standard_state_model("H2O", 0.018_015_28, 4.0, REFERENCE_PRESSURE, "ref");
+        let molar_masses = [a.molar_mass(), b.molar_mass()];
+
+        let mut saw_below = false;
+        for step in 1_u32..500 {
+            let y0 = f64::from(step) / 500.0;
+            let y1 = 1.0 - y0;
+            if (y0 + y1).to_bits() != 1.0_f64.to_bits() {
+                continue;
+            }
+            let decl = composition(CompositionBasis::MassFraction, vec![y0, y1]);
+            let expected_mole = decl.to_mole_fractions(&molar_masses).expect("mole conv");
+            let sum: f64 = expected_mole.fractions().iter().sum();
+            if sum.to_bits() == 0x3fef_ffff_ffff_ffff {
+                saw_below = true;
+            }
+            let mix = FrozenIdealGasMixtureModelV1::new(vec![a.clone(), b.clone()], decl)
+                .expect("exact-1.0 mass fraction must not be refused for derived ULP drift");
+            assert_eq!(
+                mix.mole_composition()
+                    .fractions()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                expected_mole
+                    .fractions()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "Option A must preserve derived mole-fraction bits verbatim"
+            );
+        }
+        assert!(saw_below, "expected at least one 0x3fefffffffffffff derived mole sum");
+
+        // Ternary mixture also exercises sums strictly above 1.0 (0x3ff0000000000001).
+        let c = standard_state_model("CO2", 0.044_009_5, 4.5, REFERENCE_PRESSURE, "ref");
+        let mm3 = [a.molar_mass(), c.molar_mass(), b.molar_mass()];
+        let mut saw_above = false;
+        for i in 1_u32..40 {
+            for j in 1_u32..(40 - i) {
+                let y0 = f64::from(i) / 40.0;
+                let y1 = f64::from(j) / 40.0;
+                let y2 = 1.0 - (y0 + y1);
+                if y2 <= 0.0 || ((y0 + y1) + y2).to_bits() != 1.0_f64.to_bits() {
+                    continue;
+                }
+                let decl = composition(CompositionBasis::MassFraction, vec![y0, y1, y2]);
+                let expected_mole = decl.to_mole_fractions(&mm3).expect("ternary mole conv");
+                let sum: f64 = expected_mole.fractions().iter().sum();
+                if sum > 1.0 {
+                    saw_above = true;
+                }
+                let mix = FrozenIdealGasMixtureModelV1::new(
+                    vec![a.clone(), c.clone(), b.clone()],
+                    decl,
+                )
+                .expect("exact-1.0 ternary mass fraction must be accepted");
+                assert_eq!(mix.mole_composition().fractions(), expected_mole.fractions());
+            }
+        }
+        assert!(saw_above, "expected at least one derived ternary mole sum > 1.0");
+
+        // Declared MassFraction that itself misses 1.0 by 1 ULP must STILL be refused!
+        let bad_y1 = f64::from_bits((0.5_f64).to_bits() - 2);
+        assert_eq!((0.5 + bad_y1).to_bits(), 0x3fef_ffff_ffff_ffff);
+        assert!(matches!(
+            FrozenIdealGasMixtureModelV1::new(
+                vec![a, b],
+                composition(CompositionBasis::MassFraction, vec![0.5, bad_y1]),
+            ),
+            Err(FrozenIdealGasMixtureErrorV1::FractionSumNotExact {
+                basis: CompositionBasis::MassFraction,
+                ..
+            })
+        ));
+
+        // Guard boundary checks.
+        assert!(!derived_mole_sum_within_rounding(
+            CompositionBasis::MoleFraction,
+            2,
+            f64::from_bits(0x3fef_ffff_ffff_ffff),
+        ));
+        assert!(!derived_mole_sum_within_rounding(
+            CompositionBasis::MassFraction,
+            1,
+            f64::from_bits(0x3fef_ffff_ffff_ffff),
+        ));
+        assert!(!derived_mole_sum_within_rounding(
+            CompositionBasis::MassFraction,
+            2,
+            1.0 + 16.0 * f64::EPSILON,
         ));
     }
 

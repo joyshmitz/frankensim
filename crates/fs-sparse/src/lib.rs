@@ -19,6 +19,10 @@
 pub mod accelerator_pilot;
 pub mod bsr;
 mod checked_apply;
+pub(crate) mod checked_assembly;
+mod checked_banded;
+/// Incremental sparse reverse `L^T * L +/- x * x^T` rank-1 Cholesky updates.
+pub mod chol_update;
 pub mod direct;
 mod fma;
 #[cfg(feature = "fnx-interop")]
@@ -30,15 +34,19 @@ pub mod ordering_nd;
 pub mod perf;
 pub mod precond;
 pub mod sell;
+/// Split Count / Symbolic / Numeric supernodal sparse `Aᵀ D A` and `A D Aᵀ` products.
+pub mod supernodal_ata;
 
 pub use accelerator_pilot::{
     ACCELERATOR_RUN_AUTHORITY, ACCELERATOR_RUN_NO_CLAIM, ACCELERATOR_RUN_SCHEMA,
     AcceleratorCompilerIdentity, AcceleratorDeviceIdentity, AcceleratorNotExecutedReceipt,
-    AcceleratorReductionPolicy, AcceleratorRunReceipt, NumericalEnvelopeReport,
-    run_accelerator_spmv_pilot,
+    AcceleratorReductionPolicy, AcceleratorRunReceipt, CancellationDrainReport,
+    NumericalEnvelopeReport, run_accelerator_spmv_pilot,
 };
 pub use bsr::Bsr;
 pub use checked_apply::{APPLY_CHECKPOINT_WORK, SparseApplyError};
+pub use checked_assembly::{BUILD_CHECKPOINT_WORK, SparseBuildError, SparseBuildLimits};
+pub use checked_banded::assemble_banded_tiles_with_checkpoint;
 pub use direct::{
     DirectOrdering, FactorStats, Inertia, LdltError, LdltFactor, LdltOptions, SymbolicLdlt,
     amd_order,
@@ -47,8 +55,13 @@ pub use direct::{
 pub use interop::{InteropError, WEIGHT_KEY, csr_to_graph_snapshot, graph_snapshot_to_csr};
 #[cfg(feature = "fnp-interop")]
 pub use interop_fnp::{FnpInteropError, csr_to_dense_array, dense_array_to_csr};
+pub use ops::{
+    compute_csr_row_supernodes, dot_sparse_nofma, dot_sparse_x2, dot_sparse_x3,
+    permute_csr_cols_two_pass, permute_lower_csr_two_pass, permute_symmetric_lower_csr,
+    spmv_supernode_nofma,
+};
 pub use ordering_nd::{NdOptions, NdOrdering, SeparatorTree, nd_order, nd_order_with_coordinates};
-pub use perf::CsrCompact;
+pub use perf::{CsrCompact, TripletBand, assemble_banded_tiles};
 pub use sell::{Sell, SellError};
 
 /// Crate version, re-exported for provenance stamping (the Five Explicits'
@@ -83,6 +96,20 @@ impl Coo {
         }
     }
 
+    /// Empty staging buffer with room for `triplets` contributions before it
+    /// grows. Capacity only: the assembled matrix is the one [`Coo::new`]
+    /// would give for the same pushes.
+    #[must_use]
+    pub fn with_capacity(nrows: usize, ncols: usize, triplets: usize) -> Coo {
+        Coo {
+            nrows,
+            ncols,
+            rows: Vec::with_capacity(triplets),
+            cols: Vec::with_capacity(triplets),
+            vals: Vec::with_capacity(triplets),
+        }
+    }
+
     /// Stage one contribution. Panics (structured) on out-of-range indices —
     /// a mis-indexed element is a programmer error, not a runtime condition.
     pub fn push(&mut self, row: usize, col: usize, val: f64) {
@@ -111,65 +138,16 @@ impl Coo {
     /// identical, because duplicates are accumulated in insertion-sequence
     /// order after a stable sort by (row, col). Insertion sequence is LOGICAL
     /// identity (e.g. element id), never thread arrival.
+    /// Counting passes serve populated index ranges; sparse wide ranges use a
+    /// stable merge sort whose scratch does not grow with the column count.
+    /// Use [`Self::assemble_with_checkpoint`] for fallible budgeted construction.
     #[must_use]
     pub fn assemble(&self) -> Csr {
-        let nnz_staged = self.vals.len();
-        // Order triplet INDICES by (row, col) with two stable counting passes
-        // (least-significant key first: column, then row). Each pass is
-        // stable, so equal keys keep insertion order — the canonical
-        // accumulation order — and the permutation equals a stable comparison
-        // sort by (row, col), at O(staged + rows + cols) cost instead of
-        // O(staged log staged). `push` guarantees every key is in range.
-        let by_col = stable_counting_order((0..nnz_staged).collect(), &self.cols, self.ncols);
-        let order = stable_counting_order(by_col, &self.rows, self.nrows);
-
-        let mut row_ptr = vec![0usize; self.nrows + 1];
-        let mut col_idx = Vec::new();
-        let mut vals = Vec::new();
-        let mut i = 0;
-        while i < nnz_staged {
-            let (r, c) = (self.rows[order[i]], self.cols[order[i]]);
-            let mut acc = self.vals[order[i]];
-            i += 1;
-            while i < nnz_staged && self.rows[order[i]] == r && self.cols[order[i]] == c {
-                acc += self.vals[order[i]];
-                i += 1;
-            }
-            row_ptr[r + 1] += 1;
-            col_idx.push(c);
-            vals.push(acc);
-        }
-        for r in 0..self.nrows {
-            row_ptr[r + 1] += row_ptr[r];
-        }
-        Csr {
-            nrows: self.nrows,
-            ncols: self.ncols,
-            row_ptr,
-            col_idx,
-            vals,
-        }
+        self.assemble_with_checkpoint(SparseBuildLimits::UNLIMITED, || {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap_or_else(|error| panic!("coo assembly: {error}"))
     }
-}
-
-/// Stable counting sort of the triplet indices in `input` by `keys[i]`,
-/// every key below `buckets`: indices with equal keys keep their order in
-/// `input`.
-fn stable_counting_order(input: Vec<usize>, keys: &[usize], buckets: usize) -> Vec<usize> {
-    let mut next = vec![0usize; buckets + 1];
-    for &i in &input {
-        next[keys[i] + 1] += 1;
-    }
-    for k in 0..buckets {
-        next[k + 1] += next[k];
-    }
-    let mut out = vec![0usize; input.len()];
-    for i in input {
-        let slot = &mut next[keys[i]];
-        out[*slot] = i;
-        *slot += 1;
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -314,6 +292,24 @@ impl Csr {
     #[must_use]
     pub fn nnz(&self) -> usize {
         self.vals.len()
+    }
+
+    /// CSR row offset slice (`len == nrows() + 1`).
+    #[must_use]
+    pub fn row_ptr(&self) -> &[usize] {
+        &self.row_ptr
+    }
+
+    /// CSR column index slice (`len == nnz()`, strictly ascending per row).
+    #[must_use]
+    pub fn col_idx(&self) -> &[usize] {
+        &self.col_idx
+    }
+
+    /// CSR nonzero value slice (`len == nnz()`).
+    #[must_use]
+    pub fn values(&self) -> &[f64] {
+        &self.vals
     }
 
     /// One row's (columns, values) — also the graph neighbor view (CSR IS
@@ -614,6 +610,35 @@ mod tests {
         println!(
             "{{\"suite\":\"fs-sparse\",\"case\":\"assembly-order-invariance\",\"verdict\":\"pass\",\"detail\":\"3 tile interleavings bitwise identical\"}}"
         );
+    }
+
+    #[test]
+    fn reserved_staging_assembles_the_same_matrix_with_exact_arrays() {
+        let base = random_coo(40, 30, 12, 0xCA9);
+        let a = base.assemble();
+        assert!(a.nnz() < base.staged(), "the stream must carry duplicates");
+        assert_eq!(
+            (a.col_idx.capacity(), a.vals.capacity()),
+            (a.nnz(), a.nnz())
+        );
+        for reserve in [0, base.staged() / 2, base.staged(), 3 * base.staged()] {
+            let mut reserved = Coo::with_capacity(40, 30, reserve);
+            for i in 0..base.staged() {
+                reserved.push(base.rows[i], base.cols[i], base.vals[i]);
+            }
+            let b = reserved.assemble();
+            assert_eq!(
+                (a.row_ptr.clone(), a.col_idx.clone()),
+                (b.row_ptr, b.col_idx)
+            );
+            assert!(
+                a.vals
+                    .iter()
+                    .zip(&b.vals)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "reserve {reserve} moved a value"
+            );
+        }
     }
 
     #[test]

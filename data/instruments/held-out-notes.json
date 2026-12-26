@@ -1,0 +1,479 @@
+{
+  "schema": "frankensim.instrument-held-out-splits.v1",
+  "bead": "frankensim-rc-1109-root-3gc12.12.4",
+  "min_held_out_fraction": 0.25,
+  "policy": "Keep the historical assignments, including changes between 02a13d7ad9 and c7214e26e2. Nominal holdouts with prior tuning, shared references or selection on grades cannot establish independence. Missing selection history remains unverified. The target is 25% per family. Notes under predeclared_future_held_out were set aside on 2026-12-22: no row of the grade ledger uses them, though a public performance may play the same pitch. The free pitches of an instrument were split into six equal groups, and in each the pitch nearest the middle was taken, avoiding where possible the pitches named in its description folder. The grading tools refuse them without a stated reason and log every use in set-aside-gradings.jsonl.",
+  "families": {
+    "bassoon": {
+      "development_history": {"C3": "Absent from the seven future holdouts in 02a13d7ad9"},
+      "graded_note_count": 3,
+      "held_out_fraction": 0.3333,
+      "tuned": [
+        "D2",
+        "Bb3"
+      ],
+      "held_out": [
+        "C3"
+      ],
+      "predeclared_future_held_out": ["Db2", "Ab2", "Eb3", "A3", "E4", "B4"]
+    },
+    "cello": {
+      "development_history": {
+        "G2": "The 2026-11-10 restoration compared grades and restored a top-scoring render",
+        "Eb4": "The 2026-11-10 restoration compared grades and restored a top-scoring render"
+      },
+      "graded_note_count": 8,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "C2",
+        "E2",
+        "D3",
+        "E3",
+        "A3",
+        "F5"
+      ],
+      "held_out": [
+        "G2",
+        "Eb4"
+      ],
+      "predeclared_future_held_out": ["F2", "Db3", "Ab3", "E4", "B4", "Gb5"]
+    },
+    "clarinet": {
+      "development_history": {
+        "F3": "Tuned in 02a13d7ad9",
+        "Bb3": "Tuned in 02a13d7ad9",
+        "F4": "Tuned in 02a13d7ad9",
+        "Bb4": "Tuned in 02a13d7ad9",
+        "F5": "Tuned in 02a13d7ad9",
+        "Bb5": "Tuned in 02a13d7ad9"
+      },
+      "graded_note_count": 24,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "D3",
+        "Eb3",
+        "Gb3",
+        "G3",
+        "Ab3",
+        "C4",
+        "D4",
+        "Eb4",
+        "Gb4",
+        "G4",
+        "A4",
+        "C5",
+        "D5",
+        "Eb5",
+        "Gb5",
+        "G5",
+        "A5",
+        "F6"
+      ],
+      "held_out": [
+        "F3",
+        "Bb3",
+        "F4",
+        "Bb4",
+        "F5",
+        "Bb5"
+      ],
+      "predeclared_future_held_out": ["A3", "E4", "E5", "Db6", "Gb6", "Bb6"]
+    },
+    "double-bass": {
+      "development_history": {
+        "A1": "The 8215af599+cap recipe ranks ten graded pages",
+        "D3": "The b9c5d54428 recipe selects the better grade against the same recording"
+      },
+      "graded_note_count": 7,
+      "held_out_fraction": 0.2857,
+      "tuned": [
+        "E1",
+        "D2",
+        "Eb2",
+        "G2",
+        "Db4"
+      ],
+      "held_out": [
+        "A1",
+        "D3"
+      ],
+      "predeclared_future_held_out": ["Eb1", "Bb1", "Gb2", "Db3", "Ab3", "Eb4"]
+    },
+    "duduk": {
+      "graded_note_count": 0,
+      "held_out_fraction": 0.0,
+      "tuned": [],
+      "held_out": [],
+      "predeclared_future_held_out": ["E3", "Gb3", "A3", "C4", "D4", "E4"]
+    },
+    "flute": {
+      "graded_note_count": 4,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "D4",
+        "G4",
+        "G6"
+      ],
+      "held_out": [
+        "C5"
+      ],
+      "predeclared_future_held_out": ["Db4", "Ab4", "Eb5", "Bb5", "Eb6", "Bb6"]
+    },
+    "guitar": {
+      "development_history": {
+        "Ab2": "No prior assignment in 02a13d7ad9",
+        "Gb4": "The 2026-11-10 restoration compared grades and restored a top-scoring render"
+      },
+      "graded_note_count": 7,
+      "held_out_fraction": 0.2857,
+      "tuned": [
+        "E2",
+        "G3",
+        "B3",
+        "E4",
+        "F5"
+      ],
+      "held_out": [
+        "Ab2",
+        "Gb4"
+      ],
+      "predeclared_future_held_out": ["G2", "Eb3", "A3", "F4", "C5", "G5"]
+    },
+    "guitar-steel": {
+      "development_history": {
+        "A2": "No prior assignment in 02a13d7ad9",
+        "G3": "No prior assignment in 02a13d7ad9"
+      },
+      "graded_note_count": 5,
+      "held_out_fraction": 0.4,
+      "tuned": [
+        "E2",
+        "D3",
+        "B3"
+      ],
+      "held_out": [
+        "A2",
+        "G3"
+      ],
+      "predeclared_future_held_out": ["Gb2", "Db3", "A3", "Eb4", "Bb4", "Ab5"]
+    },
+    "horn": {
+      "development_history": {"F4-bbhorn-stone": "Tuned in 02a13d7ad9"},
+      "graded_note_count": 4,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "A2",
+        "D4-bbhorn-stone",
+        "Db5"
+      ],
+      "held_out": [
+        "F4-bbhorn-stone"
+      ],
+      "predeclared_future_held_out": ["C2", "G2", "Eb3", "Ab3", "Gb4", "B4"]
+    },
+    "kit": {
+      "development_history": {
+        "hihat-closed": "The 780b19d51 recipe reports choosing this render over seven others by grade"
+      },
+      "graded_note_count": 7,
+      "held_out_fraction": 0.2857,
+      "tuned": [
+        "crash",
+        "hihat-open",
+        "ride",
+        "snare",
+        "tom-14"
+      ],
+      "held_out": [
+        "hihat-closed",
+        "tom-12"
+      ],
+      "predeclared_future_held_out": []
+    },
+    "marimba": {
+      "graded_note_count": 4,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "Gb2",
+        "A3",
+        "Eb6"
+      ],
+      "held_out": [
+        "C5"
+      ],
+      "predeclared_future_held_out": ["E2", "D3", "Db4", "Bb4", "A5", "G6"]
+    },
+    "oboe": {
+      "development_history": {"F4": "Tuned in 02a13d7ad9", "Ab5": "Tuned in 02a13d7ad9"},
+      "graded_note_count": 8,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "Db4",
+        "D4",
+        "Bb4",
+        "D5",
+        "G5",
+        "Eb6"
+      ],
+      "held_out": [
+        "F4",
+        "Ab5"
+      ],
+      "predeclared_future_held_out": ["B3", "E4", "Db5", "Gb5", "Db6", "Gb6"]
+    },
+    "organ": {
+      "graded_note_count": 1,
+      "held_out_fraction": 0.0,
+      "tuned": [
+        "B4"
+      ],
+      "held_out": [],
+      "predeclared_future_held_out": ["A2", "Eb3", "Gb6"]
+    },
+    "pan-pipes": {
+      "graded_note_count": 1,
+      "held_out_fraction": 0.0,
+      "tuned": [
+        "B4"
+      ],
+      "held_out": [],
+      "predeclared_future_held_out": ["Ab3", "Eb4", "Ab4", "C5", "E5", "A5", "Eb6"]
+    },
+    "piano": {
+      "graded_note_count": 4,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "A3-ff",
+        "A3-mf",
+        "C6-mf"
+      ],
+      "held_out": [
+        "A3-pp"
+      ],
+      "predeclared_future_held_out": ["Gb1", "G2", "Ab3", "B4", "Db6", "Eb7"]
+    },
+    "recorder": {
+      "graded_note_count": 6,
+      "held_out_fraction": 0.3333,
+      "tuned": [
+        "Bb4-stop",
+        "C5-stop",
+        "C5-stop-versilian",
+        "F5-stop"
+      ],
+      "held_out": [
+        "Bb4-stop-versilian",
+        "E5-stop"
+      ],
+      "predeclared_future_held_out": ["Db5", "Eb5", "G5", "A5", "B5", "D6"]
+    },
+    "saxophone": {
+      "development_history": {"F3": "The c33f79aa8d recipe kept the new render on a better grade"},
+      "graded_note_count": 5,
+      "held_out_fraction": 0.4,
+      "tuned": [
+        "E3",
+        "C4",
+        "E5"
+      ],
+      "held_out": [
+        "F3",
+        "Ab4"
+      ],
+      "predeclared_future_held_out": ["Eb3", "A3", "D4", "G4", "C5", "F5"]
+    },
+    "timpani": {
+      "graded_note_count": 1,
+      "held_out_fraction": 0.0,
+      "tuned": [
+        "A2"
+      ],
+      "held_out": [],
+      "predeclared_future_held_out": []
+    },
+    "tin-whistle": {
+      "development_history": {
+        "Gb5": "The dadba201bc recipe kept the new render on a better grade",
+        "Db6": "The c33f79aa8d recipe kept the new render on a better grade"
+      },
+      "graded_note_count": 8,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "D5",
+        "E5",
+        "G5",
+        "A5",
+        "B5",
+        "D6"
+      ],
+      "held_out": [
+        "Gb5",
+        "Db6"
+      ],
+      "predeclared_future_held_out": ["G6"]
+    },
+    "trombone": {
+      "development_history": {
+        "G2": "The c33f79aa8d recipe kept the new render on a better grade",
+        "B3": "The 2026-11-10 restoration compared grades and restored a top-scoring render",
+        "F3": "The c33f79aa8d recipe kept the new render on a better grade"
+      },
+      "graded_note_count": 11,
+      "held_out_fraction": 0.2727,
+      "tuned": [
+        "Bb1",
+        "Bb2",
+        "C3",
+        "Eb3",
+        "Gb3",
+        "G3",
+        "Bb3",
+        "Ab4"
+      ],
+      "held_out": [
+        "G2",
+        "F3",
+        "B3"
+      ],
+      "predeclared_future_held_out": ["E2", "B2", "Ab3", "Db4", "Gb4", "B4"]
+    },
+    "trumpet": {
+      "development_history": {"D5": "Tuned in 02a13d7ad9"},
+      "graded_note_count": 7,
+      "held_out_fraction": 0.2857,
+      "tuned": [
+        "G3",
+        "E4",
+        "F4",
+        "Bb4",
+        "A5"
+      ],
+      "held_out": [
+        "Bb3",
+        "D5"
+      ],
+      "predeclared_future_held_out": ["Gb3", "B3", "Gb4", "Db5", "G5", "Db6"]
+    },
+    "tuba": {
+      "development_history": {
+        "B2": "The archived d1de01bf6+junction recipe reports restoring a render scoring 6 of 14 over one scoring 5"
+      },
+      "graded_note_count": 4,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "C2",
+        "Bb2",
+        "G3"
+      ],
+      "held_out": [
+        "B2"
+      ],
+      "predeclared_future_held_out": ["D1", "G1", "Db2", "Ab2", "Eb3", "A3"]
+    },
+    "vibraphone": {
+      "development_history": {"E4": "The 8cc6c75d93 recipe reports restoring a render scoring 9 of 15 over one scoring 8"},
+      "graded_note_count": 3,
+      "held_out_fraction": 0.3333,
+      "tuned": [
+        "C4",
+        "A4"
+      ],
+      "held_out": [
+        "E4"
+      ],
+      "predeclared_future_held_out": ["A3", "Eb4", "Gb4", "Bb4", "D5", "C6"]
+    },
+    "viola": {
+      "development_history": {"G3": "The 2026-11-10 restoration broke a grade tie using the strict ruler"},
+      "graded_note_count": 8,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "C3",
+        "E3",
+        "C4",
+        "Db4",
+        "D4",
+        "Gb5"
+      ],
+      "held_out": [
+        "G3",
+        "A4"
+      ],
+      "predeclared_future_held_out": ["F3", "Eb4", "Bb4", "F5", "C6", "G6"]
+    },
+    "violin": {
+      "development_history": {
+        "D4": "The 6989f24381 recipe kept the new render on a better grade",
+        "B5": "The e6fa4eaf6d recipe kept the new render on a better grade"
+      },
+      "graded_note_count": 8,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "G3",
+        "B3",
+        "A4",
+        "B4",
+        "E5",
+        "B6"
+      ],
+      "held_out": [
+        "D4",
+        "B5"
+      ],
+      "predeclared_future_held_out": ["C4", "Bb4", "Gb5", "Eb6", "C7", "G7"]
+    },
+    "voice": {
+      "development_history": {
+        "C3-i": "The 6d2c3b0dcb recipe used total distance to break a tie with the best previous grade",
+        "C4-e": "The c33f79aa8d recipe kept the new render on a better grade",
+        "C4-u-rigid": "The 6d2c3b0dcb recipe used total distance to break a tie with the best previous grade"
+      },
+      "graded_note_count": 16,
+      "held_out_fraction": 0.25,
+      "tuned": [
+        "C3-a",
+        "C3-e",
+        "C3-o",
+        "C3-u",
+        "C4-a",
+        "C4-i",
+        "C4-o",
+        "C4-u",
+        "F4-a",
+        "F4-e",
+        "F4-o",
+        "s1-12-sh-rig"
+      ],
+      "held_out": [
+        "C3-i",
+        "C4-e",
+        "C4-u-rigid",
+        "s1-11-s-rig"
+      ],
+      "predeclared_future_held_out": []
+    },
+    "xylophone": {
+      "development_history": {"B5": "The c33f79aa8d recipe selects the better of two graded loss laws"},
+      "graded_note_count": 13,
+      "held_out_fraction": 0.3077,
+      "tuned": [
+        "G4",
+        "A4",
+        "Bb4",
+        "C5",
+        "Db5",
+        "Eb5",
+        "G5",
+        "Ab5",
+        "G6"
+      ],
+      "held_out": [
+        "Ab4",
+        "B4",
+        "Gb5",
+        "B5"
+      ],
+      "predeclared_future_held_out": ["D5", "C6", "F6", "B6", "E7", "A7"]
+    }
+  }
+}

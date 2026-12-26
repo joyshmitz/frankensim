@@ -18,7 +18,14 @@ use fs_scenario::{EntityDeclaration, EntityId, EntityKind, InterfacePair, Violat
 
 #[path = "spec/enclosure.rs"]
 mod enclosure;
+#[path = "spec/scenario_assembly.rs"]
+mod scenario_assembly;
 pub use enclosure::{ConductionEnclosure, EnclosureRadiatingSurface, EnclosureViewFactorEvidence};
+pub use scenario_assembly::{
+    ACCELERATION_DIMS, LoweredProjectAssembly, ProjectConfigurationState, ProjectNoteBinding,
+    ProjectParameterAssignment, ProjectPerformanceSection, ScenarioAssemblySection,
+    parse_reference_state, reference_state_slug,
+};
 
 /// SI dimension vectors this schema checks against.
 pub mod dims {
@@ -1330,6 +1337,139 @@ pub struct DefaultReceipt {
     pub rationale: &'static str,
 }
 
+/// One declared entry in the closed no-silent-defaults policy registry
+/// (bead `frankensim-extreal-program-f85xj.17.7`).
+///
+/// Any omitted field not covered by an entry in [`ADMITTED_DEFAULTS`] MUST
+/// refuse with a typed [`Violation`] rather than applying a silent fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultPolicyEntry {
+    /// Exact field-path prefix before the wildcard identifier segment (inclusive of `[`).
+    pub field_prefix: &'static str,
+    /// Exact field-path suffix after the wildcard identifier segment (inclusive of `]`).
+    pub field_suffix: &'static str,
+    /// Human-readable canonical pattern (for example `power.dissipation[*].duty`).
+    pub field_pattern: &'static str,
+    /// Canonical default value spelling or derivation rule.
+    pub default_value: &'static str,
+    /// SI unit of the defaulted value (`"1"` for dimensionless).
+    pub unit: &'static str,
+    /// Where this default is admissible (lenient wire path only; strict refuses).
+    pub applicability: &'static str,
+    /// Evidence class attached to the defaulted assumption.
+    pub evidence_class: &'static str,
+    /// Documented rationale explaining why this fallback is conservative.
+    pub rationale: &'static str,
+    /// Schema version in which this entry is defined.
+    pub schema_version: u32,
+}
+
+impl DefaultPolicyEntry {
+    /// Return true iff `field` matches `<field_prefix><non-empty-segment><field_suffix>`
+    /// without nested brackets or leading/trailing whitespace.
+    #[must_use]
+    pub fn matches_field(&self, field: &str) -> bool {
+        let Some(rest) = field.strip_prefix(self.field_prefix) else {
+            return false;
+        };
+        let Some(segment) = rest.strip_suffix(self.field_suffix) else {
+            return false;
+        };
+        !segment.trim().is_empty()
+            && segment == segment.trim()
+            && !segment.contains('[')
+            && !segment.contains(']')
+    }
+}
+
+/// Exhaustive closed set of project fields eligible for a receipted default
+/// under the lenient parser. Strict parsing (`parse_sexpr` / `parse_json`)
+/// refuses every entry with `fsim-default-in-strict-mode`.
+pub const ADMITTED_DEFAULTS: &[DefaultPolicyEntry] = &[
+    DefaultPolicyEntry {
+        field_prefix: "power.dissipation[",
+        field_suffix: "].duty",
+        field_pattern: "power.dissipation[*].duty",
+        default_value: "1.0",
+        unit: "1",
+        applicability: "lenient s-expression parser only; strict parsing refuses",
+        evidence_class: "ConservativeAssumedDefault",
+        rationale: "continuous dissipation is the conservative thermal assumption; \
+                    any other duty must be stated",
+        schema_version: crate::FSIM_VERSION,
+    },
+    DefaultPolicyEntry {
+        field_prefix: "cooling.fans[",
+        field_suffix: "].curve.min-flow",
+        field_pattern: "cooling.fans[*].curve.min-flow",
+        default_value: "<first declared curve point> m^3/s",
+        unit: "m^3/s",
+        applicability: "lenient s-expression parser only; strict parsing refuses",
+        evidence_class: "ConservativeDataBoundDefault",
+        rationale: "an undeclared stall boundary defaults to the curve's first point: \
+                    no stall margin is claimed beyond the declared data",
+        schema_version: crate::FSIM_VERSION,
+    },
+];
+
+/// Look up the closed default-policy entry admitting `field`, if any.
+#[must_use]
+pub fn lookup_default_policy(field: &str) -> Option<&'static DefaultPolicyEntry> {
+    ADMITTED_DEFAULTS
+        .iter()
+        .find(|entry| entry.matches_field(field))
+}
+
+/// Audit a collection of [`DefaultReceipt`]s against [`ADMITTED_DEFAULTS`],
+/// failing closed on any unregistered field or blank receipt content.
+///
+/// # Errors
+/// Returns every policy violation in deterministic input order.
+pub fn audit_default_receipts(defaults: &[DefaultReceipt]) -> Result<(), Vec<Violation>> {
+    let mut violations = Vec::new();
+    for receipt in defaults {
+        let Some(policy) = lookup_default_policy(&receipt.field) else {
+            violations.push(Violation {
+                code: "project-unregistered-default",
+                what: format!(
+                    "default receipt for `{}` is not in ADMITTED_DEFAULTS",
+                    receipt.field
+                ),
+                fix: "declare the field explicitly in the project; unregistered defaults are forbidden"
+                    .to_string(),
+            });
+            continue;
+        };
+        if receipt.value.trim().is_empty() {
+            violations.push(Violation {
+                code: "project-malformed-default-receipt",
+                what: format!(
+                    "default receipt for `{}` carries an empty value",
+                    receipt.field
+                ),
+                fix: "retain the canonical applied default value or declare the field explicitly"
+                    .to_string(),
+            });
+        }
+        if receipt.rationale.trim().is_empty() || receipt.rationale != policy.rationale {
+            violations.push(Violation {
+                code: "project-malformed-default-receipt",
+                what: format!(
+                    "default receipt for `{}` rationale does not match ADMITTED_DEFAULTS policy `{}`",
+                    receipt.field, policy.field_pattern
+                ),
+                fix: "preserve the canonical policy rationale or declare the field explicitly"
+                    .to_string(),
+            });
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
 /// The `.fsim` project: every section of the cooling vertical's user-facing
 /// contract, with omissions representable so validation can name them.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1371,6 +1511,9 @@ pub struct ProjectSpec {
     pub solver: Option<SolverSettings>,
     /// Output requests.
     pub outputs: Option<Vec<OutputRequest>>,
+    /// Optional `.fsim` v18 scenario-assembly binding lowering to `Scenario`,
+    /// `AssemblyInput` / frozen v2 `AssemblyDescription`, and optional `Performance`.
+    pub scenario_assembly: Option<ScenarioAssemblySection>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1588,6 +1731,19 @@ impl ProjectSpec {
     /// typed violation. Empty output means the project is admissible.
     #[must_use]
     pub fn validate(&self) -> Vec<Violation> {
+        let mut out = self.validate_fields();
+        // A well-formed chart can still refer to different notes than the SMF.
+        // Only lower after all entity references and dimensions have been checked.
+        if out.is_empty()
+            && self.scenario_assembly.is_some()
+            && let Err(error) = scenario_assembly::lower_validated(self)
+        {
+            out.push(violation(error.code, error.detail, error.hint));
+        }
+        out
+    }
+
+    fn validate_fields(&self) -> Vec<Violation> {
         let mut out = Vec::new();
         self.check_sections(&mut out);
         self.check_quantities(&mut out);
@@ -1595,7 +1751,19 @@ impl ProjectSpec {
         let ids = self.resolve_entities(&mut out);
         self.check_references(&ids, &mut out);
         self.check_assignment_coverage(&ids, &mut out);
+        if let Some(section) = &self.scenario_assembly {
+            scenario_assembly::validate_section(section, &ids, &mut out);
+        }
         out
+    }
+
+    /// Lower a validated `.fsim` v18 project declaring `(scenario-assembly ...)`
+    /// into canonical `fs-scenario` objects (`Scenario`, `AssemblyInput`, frozen
+    /// `AssemblyDescription` v2, and optional `Performance`).
+    pub fn lower_to_scenario_assembly(
+        &self,
+    ) -> Result<LoweredProjectAssembly, crate::wire::ProjectError> {
+        scenario_assembly::lower_project(self)
     }
 
     fn check_sections(&self, out: &mut Vec<Violation>) {
@@ -1846,7 +2014,11 @@ impl ProjectSpec {
                 }
             }
         }
-        if let Some(efficiency) = self.cooling.as_ref().and_then(|cooling| cooling.fan_efficiency.as_ref()) {
+        if let Some(efficiency) = self
+            .cooling
+            .as_ref()
+            .and_then(|cooling| cooling.fan_efficiency.as_ref())
+        {
             let low = efficiency.nominal - efficiency.half_width;
             let high = efficiency.nominal + efficiency.half_width;
             if !(efficiency.nominal.is_finite()
@@ -2129,7 +2301,11 @@ impl ProjectSpec {
                             let target = &boundary.target;
                             for (what, qty, dims) in [
                                 ("characteristic length", characteristic_length, dims::LENGTH),
-                                ("ambient temperature", ambient_temperature, dims::TEMPERATURE),
+                                (
+                                    "ambient temperature",
+                                    ambient_temperature,
+                                    dims::TEMPERATURE,
+                                ),
                             ] {
                                 check_dims(
                                     out,
@@ -2141,7 +2317,10 @@ impl ProjectSpec {
                                 if !(qty.value.is_finite() && qty.value > 0.0) {
                                     out.push(violation(
                                         "project-conduction-natural-range",
-                                        format!("natural convection {what} on `{target}` is {}", qty.value),
+                                        format!(
+                                            "natural convection {what} on `{target}` is {}",
+                                            qty.value
+                                        ),
                                         "declare a finite positive quantity",
                                     ));
                                 }
@@ -2163,7 +2342,9 @@ impl ProjectSpec {
                             if correlation.is_empty() {
                                 out.push(violation(
                                     "project-conduction-natural-correlation",
-                                    format!("natural convection on `{target}` names no correlation card"),
+                                    format!(
+                                        "natural convection on `{target}` names no correlation card"
+                                    ),
                                     "name an fs-convection natural-convection card",
                                 ));
                             }
@@ -2334,13 +2515,21 @@ impl ProjectSpec {
         if let Err(finding) = transient.coarse_step_ends_s() {
             out.push(finding);
         }
-        let regions: BTreeSet<_> = conduction.regions.iter().map(|row| row.region.as_str()).collect();
+        let regions: BTreeSet<_> = conduction
+            .regions
+            .iter()
+            .map(|row| row.region.as_str())
+            .collect();
         let mut seen = BTreeSet::new();
         for capacity in &transient.capacities {
-            if !regions.contains(capacity.region.as_str()) || !seen.insert(capacity.region.as_str()) {
+            if !regions.contains(capacity.region.as_str()) || !seen.insert(capacity.region.as_str())
+            {
                 out.push(violation(
                     "project-conduction-transient-capacity-region",
-                    format!("capacity region `{}` is unknown or repeated", capacity.region),
+                    format!(
+                        "capacity region `{}` is unknown or repeated",
+                        capacity.region
+                    ),
                     "declare exactly one capacity for each conduction region",
                 ));
             }
@@ -2365,8 +2554,12 @@ impl ProjectSpec {
         }
         let mut surface_targets = BTreeSet::new();
         for capacity in &transient.surface_capacities {
-            if conduction.boundaries.iter()
-                .filter(|boundary| boundary.target == capacity.target).count() != 1
+            if conduction
+                .boundaries
+                .iter()
+                .filter(|boundary| boundary.target == capacity.target)
+                .count()
+                != 1
                 || !surface_targets.insert(capacity.target.as_str())
             {
                 out.push(violation(
@@ -2470,16 +2663,28 @@ impl ProjectSpec {
         }
         let mut boundary_targets = BTreeSet::new();
         for schedule in &transient.boundary_schedules {
-            let mut matches = conduction.boundaries.iter()
+            let mut matches = conduction
+                .boundaries
+                .iter()
                 .filter(|boundary| boundary.target == schedule.target);
             let boundary = matches.next();
-            let admitted = boundary.is_some_and(|boundary| matches!(
-                (schedule.kind, &boundary.condition),
-                (TransientBoundaryTarget::FixedTemperature, ThermalBoundaryCondition::FixedTemperature { .. })
-                    | (TransientBoundaryTarget::HeatFlux, ThermalBoundaryCondition::HeatFlux { .. })
-                    | (TransientBoundaryTarget::ConvectionTemperature, ThermalBoundaryCondition::Convection { .. })
-            ));
-            if !admitted || matches.next().is_some()
+            let admitted = boundary.is_some_and(|boundary| {
+                matches!(
+                    (schedule.kind, &boundary.condition),
+                    (
+                        TransientBoundaryTarget::FixedTemperature,
+                        ThermalBoundaryCondition::FixedTemperature { .. }
+                    ) | (
+                        TransientBoundaryTarget::HeatFlux,
+                        ThermalBoundaryCondition::HeatFlux { .. }
+                    ) | (
+                        TransientBoundaryTarget::ConvectionTemperature,
+                        ThermalBoundaryCondition::Convection { .. }
+                    )
+                )
+            });
+            if !admitted
+                || matches.next().is_some()
                 || !boundary_targets.insert(schedule.target.as_str())
             {
                 out.push(violation(
@@ -2496,13 +2701,19 @@ impl ProjectSpec {
                 ));
             }
             if schedule.kind == TransientBoundaryTarget::ConvectionTemperature
-                && envelope.is_some_and(|envelope| schedule.steps.iter().any(|step|
-                    step.value.value < envelope.ambient_lo.value
-                        || step.value.value > envelope.ambient_hi.value))
+                && envelope.is_some_and(|envelope| {
+                    schedule.steps.iter().any(|step| {
+                        step.value.value < envelope.ambient_lo.value
+                            || step.value.value > envelope.ambient_hi.value
+                    })
+                })
             {
                 out.push(violation(
                     "project-conduction-transient-boundary-envelope",
-                    format!("convection history for `{}` leaves the declared ambient envelope", schedule.target),
+                    format!(
+                        "convection history for `{}` leaves the declared ambient envelope",
+                        schedule.target
+                    ),
                     "declare an ambient envelope that covers every prescribed reservoir state",
                 ));
             }
@@ -2535,8 +2746,10 @@ impl ProjectSpec {
     ) {
         if radiation.emissivity_response.is_some()
             && (radiation.spatial_model != Some(RadiationSpatialModel::Pointwise)
-                || !conduction.transient.as_ref().is_some_and(|time|
-                    time.enthalpy.is_some() && time.capacities.is_empty()))
+                || !conduction
+                    .transient
+                    .as_ref()
+                    .is_some_and(|time| time.enthalpy.is_some() && time.capacities.is_empty()))
         {
             out.push(violation(
                 "project-radiation-emissivity-response",
@@ -2606,8 +2819,7 @@ impl ProjectSpec {
                 ));
             }
             if !conduction.boundaries.iter().any(|boundary| {
-                boundary.target == surface.target
-                    && boundary.condition.supports_ambient_radiation()
+                boundary.target == surface.target && boundary.condition.supports_ambient_radiation()
             }) {
                 out.push(violation(
                     "project-radiation-target-boundary",
@@ -2815,7 +3027,9 @@ impl ProjectSpec {
 
     fn check_surface_offsets(&self, out: &mut Vec<Violation>) {
         for artifact in self.geometry.iter().flatten() {
-            let Some(offset) = &artifact.surface_offset else { continue };
+            let Some(offset) = &artifact.surface_offset else {
+                continue;
+            };
             if !(offset.offset_m.is_finite() && offset.offset_m > 0.0 && offset.offset_m < 1.0) {
                 out.push(violation(
                     "project-geometry-offset-invalid",
@@ -2826,7 +3040,9 @@ impl ProjectSpec {
                     "declare a finite positive offset half-width in metres, or omit it",
                 ));
             }
-            if !is_canonical_binding_text(&offset.basis) || !is_canonical_binding_text(&offset.source) {
+            if !is_canonical_binding_text(&offset.basis)
+                || !is_canonical_binding_text(&offset.source)
+            {
                 out.push(violation(
                     "project-geometry-offset-source-invalid",
                     format!(
@@ -3023,6 +3239,23 @@ impl ProjectSpec {
                 ));
             }
         }
+        if self.interface_cards.is_some()
+            && let Some(assembly) = &self.assembly
+        {
+            for decl in assembly {
+                if let EntityDecl::Interface { name, .. } = decl
+                    && !laws.contains_key(name.as_str())
+                {
+                    out.push(violation(
+                        "project-interface-law-missing",
+                        format!(
+                            "declared interface `{name}` has neither an interface-card binding nor a deliberate perfect-contact declaration"
+                        ),
+                        "bind an interface-system card under `(interface-cards ...)` or explicitly declare `(perfect-contacts ...)` with authority and rationale; zero contact resistance is never implied",
+                    ));
+                }
+            }
+        }
     }
 
     /// Recompute persistent identities from the declarations, verifying any
@@ -3143,11 +3376,16 @@ impl ProjectSpec {
     fn check_references(&self, ids: &BTreeMap<String, EntityId>, out: &mut Vec<Violation>) {
         for output in self.outputs.iter().flatten() {
             if let Some(region) = &output.region
-                && !ids.get(region).is_some_and(|id| id.kind() == EntityKind::Surface)
+                && !ids
+                    .get(region)
+                    .is_some_and(|id| id.kind() == EntityKind::Surface)
             {
                 out.push(violation(
                     "project-output-region",
-                    format!("output `{}` names region `{region}`, which is not a declared surface", output.name),
+                    format!(
+                        "output `{}` names region `{region}`, which is not a declared surface",
+                        output.name
+                    ),
                     "declare `(surface :parent <part> :name ...)` in the assembly and name it here",
                 ));
             }
@@ -3244,7 +3482,10 @@ impl ProjectSpec {
                 for boundary in &conduction.boundaries {
                     check_ref(ids, out, "thermal boundary".to_string(), &boundary.target);
                     if let Some(id) = ids.get(&boundary.target)
-                        && !matches!(id.kind(), EntityKind::Region | EntityKind::Interface | EntityKind::Surface)
+                        && !matches!(
+                            id.kind(),
+                            EntityKind::Region | EntityKind::Interface | EntityKind::Surface
+                        )
                     {
                         out.push(violation(
                             "project-conduction-boundary-target-kind",
@@ -3325,7 +3566,10 @@ impl ProjectSpec {
                     ));
                 }
                 if let Some(id) = ids.get(&assignment.target)
-                    && !matches!(id.kind(), EntityKind::Region | EntityKind::Interface | EntityKind::Surface)
+                    && !matches!(
+                        id.kind(),
+                        EntityKind::Region | EntityKind::Interface | EntityKind::Surface
+                    )
                 {
                     out.push(violation(
                         "project-assignment-target-kind",
@@ -3365,8 +3609,10 @@ impl ProjectSpec {
             artifacts.insert(assignment.artifact.as_str());
         }
         for (name, id) in ids {
-            if matches!(id.kind(), EntityKind::Region | EntityKind::Interface | EntityKind::Surface)
-                && !targets.contains(name.as_str())
+            if matches!(
+                id.kind(),
+                EntityKind::Region | EntityKind::Interface | EntityKind::Surface
+            ) && !targets.contains(name.as_str())
             {
                 out.push(violation(
                     "project-assignment-target-unbound",

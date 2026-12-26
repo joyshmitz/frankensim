@@ -110,6 +110,17 @@ diagnoses, never timeout mysteries).
   Residual, Jacobian and FGMRES operator output buffers are also poisoned
   before callbacks, so unwritten entries cannot stand in for zero.
   Convergence remains checked against the original Jacobian and residual.
+- `FallibleNonlinearProblem` and `solve_fallible_newton_krylov` carry an
+  owner's typed residual/Jacobian refusal directly through Newton--Krylov.
+  `FallibleNewtonWorkspace` and `solve_fallible_newton_krylov_reuse` retain
+  the state, residual, trial, report-history and complete restarted FGMRES
+  buffers across solves. A successful preparation reserves the full dimension,
+  restart and iteration budget even for an initially converged state. Later
+  solves within those sizes reuse storage; callbacks keep their own allocation
+  contract. A refused solve leaves reusable scratch, not an accepted solution.
+  The owned and borrowed entry points execute the same arithmetic and report
+  history; the reuse regression exercises both globalization policies and
+  recovery after an owner refusal.
 - `spectral_service` — re-export of the one workspace `fs-spectral`
   authority. This is an ownership seam, not a claim that the generic
   eigensolver service is already implemented.
@@ -330,13 +341,30 @@ APIs enforce no evaluation, wall-time, or memory budget; callback counts
 must be accumulated by a caller that budgets retries. Checkpoint staging
 clones the retained vectors and history; no performance claim is made.
 
+`op::multilevel::SymmetricGalerkin::finish` carries its existing
+`MultilevelControl` checkpoint into canonical COO-to-CSR construction. Sorting,
+duplicate reduction and row construction poll within the sparse builder's
+256-unit local work bound, including long empty-row stretches. Interruption
+returns `MultilevelError::Cancelled` without a partial matrix; unrepresentable
+canonical storage/work and failed reservations return `DimensionOverflow` and
+`Allocation`. Canonicalization adds neither Galerkin summands nor retained
+hierarchy entries to `MultilevelWork`. Successful construction preserves the
+original mirrored value bits and contribution-order sums. The structural
+`MultilevelBudget` is not a byte grant, and allocation latency, existing triplet
+staging, unrelated hierarchy work and executor-root publication are outside
+this canonicalization guarantee. `tests/multilevel.rs` covers cancellation
+after triplet staging, exact retry, work accounting and size-overflow refusal.
+
 ## Unsafe boundary
 
 None. `unsafe_code = "deny"`.
 
 ## Feature flags
 
-None.
+The default `feec` feature provides high-order finite-element multigrid
+(`pmg`) and the block Stokes preconditioners (`stokes`). Clients that only
+use the general solver stack can disable default features and avoid the
+`fs-feec` dependency.
 
 ## Conformance tests
 
@@ -542,3 +570,60 @@ checks, not empirical or interval validation.
 ## Parameter continuation through original correctors
 
 `continuation::follow` schedules a caller-owned, independently admitted nonlinear corrector from an accepted parameter-zero state to exactly parameter one. Accepted states alone seed later trials; numerical `Retry` refusals halve the increment, successful steps grow within the caller's bound, and terminal source errors propagate unchanged. Increment and attempt exhaustion return no partial target state. Bounded checkpoints include the final acceptance. This scheduler introduces no residual, tangent, nonlinear root solver, physical time/work, stability selection or pseudo-arclength equation; original correctors retain their source, residual and per-attempt work limits. Six focused native tests cover a nonlinear branch with a bounded corrector basin, original-source refusal, a missing branch beyond a fold, final cancellation/retry, exact final-parameter/remainder behavior and attempt/control boundaries. All six passed on the exact production module.
+
+## Planned parallel SpMV, SELL/compact adapters, and deterministic Krylov inner products
+
+`op::parallel` (`SolverExecPlan`, `with_solver_workers`, `with_solver_exec`,
+`CompactCsrOp`, `SellOp`, `dot`, `norm2`) binds thread-scoped parallel SpMV and
+inner-product execution to the Krylov stack (`CgState`, `MinresState`,
+`PminresState`, `GmresState`, `FgmresState`, `checked_cg`, `LsqrState`,
+`mixed_cg_refine`). The default plan is single-worker `ExecMode::Deterministic`,
+using zero-allocation 64-element fixed-chunk reductions and serial SpMV. Under
+multi-worker `ExecMode::Deterministic`, `CsrOp`, `CompactCsrOp`, and `SellOp`
+dispatch `Csr::spmv_sharded`, `CsrCompact::spmv_sharded`, and
+`Sell::spmv_chunked_sharded` above `spmv_min_nnz`, while `dot` and `norm2`
+compute fixed 64-element chunk partials in parallel and fold in ascending chunk
+index order; every operator apply, inner product, and Krylov iterate is
+bit-identical across worker counts and across all three matrix formats on the
+same ISA. Opting into `ExecMode::Fast` is explicitly recorded on
+`SolverExecPlan` and permits per-worker partial reassociation in `dot`/`norm2`.
+
+## Fallible nonlinear/linear solver traits and blanket adapters (3gc12.10.4)
+
+`FallibleNonlinearProblem` (`fallible_nonlinear`) and `FallibleLinearOp`
+(`fallible_linear`) propagate owner refusals via `Result` and poll cooperative
+cancellation via `fs_exec::Cx` directly, with no `NaN` refusal encoding and no
+`RefCell`/`Cell` side latches. `InfallibleNonlinear<P>` and
+`InfallibleLinearOp<A>` adapt any infallible `NonlinearProblem` or `LinearOp`
+into the fallible traits with `Error = Infallible`. `FallibleLinearOp`
+requires `apply_transpose` with no silent default (`compile_fail` doctest).
+`FiniteDifferenceProblem` provides a latch-free numerical Jacobian action over
+`FallibleNonlinearProblem`; legacy `FallibleFiniteDifference` stays intact for
+unmigrated crates. No claim: migrating legacy `fs-couple` callers or adding
+preconditioning/adaptive restart heuristics to `solve_fallible_gmres`.
+
+## Zero-extra-memory Eisenstat SGS preconditioner (`precond::eisenstat_sgs`)
+
+- **Claim**: Validates symmetric CSR inputs (`FullSymmetric` and `LowerTriangle`, borrowed `&fs_sparse::Csr` or `RawCsrView`) with strictly positive diagonal and `omega in (0, 2)` and evaluates `A_hat y = E^{-1} A E^{-T} y` (`E = D/omega + L`) plus standalone SSOR/SGS (`Precond`) and `D_omega`-scaled split-preconditioned CG (`pcg_eisenstat_sgs`) with zero extra matrix bytes (`extra_matrix_bytes() == 0`) and only caller-owned `O(n)` vector scratch (`6 * n` `f64`s). Inner products reuse fixed-shape chunked `dot`/`norm2`; arithmetic is FMA-free safe Rust (`#![forbid(unsafe_code)]`). Convergence reports certify the explicitly recomputed Euclidean relative residual `||b - A x||_2 / ||b||_2`.
+- **Refusals**: Typed `EisenstatError` for invalid `omega`/tolerances, non-square or malformed CSR (`row_ptr`, unsorted/duplicate/out-of-bounds columns, upper entries in `LowerTriangle`), non-finite entries, missing or non-positive diagonal, asymmetry beyond `sym_tol`, vector dimension/finiteness violations, and non-positive CG curvature (`NotPositiveDefinite`).
+- **No-claim**: Does not certify SPD positive definiteness upfront at construction (only symmetry + strictly positive diagonal; indefiniteness fails closed during CG when `p^T A_hat p <= 0`). Sequential triangular sweeps (no level-scheduled parallelism claim).
+
+## Hiptmair–Xu / AMS auxiliary-space preconditioner (`hx`, `frankensim-ext-solver-hx-preconditioner-12l2`)
+
+- **Claim**: `HiptmairXuPreconditioner` implements the textbook Hiptmair–Xu / AMS regular decomposition for 3-D `H(curl)` SPD edge systems (`A = d1^T M_2(nu) d1 + M_1(beta)`): symmetric edge smoother (`SymmetricGaussSeidel { omega in (0, 2) }` or `Chebyshev`), discrete scalar-gradient auxiliary space `G` (automatically pinning one gauge vertex per pure-Neumann connected component so `A_G = G^T A G` is strictly SPD without altering `range(G)`), Whitney/Nédélec decoupled vector-nodal auxiliary spaces `Pi_x, Pi_y, Pi_z` solved via exact dense Cholesky (`n <= 48`) or nodal `SaAmg`, optional exact dense-Cholesky harmonic/cohomology coarse space `H (H^T A H)^{-1} H^T` for multiply-connected domains (`beta_1 > 0`), and general transfer construction (`from_transfers`) for high-order spaces. Both `HxCycle::Additive` and `HxCycle::SymmetricMultiplicative` (palindrome subspace sweep) are unconditionally SPD and implement `Precond` and `FlexiblePreconditioner`. `solve_hx_spd` enforces `verify_linear_system` + `admit_linear_solver(LinearSolverKind::Cg, ...)` + `checked_cg`. Safe Rust (`#![forbid(unsafe_code)]`), deterministic inner products via `dot`, cooperative cancellation, and explicit `HxBudgets` + `HxAssumptions` + `HxComponentStats` telemetry.
+- **Refusals**: Typed `HxError` for invalid config (`omega` outside `(0, 2)`, invalid AMG strength/degree), dimension mismatches, malformed/asymmetric/non-positive-diagonal/non-finite matrices, budget exceedances (`max_edges`, `max_vertices`, `max_harmonics`, `max_nnz`), duplicate/unsorted/out-of-bounds `free_edges`, linearly dependent or non-SPD harmonic bases, admission refusals, and cancellation without partial publication.
+- **No-claim**: Robustness across arbitrary meshes, anisotropy, and coefficient jumps is measured and logged per solve rather than guaranteed uniformly from the preconditioner family name; indefinite or non-SPD time-harmonic curl-curl operators are outside CG admission and must use an admitted general/indefinite solver.
+- **Release no-mock E4 gate**: `crates/fs-solver/tests/hx_auxiliary_e4.rs` and `tests/e2e/new_domains/contributions/12l2/e4.toml` (`case_id = e4.auxiliary_preconditioner`).
+
+## Randomized Nystrom SPD preconditioner (`nystrom`) and GCRO-DR recycled GMRES (`gcro_dr`)
+
+- **Claim (`nystrom`)**: `NystromPrecond::build` and `NystromPrecond::build_controlled` construct a deterministic, unconditionally SPD low-rank spectral preconditioner (`Precond`) from an orthonormalized SplitMix64 Rademacher sketch (`sketch_rank <= 32`, explicit `max_bytes` ceiling checked before allocation, fixed-shape chunked `dot`/`norm2`, `#![forbid(unsafe_code)]`, zero `.powi`). Setup uses `sketch_rank` matrix-free applies, collapses dominant outlier eigenvalues while keeping every eigenvalue of `P^{-1}` strictly in `(0, 1]`, and (`build_controlled`) polls a caller callback after each sketch matvec for live work accounting and cooperative cancellation (`NystromError::Cancelled`).
+- **Claim (`gcro_dr`)**: `GcroDrState` implements restarted recycled GMRES (`restart <= 40`, `recycle_dim <= 16`, explicit `max_bytes` ceiling) for general (primal or transposed) `LinearOp` and `FallibleLinearOp` sequences (`run`, `run_fallible`, `run_fallible_fn`), refreshing `C_k = A U_k` via twice-orthogonalized MGS, solving the augmented least-squares problem exactly over `span(U_k, V_p)`, extracting the smallest `||A z||_2 / ||z||_2` modes for subsequent cycles/solves, certifying every cycle with `ResidualClaim::TrueEuclidean`, polling `Cx` cancellation and propagating owner errors verbatim in fallible mode (`GcroDrFallibleError`), and automatically discarding stale recycled subspaces on stall (`rel > stall_discard_ratio * prev_rel`). `solve_fallible_newton_krylov_recycled` and `solve_fallible_newton_krylov_recycled_reuse` wire `GcroDrState` + `RecycledSubspace` directly into matrix-free fallible Newton–Krylov across outer Newton and continuation steps.
+- **Refusals**: Typed `NystromError`, `GcroDrError`, and `GcroDrFallibleError` for empty/mismatched dimensions, out-of-range rank/restart/recycle/ridge/tolerance, `MemoryBudgetExceeded`, cooperative cancellation, owner operator refusals, and non-finite operator actions.
+- **No-claim**: `NystromPrecond` targets SPD operators with clustered or fast-decaying large spectral outliers (it does not certify operator SPD-ness); `GcroDrState` benefits sequences with smoothly shifting subspaces and falls back to unrecycled Arnoldi after abrupt operator jumps.
+
+## Generic quadtree H-matrix elliptic inverse compressor (`hmatrix`, `frankensim-alien-w2-root-wbmsu.10`)
+
+- **Claim**: `HMatrixInverse::build_symmetric` and `HMatrixInverse::build_general` build a deterministic quadtree Hierarchical Matrix approximation `G_H ≈ A^{-1}` via longest-axis spatial bisection, standard admissibility `min(diam(X), diam(Y)) <= eta * dist(X, Y)`, pivoted ACA+ with deterministic SplitMix64 reference-row/column probes (immune to zero first-row/column blind spots), and thin MGS2 QR + one-sided Hestenes–Jacobi SVD recompression (no `S^T S` squaring, preserving full `f64` singular-value accuracy down to `1e-14`). Symmetric builds store only upper-triangle blocks and exploit `G_{YX} = G_{XY}^T` during contiguous unit-stride matvecs. `apply_with_workspace` and `solve_refined` (`x <- x + G_H (b - A x)`) execute with zero heap allocations per solve using caller-owned `HMatrixWorkspace`, and `HMatrixInverse` implements `fs_sparse::precond::Precond` for direct CG / GMRES / `GcroDrState` composition. `#![forbid(unsafe_code)]`, zero `.powi`, zero external deps.
+- **Refusals**: Typed `HMatrixError` for empty/nonfinite coordinates, invalid budgets, `BudgetExceeded` (`max_bytes`), `OracleSolveBudgetExceeded` (`max_oracle_solves`), `RankCapExceeded` (honest refusal on oscillatory or full-rank non-compressible kernels unless `allow_dense_demotion` fits within `max_bytes`), oracle failures, and dimension mismatches.
+- **No-claim**: Targets uniformly elliptic / biharmonic inverse Green's functions with decaying off-diagonal singular values; high-frequency oscillatory Helmholtz operators or unstructured random matrices are not low-rank compressible and fail closed with `RankCapExceeded` or `BudgetExceeded`.

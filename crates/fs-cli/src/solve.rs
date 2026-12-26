@@ -52,7 +52,7 @@ use fs_airflow::requirement_composition::{
     ComplianceOutcome, ThermalLimitSpec, compose_thermal_limits,
 };
 use fs_blake3::identity::ContentId;
-use fs_blake3::{DomainHasher, hash_bytes, hash_domain};
+use fs_blake3::{DomainHasher, hash_bytes};
 use fs_evidence::ColorRank;
 use fs_evidence::uncertainty::{BudgetTotal, EngineeringUncertaintyKind, TermValue};
 use fs_exec::CancelGate;
@@ -63,9 +63,9 @@ use fs_exec::solver::{
 use fs_io::{MESH_ASSIGNMENT_SEMANTICS_VERSION, MeshSelector, NamedFaceGroup};
 use fs_ledger::{
     ArtifactInfo, BoundedOpArtifactEdges, CONTROLLED_ARTIFACT_TILE_LEN, ContentHash,
-    ControlledOpRead, ControlledVisibleOpPage, EdgeRole, ExecMode, FiveExplicits, Ledger,
-    LedgerError, MAIN_BRANCH, MAX_VISIBLE_OP_PAGE_ROWS, OpArtifactEdge, OpOutcome, OpRow,
-    OpVariableField, PrehashedOpContent, VisibleOpCursor, VisibleOpPage,
+    ControlledOpRead, ControlledVisibleOpPage, EdgeRole, ExecMode, Ledger, LedgerError,
+    MAIN_BRANCH, MAX_VISIBLE_OP_PAGE_ROWS, OpArtifactEdge, OpRow, OpVariableField,
+    PrehashedOpContent, VisibleOpCursor, VisibleOpPage,
 };
 use fs_matdb::{ClaimId, SelectionPolicy};
 use fs_project::spec::{
@@ -77,10 +77,17 @@ use fs_project::{
     resolve_conduction_interface_pairs, resolve_geometry_assignments,
 };
 use fs_rep_mesh::{Soup, TetComplex};
-use fs_session::{CapabilityToken, Charge, Enforcement, Governor, SessionError, SessionId};
+use fs_session::CapabilityToken;
 
 use crate::cards::{CardPackKind, CardPackSet, CardPackSetBuilder, RawCardPack};
 use crate::import::{explicits, json_string};
+use crate::stage_driver::{
+    DurableStageSession, PipelineSchema, ResumeAttestor, RetainedSideArtifact, SessionExplicits,
+    StageDescriptor, StageExecution, StagePipeline, StageSessionView,
+    derive_pipeline_capability_token, derive_run_id_bytes, discover_and_attest_resume,
+    envelope_provenance, format_run_receipt_json, format_stage_ir, ledger_refusal,
+    resolve_stage_consumption, validate_checkpoint_prefix_for, validate_state_shape_for,
+};
 
 mod input_propagation;
 mod joint_parameters;
@@ -345,7 +352,9 @@ pub const SOLVE_RUN_IDENTITY_DOMAIN: &str = "org.frankensim.fs-cli.solve-run.v1"
 /// complete native capacity and total-enthalpy trajectories on physical traces.
 /// Version 137 admits coated temperature-trajectory adjoints with complete
 /// storage history and a capacity control that scales only volume storage.
-pub const SOLVE_DRIVER_VERSION: u32 = 137;
+/// Version 138 retains the paired radiation-on/off comparison for transient
+/// projects, solving the radiation-off endpoint as its own trajectory pair.
+pub const SOLVE_DRIVER_VERSION: u32 = 138;
 
 const SOLVE_STAGE_SCHEMA: &str = "frankensim.cli.solve-stage.v1";
 const SOLVE_RUN_RECEIPT_SCHEMA: &str = "frankensim.cli.solve-run-receipt.v1";
@@ -355,7 +364,7 @@ const MATERIAL_RESOLVE_RECEIPT_SCHEMA: &str = "frankensim.cli.solve-material-res
 const IMPORT_IR_SCHEMA: &str = "frankensim.cli.geometry-import.v1";
 const IMPORT_SUMMARY_SCHEMA: &str = "frankensim.cli.geometry-import-receipt.v1";
 
-const PROJECT_SOURCE_KIND: &str = "solve-project-source";
+pub(crate) const PROJECT_SOURCE_KIND: &str = "solve-project-source";
 const STAGE_STATE_KIND: &str = "solve-stage-state";
 const STAGE_RECEIPT_KIND: &str = "solve-stage-receipt";
 const RUN_RECEIPT_KIND: &str = "solve-run-receipt";
@@ -387,13 +396,18 @@ const CONDUCTION_SOLUTION_SCHEMA: &str = "frankensim.cli.solve-conduction-soluti
 const QOI_RECEIPT_SCHEMA: &str = "frankensim.cli.solve-qoi-candidate.v2";
 
 mod adaptive_balance;
-mod mean_bound;
-mod nominal_adjoint;
 mod algebraic;
 mod conjugate;
 mod contact;
+mod mean_bound;
 mod natural;
+mod nominal_adjoint;
 mod radiation;
+mod recompute_cache;
+pub(crate) use recompute_cache::{
+    ExtractedSolveInputs, extract_solve_inputs_from_ledger, reimport_retained_geometry_for_fork,
+    solve_project_with_recompute,
+};
 mod report_stage;
 mod transient;
 pub(crate) use report_stage::{CompletedRunExport, load_completed_run};
@@ -492,7 +506,7 @@ const MAX_SOLVE_INVOCATION_WORK_BYTES: u64 = 1024 * 1024 * 1024;
 #[doc(hidden)]
 pub const MAX_SOLVE_VISIBLE_OP_IDS: usize = 8192;
 /// Maximum fixed-size descending pages consumed before an explicit refusal.
-const MAX_SOLVE_VISIBLE_OP_PAGES: usize =
+pub(crate) const MAX_SOLVE_VISIBLE_OP_PAGES: usize =
     MAX_SOLVE_VISIBLE_OP_IDS.div_ceil(MAX_VISIBLE_OP_PAGE_ROWS);
 /// Byte-equivalent work charged for one fixed-size operation id.
 const OP_ID_WORK_BYTES: u64 = 8;
@@ -503,7 +517,7 @@ const EDGE_ITEM_WORK_BYTES: u64 = 33;
 /// Byte-equivalent work charged for one bounded project/assignment item.
 const DERIVATION_ITEM_WORK_BYTES: u64 = 64;
 /// Edge scan cap per operation while locating retained evidence.
-const EDGE_SCAN_CAP: usize = 1024;
+pub(crate) const EDGE_SCAN_CAP: usize = 1024;
 const QOI_REGION_POLL_ITEMS: usize = 1024;
 /// Largest distinct claim-usage receipt set one `material-resolve` operation
 /// retains. Together with the card-pack ceiling this keeps the stage's typed
@@ -695,14 +709,14 @@ impl SolveCancellationPlan {
 struct EvidenceCancelled;
 
 #[derive(Debug, Clone, Copy)]
-enum InvocationWorkExceeded {
+pub(crate) enum InvocationWorkExceeded {
     CumulativeBytes { attempted: u64 },
     VisibleIds { limit: usize },
     VisiblePages { limit: usize },
 }
 
 #[derive(Debug, Default)]
-struct InvocationWorkLedger {
+pub(crate) struct InvocationWorkLedger {
     used: Cell<u64>,
 }
 
@@ -724,14 +738,14 @@ impl InvocationWorkLedger {
 }
 
 #[derive(Clone, Copy)]
-struct EvidenceWork<'a> {
+pub(crate) struct EvidenceWork<'a> {
     gate: &'a CancelGate,
     plan: Option<&'a SolveCancellationPlan>,
     invocation: Option<&'a InvocationWorkLedger>,
 }
 
 impl<'a> EvidenceWork<'a> {
-    const fn new(
+    pub(crate) const fn new(
         gate: &'a CancelGate,
         plan: Option<&'a SolveCancellationPlan>,
         invocation: &'a InvocationWorkLedger,
@@ -779,7 +793,7 @@ impl<'a> EvidenceWork<'a> {
 }
 
 #[derive(Debug)]
-enum EvidenceReadError {
+pub(crate) enum EvidenceReadError {
     Cancelled,
     WorkEnvelope(InvocationWorkExceeded),
     Ledger(LedgerError),
@@ -806,14 +820,14 @@ enum ProjectRenderError {
 }
 
 #[derive(Debug)]
-enum CandidateOpReadError {
+pub(crate) enum CandidateOpReadError {
     Cancelled,
     WorkEnvelope(InvocationWorkExceeded),
     Ledger(LedgerError),
 }
 
 #[derive(Debug)]
-enum VisibleOpScanError {
+pub(crate) enum VisibleOpScanError {
     Cancelled,
     WorkEnvelope(InvocationWorkExceeded),
     Ledger(LedgerError),
@@ -844,15 +858,12 @@ impl CandidateOpFields {
     }
 }
 
-struct ControlledCandidateOp {
-    row: OpRow,
-    branch: i64,
-    exec_mode: ExecMode,
+pub(crate) struct ControlledCandidateOp {
+    pub(crate) row: OpRow,
+    pub(crate) branch: i64,
+    pub(crate) exec_mode: ExecMode,
     prehashed_content: PrehashedOpContent,
 }
-
-/// Warn when consumed wall budget crosses these fractions of the grant.
-const BUDGET_WARN_FRACTIONS: [f64; 2] = [0.5, 0.9];
 
 /// Cores leased by the slice-1 driver. The pipeline is single-threaded and
 /// deterministic; the core-second grant is derived as `wall * CORES`.
@@ -952,6 +963,48 @@ impl SolveStage {
         SolveStage::ALL.get(ordinal as usize).copied()
     }
 }
+
+impl StageDescriptor for SolveStage {
+    fn all() -> &'static [Self] {
+        &SolveStage::ALL
+    }
+    fn ordinal(self) -> u32 {
+        SolveStage::ordinal(self)
+    }
+    fn name(self) -> &'static str {
+        SolveStage::name(self)
+    }
+    fn verb(self) -> &'static str {
+        SolveStage::verb(self)
+    }
+    fn gap_dependency(self) -> Option<&'static str> {
+        SolveStage::gap_dependency(self)
+    }
+}
+
+const THERMAL_PIPELINE_SCHEMA: PipelineSchema = PipelineSchema {
+    driver_version: SOLVE_DRIVER_VERSION,
+    stage_ir_schema: SOLVE_STAGE_SCHEMA,
+    run_receipt_schema: SOLVE_RUN_RECEIPT_SCHEMA,
+    progress_schema: "frankensim.cli.solve-progress.v1",
+    refusal_schema: "frankensim.cli.solve-refusal.v1",
+    source_artifact_kind: PROJECT_SOURCE_KIND,
+    stage_state_kind: STAGE_STATE_KIND,
+    stage_receipt_kind: STAGE_RECEIPT_KIND,
+    run_receipt_kind: RUN_RECEIPT_KIND,
+    refusal_artifact_kind: "solve-refusal",
+    cores: SOLVE_CORES,
+    terminal_verb: "solve.terminal",
+    ledger_scope_prefix: "solve",
+    session_open_prefix: "solve-open",
+    meter_prefix: "solve-meter",
+    resume_command_prefix: "frankensim solve --resume",
+    budget_resume_hint: "raising budgets changes the project identity and starts a fresh                          run `frankensim solve <project> <ledger>`; completed artifacts                          deduplicate by content",
+    incompatible_run_hint: "the run was retained by a different driver or stage-receipt schema; re-run the                             solve with this binary (the retained run stays in the ledger) or export it with                             the binary that produced it",
+    unknown_run_hint: "pass the run id printed by `frankensim solve` and the same ledger path",
+    run_noun: "solve run",
+    terminal_fallback_stage: "qoi",
+};
 
 /// A stage whose producer exists but whose INPUTS the project does not
 /// declare: `(code, what, fix)`. This is a refusal of the project (exit 4),
@@ -1161,24 +1214,30 @@ impl SolveRunId {
         Self::derive_with_project_hash(project, project_hash, cards.root())
     }
 
+    #[cfg(test)]
+    pub(crate) const fn from_content_hash(hash: ContentHash) -> SolveRunId {
+        SolveRunId(hash)
+    }
+
     fn derive_with_project_hash(
         project: &DecodedProject,
         project_hash: ContentHash,
         cards_root: ContentHash,
     ) -> SolveRunId {
         let spec = &project.spec;
-        let mut preimage = Vec::with_capacity(160);
-        preimage.extend_from_slice(project_hash.as_bytes());
         let (constellation, workspace) = spec.versions.as_ref().map_or(("", ""), |v| {
             (v.constellation.as_str(), v.workspace.as_str())
         });
-        push_framed(&mut preimage, constellation.as_bytes());
-        push_framed(&mut preimage, workspace.as_bytes());
         let seed = spec.seeds.as_ref().map_or(0, |s| s.root);
-        preimage.extend_from_slice(&seed.to_le_bytes());
-        push_framed(&mut preimage, cards_root.as_bytes());
-        preimage.extend_from_slice(&SOLVE_DRIVER_VERSION.to_le_bytes());
-        SolveRunId(hash_domain(SOLVE_RUN_IDENTITY_DOMAIN, &preimage))
+        SolveRunId(derive_run_id_bytes(
+            SOLVE_RUN_IDENTITY_DOMAIN,
+            project_hash,
+            constellation,
+            workspace,
+            seed,
+            cards_root,
+            SOLVE_DRIVER_VERSION,
+        ))
     }
 
     /// Parse the 64-hex user-facing run id.
@@ -1200,7 +1259,7 @@ impl SolveRunId {
     }
 
     /// Session identity for the governor: first eight identity bytes.
-    fn session_u64(self) -> u64 {
+    pub(crate) fn session_u64(self) -> u64 {
         let bytes = self.0.as_bytes();
         u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -1223,31 +1282,12 @@ pub(crate) fn derive_capability_token(
             "run strict project validation before solve",
         )
     })?;
-    let wall_s = budgets.solve_time.value;
-    if !wall_s.is_finite() || wall_s <= 0.0 {
-        return Err(SolveRefusal::plain(
-            "cli-solve-budget",
-            format!("project solve-time budget `{wall_s}` is not a positive finite second count"),
-            "declare a positive finite `:solve-time` budget",
-        ));
-    }
-    let mut ops: Vec<String> = SolveStage::ALL
-        .iter()
-        .map(|stage| stage.verb().to_string())
-        .collect();
-    ops.push("solve.terminal".to_string());
-    #[allow(clippy::cast_precision_loss)]
-    let core_s = wall_s * SOLVE_CORES as f64;
-    let token = CapabilityToken {
-        session: SessionId(run.session_u64()),
-        ops,
-        core_s,
-        mem_bytes: budgets.memory_bytes,
-        wall_s,
-        cores: SOLVE_CORES,
-        ledger_scope: format!("solve-{}", &run.to_hex()[..16]),
-    };
-    Ok(token)
+    derive_pipeline_capability_token::<SolveStage>(
+        run,
+        budgets.solve_time.value,
+        budgets.memory_bytes,
+        &THERMAL_PIPELINE_SCHEMA,
+    )
 }
 
 /// One completed stage retained inside the driver state.
@@ -1266,8 +1306,10 @@ pub struct CompletedStage {
 }
 
 /// Driver state sealed into the legacy v1 snapshot envelope after each
-/// completed stage. Contains no wall-clock timestamps: consumption totals
-/// are budget accounting, not identity.
+/// completed stage. Sealed checkpoints zero `consumed_core_s` and
+/// `consumed_wall_s` so identical runs produce identical artifact hashes; live
+/// consumption is persisted atomically in ledger `metrics` and restored into
+/// these fields during resume attestation.
 ///
 /// Codec validity is not resume authority. Callers may construct and seal
 /// this public state, but [`resume_solve`] treats every decoded field as
@@ -1366,7 +1408,11 @@ pub struct SolveRefusal {
 }
 
 impl SolveRefusal {
-    fn plain(code: &'static str, what: impl Into<String>, fix: impl Into<String>) -> SolveRefusal {
+    pub(crate) fn plain(
+        code: &'static str,
+        what: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> SolveRefusal {
         SolveRefusal {
             code,
             stage: None,
@@ -1450,6 +1496,8 @@ pub struct SolveOutcome {
     pub prior_stages: u32,
     /// Terminal run-receipt artifact hash (hex), when one was written.
     pub run_receipt: Option<String>,
+    /// Per-stage selective recompute/reuse log (empty when resumed without new stages).
+    pub recompute: Vec<crate::recompute_fork::StageRecomputeRecord>,
 }
 
 /// In-memory context threaded between stages; reconstructible from retained
@@ -1722,9 +1770,12 @@ fn adaptive_probe(
         source: &data.source,
     };
     let (dual, coupled_adjoint) = if let Some(contact) = &data.temperature_contact {
-        if data.interfaces.is_some() || data.natural_goal.is_some()
-            || !data.air_paths.is_empty() || data.radiating_boundary.is_some()
-            || !data.radiation_patches.is_empty() || data.enclosure.is_some()
+        if data.interfaces.is_some()
+            || data.natural_goal.is_some()
+            || !data.air_paths.is_empty()
+            || data.radiating_boundary.is_some()
+            || !data.radiation_patches.is_empty()
+            || data.enclosure.is_some()
             || data.open_enclosure.is_some()
         {
             return Err(conduction_error(
@@ -1733,8 +1784,17 @@ fn adaptive_probe(
                 "use prescribed temperature, flux or Robin boundaries, or base/uniform-ladder fidelity for coupled boundary laws",
             ));
         }
-        (contact.compare_goal(cx, problem, &fine.solution.temperature, approximate,
-            data.linear, &weights)?, None)
+        (
+            contact.compare_goal(
+                cx,
+                problem,
+                &fine.solution.temperature,
+                approximate,
+                data.linear,
+                &weights,
+            )?,
+            None,
+        )
     } else if let Some(natural) = &data.natural_goal {
         if !data.air_paths.is_empty() || data.radiating_boundary.is_some() {
             return Err(conduction_error(
@@ -1743,34 +1803,69 @@ fn adaptive_probe(
                 "use base or ladder fidelity for combined laws",
             ));
         }
-        (natural.compare(cx, problem, data.interfaces.as_ref(), data.linear,
-            &fine.solution.temperature, approximate, &weights)?, None)
+        (
+            natural.compare(
+                cx,
+                problem,
+                data.interfaces.as_ref(),
+                data.linear,
+                &fine.solution.temperature,
+                approximate,
+                &weights,
+            )?,
+            None,
+        )
     } else if data.air_paths.is_empty() {
-        (fs_conduction::adjoint::compare_discrete_goal(
-            cx, problem, data.interfaces.as_ref(), data.linear,
-            &fine.solution.temperature, approximate, &weights,
-        ).map_err(refusal)?, None)
+        (
+            fs_conduction::adjoint::compare_discrete_goal(
+                cx,
+                problem,
+                data.interfaces.as_ref(),
+                data.linear,
+                &fine.solution.temperature,
+                approximate,
+                &weights,
+            )
+            .map_err(refusal)?,
+            None,
+        )
     } else {
         use fs_airflow::conjugate::goal::CoupledGoalError;
         let result = fs_airflow::conjugate::goal::compare_discrete_goal(
-            cx, problem, data.interfaces.as_ref(), &data.air_paths,
+            cx,
+            problem,
+            data.interfaces.as_ref(),
+            &data.air_paths,
             conjugate::goal_config(data.linear),
-            &fine.solution.temperature, approximate, &weights,
-        ).map_err(|error| conduction_error(
-            if matches!(error, CoupledGoalError::Interrupted
-                | CoupledGoalError::Solid(fs_conduction::ConductionError::Cancelled { .. })
-                | CoupledGoalError::Air(fs_airflow::AirflowError::Cancelled { .. })) {
-                "cli-solve-cancelled"
-            } else { "cli-solve-conduction-adaptive-coupled-adjoint" },
-            format!("enriched coupled-goal adjoint refused: {error}"),
-            "inspect the material tangent, branch balance, and coupled residual tolerance",
-        ))?;
-        (result.goal, Some(CoupledAdjointProbe {
-            branch_count: data.air_paths.len(),
-            iterations: result.interface_iterations,
-            residual: result.interface_residual,
-            tolerance: result.interface_tolerance,
-        }))
+            &fine.solution.temperature,
+            approximate,
+            &weights,
+        )
+        .map_err(|error| {
+            conduction_error(
+                if matches!(
+                    error,
+                    CoupledGoalError::Interrupted
+                        | CoupledGoalError::Solid(fs_conduction::ConductionError::Cancelled { .. })
+                        | CoupledGoalError::Air(fs_airflow::AirflowError::Cancelled { .. })
+                ) {
+                    "cli-solve-cancelled"
+                } else {
+                    "cli-solve-conduction-adaptive-coupled-adjoint"
+                },
+                format!("enriched coupled-goal adjoint refused: {error}"),
+                "inspect the material tangent, branch balance, and coupled residual tolerance",
+            )
+        })?;
+        (
+            result.goal,
+            Some(CoupledAdjointProbe {
+                branch_count: data.air_paths.len(),
+                iterations: result.interface_iterations,
+                residual: result.interface_residual,
+                tolerance: result.interface_tolerance,
+            }),
+        )
     };
     let coarse_max = ladder_functional(
         &coarse.labels,
@@ -1881,7 +1976,15 @@ fn adaptive_study(
     work: EvidenceWork<'_>,
     deadline: Option<(std::time::Instant, f64)>,
     solve_rung: impl Fn(&fs_mesh::LabeledTetComplex) -> Result<RungSolved, SolveRefusal>,
-) -> Result<(fs_mesh::LabeledTetComplex, RungSolved, String, Option<LadderDiscretization>), SolveRefusal> {
+) -> Result<
+    (
+        fs_mesh::LabeledTetComplex,
+        RungSolved,
+        String,
+        Option<LadderDiscretization>,
+    ),
+    SolveRefusal,
+> {
     let mut solves = 1usize;
     // Largest |estimated| or |measured| enrichment change of the PUBLISHED
     // mesh, recorded only when the loop stops on its own tolerance test.
@@ -1924,7 +2027,8 @@ fn adaptive_study(
         // declared reference (inlet, fluid, Dirichlet or radiative bath): a
         // 1% tolerance on absolute kelvin is ~3 K near room temperature,
         // coarser than the whole rise of a lightly loaded part.
-        let tolerance_k = accuracy_rel * reference_k.map_or(coarse_max.abs(), |reference| (coarse_max - reference).abs());
+        let tolerance_k = accuracy_rel
+            * reference_k.map_or(coarse_max.abs(), |reference| (coarse_max - reference).abs());
         tolerance = Some(number(tolerance_k)?);
         if solves >= ADAPTIVE_MAX_SOLVES {
             stop = "solve-count-limit";
@@ -1951,20 +2055,28 @@ fn adaptive_study(
         solves += 1;
         peak_tets = peak_tets.max(enriched.tets().len());
         let balanced = adaptive_balance::probe_pair(
-            cx, &complex, &split, &mut solved, &mut fine, region,
-            memory_bytes, work, deadline,
+            cx,
+            &complex,
+            &split,
+            &mut solved,
+            &mut fine,
+            region,
+            memory_bytes,
+            work,
+            deadline,
         )?;
         drop(split);
         let probe = balanced.probe;
         // Corrections may move the hottest node and change the physical rise.
         // Publish and stop using the same current field as the new comparison.
         let coarse_max = ladder_functional(
-            &solved.labels, &solved.mesh.complex().tets,
-            &solved.solution.temperature, Some(region),
+            &solved.labels,
+            &solved.mesh.complex().tets,
+            &solved.solution.temperature,
+            Some(region),
         );
-        let tolerance_k = accuracy_rel * reference_k.map_or(
-            coarse_max.abs(), |reference| (coarse_max - reference).abs(),
-        );
+        let tolerance_k = accuracy_rel
+            * reference_k.map_or(coarse_max.abs(), |reference| (coarse_max - reference).abs());
         tolerance = Some(number(tolerance_k)?);
         let marks = adaptive_marks(&probe.scores);
         achieved = Some(number(probe.estimated_change_k)?);
@@ -1974,9 +2086,15 @@ fn adaptive_study(
                  \"interface_iterations\":{},\"interface_iteration_limit\":32,\
                  \"interface_residual\":{},\"interface_tolerance\":{},\
                  \"reference_tolerance_k\":{}}}",
-                dual.branch_count, dual.iterations, number(dual.residual)?, number(dual.tolerance)?,
-                number(conjugate::goal_config(fs_conduction::LinearConfig::default())
-                    .primal.temperature_tolerance_k)?,
+                dual.branch_count,
+                dual.iterations,
+                number(dual.residual)?,
+                number(dual.tolerance)?,
+                number(
+                    conjugate::goal_config(fs_conduction::LinearConfig::default())
+                        .primal
+                        .temperature_tolerance_k
+                )?,
             ),
             None => "null".to_string(),
         };
@@ -2024,7 +2142,12 @@ fn adaptive_study(
             break;
         }
         if probe.estimated_change_k <= tolerance_k && probe.measured_change_k.abs() <= tolerance_k {
-            resolved_change_k = Some(probe.estimated_change_k.abs().max(probe.measured_change_k.abs()));
+            resolved_change_k = Some(
+                probe
+                    .estimated_change_k
+                    .abs()
+                    .max(probe.measured_change_k.abs()),
+            );
             status = "observed-tolerance-met";
             stop = "enriched-maximum-comparison";
             break;
@@ -2113,8 +2236,15 @@ fn adaptive_study(
         max_tets,
         uniform_quality_fallbacks,
         number(accuracy_rel)?,
-        json_string(if reference_k.is_some() { "temperature-rise-above-coolest-declared-reference" } else { "absolute-maximum" }),
-        match reference_k { Some(value) => number(value)?, None => "null".to_string() },
+        json_string(if reference_k.is_some() {
+            "temperature-rise-above-coolest-declared-reference"
+        } else {
+            "absolute-maximum"
+        }),
+        match reference_k {
+            Some(value) => number(value)?,
+            None => "null".to_string(),
+        },
         tolerance.as_deref().unwrap_or("null"),
         achieved.as_deref().unwrap_or("null"),
         history.join(","),
@@ -2143,16 +2273,34 @@ fn coolest_declared_temperature(setup: &ConductionSetup) -> Option<f64> {
         .boundaries
         .iter()
         .filter_map(|boundary| match &boundary.condition {
-            ThermalBoundaryCondition::Convection { reference_temperature, .. } => Some(reference_temperature.value),
-            ThermalBoundaryCondition::AirflowConvection { inlet_temperature, .. } => Some(inlet_temperature.value),
+            ThermalBoundaryCondition::Convection {
+                reference_temperature,
+                ..
+            } => Some(reference_temperature.value),
+            ThermalBoundaryCondition::AirflowConvection {
+                inlet_temperature, ..
+            } => Some(inlet_temperature.value),
             ThermalBoundaryCondition::FixedTemperature { temperature } => Some(temperature.value),
-            ThermalBoundaryCondition::NaturalConvection { ambient_temperature, .. } => Some(ambient_temperature.value),
+            ThermalBoundaryCondition::NaturalConvection {
+                ambient_temperature,
+                ..
+            } => Some(ambient_temperature.value),
             _ => None,
         })
-        .chain(setup.radiation.iter().flat_map(|radiation| radiation.surfaces.iter())
-            .map(|surface| surface.reservoir_temperature.value))
-        .chain(setup.enclosure_radiation.iter().filter_map(|enclosure| enclosure.ambient_temperature)
-            .map(|bath| bath.value))
+        .chain(
+            setup
+                .radiation
+                .iter()
+                .flat_map(|radiation| radiation.surfaces.iter())
+                .map(|surface| surface.reservoir_temperature.value),
+        )
+        .chain(
+            setup
+                .enclosure_radiation
+                .iter()
+                .filter_map(|enclosure| enclosure.ambient_temperature)
+                .map(|bath| bath.value),
+        )
         .filter(|value| value.is_finite())
         .reduce(f64::min)
 }
@@ -2526,27 +2674,28 @@ impl ResumeImportCache {
     }
 }
 
-/// Everything a running or resumed solve needs in one place.
-struct SolveEngine<'a> {
+/// Thermal solve pipeline hooks supplied to [`DurableStageSession`].
+struct ThermalSolvePipeline<'a> {
     ledger: &'a Ledger,
     work: EvidenceWork<'a>,
-    clock: &'a mut dyn FnMut() -> f64,
     spec: &'a ProjectSpec,
+    defaults: &'a [fs_project::DefaultReceipt],
     canonical_source: &'a str,
     /// The admitted card packs backing this run. On a fresh run these are the
     /// caller's inputs; on resume they are recovered from the ledger and
-    /// re-attested against the run identity before the engine opens.
+    /// re-attested against the run identity before the session opens.
     cards: &'a CardPackSet,
     project_hash: ContentHash,
     run: SolveRunId,
-    governor: Governor,
-    session: SessionId,
-    token: CapabilityToken,
-    versions_json: String,
-    budget_json: String,
-    capability_json: String,
-    seed: [u8; 8],
-    progress: Vec<String>,
+    wall_budget_s: f64,
+    recompute_opts: crate::recompute_fork::RecomputeOptions,
+    recompute_state: recompute_cache::ThermalRecomputeState,
+}
+
+#[derive(Default)]
+struct ThermalStageCommit {
+    qoi_inputs: Option<QoiStageInputs>,
+    qoi_progress: Option<QoiProgressSummary>,
 }
 
 /// The terminal run-receipt bytes: a pure function of the run, its project,
@@ -2559,28 +2708,13 @@ fn run_receipt_json(
     detail: &str,
     state: &SolveDriverState,
 ) -> String {
-    let mut stages_json = String::new();
-    for (index, stage) in state.completed.iter().enumerate() {
-        if index > 0 {
-            stages_json.push(',');
-        }
-        let name = SolveStage::from_ordinal(stage.ordinal).map_or("unknown", SolveStage::name);
-        let _ = write!(
-            stages_json,
-            "{{\"stage\":{},\"op\":{},\"receipt\":{}}}",
-            json_string(name),
-            stage.op_id,
-            json_string(&stage.receipt.to_hex()),
-        );
-    }
-    format!(
-        "{{\"schema\":{},\"run\":{},\"project_hash\":{},\"status\":{}{detail},\"stages\":[{stages_json}],\"consumed_wall_s\":{},\"consumed_core_s\":{},\"no_claim\":\"stage receipts carry their own authority; this record is run bookkeeping\"}}",
-        json_string(SOLVE_RUN_RECEIPT_SCHEMA),
-        json_string(&run.to_hex()),
-        json_string(&project_hash.to_hex()),
-        json_string(status_name),
-        state.consumed_wall_s,
-        state.consumed_core_s,
+    format_run_receipt_json::<SolveStage>(
+        SOLVE_RUN_RECEIPT_SCHEMA,
+        run,
+        project_hash,
+        status_name,
+        detail,
+        state,
     )
 }
 
@@ -2640,6 +2774,29 @@ fn run_solve_inner<'a>(
     progress_sink: &mut Vec<String>,
     plan: Option<&'a SolveCancellationPlan>,
 ) -> Result<SolveOutcome, SolveRefusal> {
+    run_solve_inner_with_recompute(
+        ledger,
+        gate,
+        clock,
+        project,
+        cards,
+        progress_sink,
+        plan,
+        crate::recompute_fork::RecomputeOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_solve_inner_with_recompute<'a>(
+    ledger: &'a Ledger,
+    gate: &'a CancelGate,
+    clock: &'a mut dyn FnMut() -> f64,
+    project: &'a DecodedProject,
+    cards: &'a CardPackSet,
+    progress_sink: &mut Vec<String>,
+    plan: Option<&'a SolveCancellationPlan>,
+    recompute_opts: crate::recompute_fork::RecomputeOptions,
+) -> Result<SolveOutcome, SolveRefusal> {
     let invocation = InvocationWorkLedger::default();
     let work = EvidenceWork::new(gate, plan, &invocation);
     work.checkpoint(SolveEvidencePhase::ProjectValidation, None, 0)
@@ -2682,11 +2839,10 @@ fn run_solve_inner<'a>(
         .map_err(|_| cancelled_fresh_refusal(run, None))?;
     // Identical inputs name the same run. When that run already completed
     // every stage, driving it again would retain a second complete chain
-    // (its driver state differs in wall seconds) and every export would
-    // then refuse on two competing checkpoints. Re-attest the sealed history
-    // instead and return it: same identity, same receipt, nothing written.
-    // Any other discovery outcome (no run, a partial or refused one) drives
-    // fresh, as before.
+    // (with newer op ids) and every export would then refuse on two competing
+    // checkpoints. Re-attest the sealed history instead and return it: same
+    // identity, same receipt, nothing written. Any other discovery outcome
+    // (no run, a partial or refused one) drives fresh, as before.
     if let Ok(retained) = load_latest_state(ledger, run, work, ResumeProof::SealedEvidence)
         && retained.state.completed.len() >= SolveStage::ALL.len()
     {
@@ -2703,19 +2859,33 @@ fn run_solve_inner<'a>(
             stages: Vec::new(),
             prior_stages: u32::try_from(retained.state.completed.len()).unwrap_or(u32::MAX),
             run_receipt: retained_receipt.then(|| receipt.to_hex()),
+            recompute: Vec::new(),
         });
     }
-    let mut engine =
-        SolveEngine::open(ledger, work, clock, project, cards, project_hash, run, None)?;
+    let (mut session, wall_budget_s) =
+        open_thermal_session(ledger, work, clock, project, project_hash, run, None)?;
+    let mut pipeline = ThermalSolvePipeline {
+        ledger,
+        work,
+        spec: &project.spec,
+        defaults: &project.defaults,
+        canonical_source: &project.canonical,
+        cards,
+        project_hash,
+        run,
+        wall_budget_s,
+        recompute_opts,
+        recompute_state: recompute_cache::ThermalRecomputeState::default(),
+    };
     let state = SolveDriverState {
         run: *run.as_bytes(),
-        project: *engine.project_hash.as_bytes(),
+        project: *project_hash.as_bytes(),
         consumed_core_s: 0.0,
         consumed_wall_s: 0.0,
         completed: Vec::new(),
     };
-    let outcome = engine.drive(state, StageContext::default(), None);
-    progress_sink.append(&mut engine.progress);
+    let outcome = session.drive(&mut pipeline, state, StageContext::default(), None);
+    session.drain_progress(progress_sink);
     outcome
 }
 
@@ -2797,452 +2967,296 @@ fn resume_solve_inner<'a>(
             "export it with `frankensim report <run-id> <ledger>` or `frankensim package <run-id> <ledger>`",
         ));
     }
-    let mut engine = SolveEngine::open(
+    let (mut session, wall_budget_s) = open_thermal_session(
         ledger,
         work,
         clock,
         &project,
-        &cards,
         project_hash,
         run,
         Some(rendered_explicits),
     )?;
-    // Restore budget continuity: re-charge the recorded consumption so the
-    // resumed run continues under the same grant instead of resetting it.
-    if state.consumed_core_s > 0.0 || state.consumed_wall_s > 0.0 {
-        let enforcement = engine.charge(
-            "resume-restore",
-            Charge {
-                core_s: state.consumed_core_s,
-                mem_peak_bytes: 0,
-                wall_s: state.consumed_wall_s,
-            },
-        )?;
-        if !matches!(enforcement, Enforcement::Ok) {
-            return Err(SolveRefusal {
-                code: "cli-solve-resume-budget",
-                stage: None,
-                what: format!(
-                    "the recorded consumption already exhausts the project budget \
-                     (state artifact {})",
-                    state_artifact.to_hex()
-                ),
-                fix: "raise the project budgets; the changed project starts a fresh run whose \
-                      completed artifacts deduplicate by content"
-                    .to_string(),
-                dependency: None,
-                run: Some(run.to_hex()),
-                recorded_op: None,
-            });
-        }
-    }
-    let outcome = engine.drive(state, context, Some(state_artifact));
-    progress_sink.append(&mut engine.progress);
+    session.restore_budget(&state, state_artifact)?;
+    let mut pipeline = ThermalSolvePipeline {
+        ledger,
+        work,
+        spec: &project.spec,
+        defaults: &project.defaults,
+        canonical_source: &project.canonical,
+        cards: &cards,
+        project_hash,
+        run,
+        wall_budget_s,
+        recompute_opts: crate::recompute_fork::RecomputeOptions::default(),
+        recompute_state: recompute_cache::ThermalRecomputeState::default(),
+    };
+    let outcome = session.drive(&mut pipeline, state, context, Some(state_artifact));
+    session.drain_progress(progress_sink);
     outcome
 }
 
-impl<'a> SolveEngine<'a> {
-    fn open(
-        ledger: &'a Ledger,
-        work: EvidenceWork<'a>,
-        clock: &'a mut dyn FnMut() -> f64,
-        project: &'a DecodedProject,
-        cards: &'a CardPackSet,
-        project_hash: ContentHash,
-        run: SolveRunId,
-        rendered_explicits: Option<(String, String, String, [u8; 8])>,
-    ) -> Result<SolveEngine<'a>, SolveRefusal> {
-        if ledger.in_transaction() {
-            return Err(SolveRefusal::plain(
-                "cli-solve-ledger-transaction",
-                "the ledger connection is already inside a caller-owned transaction",
-                "commit or roll back before solve so stage groups stay atomic",
-            ));
-        }
-        let (versions_json, budget_json, capability_json, seed) =
-            if let Some(rendered_explicits) = rendered_explicits {
-                rendered_explicits
-            } else {
-                work.checkpoint(SolveEvidencePhase::FiveExplicitsRender, None, 0)
-                    .map_err(|_| cancelled_fresh_refusal(run, None))?;
-                let rendered_explicits = explicits(&project.spec);
-                work.checkpoint(SolveEvidencePhase::FiveExplicitsRender, None, 1)
-                    .map_err(|_| cancelled_fresh_refusal(run, None))?;
-                let rendered_explicits = rendered_explicits.map_err(|refusal| SolveRefusal {
-                    code: "cli-solve-project-invalid",
-                    stage: None,
-                    what: refusal.what,
-                    fix: refusal.fix,
-                    dependency: None,
-                    run: Some(run.to_hex()),
-                    recorded_op: None,
+fn open_thermal_session<'a>(
+    ledger: &'a Ledger,
+    work: EvidenceWork<'a>,
+    clock: &'a mut dyn FnMut() -> f64,
+    project: &'a DecodedProject,
+    project_hash: ContentHash,
+    run: SolveRunId,
+    rendered_explicits: Option<(String, String, String, [u8; 8])>,
+) -> Result<(DurableStageSession<'a>, f64), SolveRefusal> {
+    if ledger.in_transaction() {
+        return Err(SolveRefusal::plain(
+            "cli-solve-ledger-transaction",
+            "the ledger connection is already inside a caller-owned transaction",
+            "commit or roll back before solve so stage groups stay atomic",
+        ));
+    }
+    let (versions_json, budget_json, capability_json, seed) =
+        if let Some(rendered_explicits) = rendered_explicits {
+            rendered_explicits
+        } else {
+            work.checkpoint(SolveEvidencePhase::FiveExplicitsRender, None, 0)
+                .map_err(|_| cancelled_fresh_refusal(run, None))?;
+            let rendered_explicits = explicits(&project.spec);
+            work.checkpoint(SolveEvidencePhase::FiveExplicitsRender, None, 1)
+                .map_err(|_| cancelled_fresh_refusal(run, None))?;
+            let rendered_explicits = rendered_explicits.map_err(|refusal| SolveRefusal {
+                code: "cli-solve-project-invalid",
+                stage: None,
+                what: refusal.what,
+                fix: refusal.fix,
+                dependency: None,
+                run: Some(run.to_hex()),
+                recorded_op: None,
+            })?;
+            let explicit_bytes = rendered_explicits
+                .0
+                .len()
+                .checked_add(rendered_explicits.1.len())
+                .and_then(|bytes| bytes.checked_add(rendered_explicits.2.len()))
+                .and_then(|bytes| bytes.checked_add(rendered_explicits.3.len()))
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(|| {
+                    invocation_work_refusal(
+                        Some(run),
+                        None,
+                        InvocationWorkExceeded::CumulativeBytes {
+                            attempted: u64::MAX,
+                        },
+                    )
                 })?;
-                let explicit_bytes = rendered_explicits
-                    .0
-                    .len()
-                    .checked_add(rendered_explicits.1.len())
-                    .and_then(|bytes| bytes.checked_add(rendered_explicits.2.len()))
-                    .and_then(|bytes| bytes.checked_add(rendered_explicits.3.len()))
-                    .and_then(|bytes| u64::try_from(bytes).ok())
-                    .ok_or_else(|| {
-                        invocation_work_refusal(
-                            Some(run),
-                            None,
-                            InvocationWorkExceeded::CumulativeBytes {
-                                attempted: u64::MAX,
-                            },
-                        )
-                    })?;
-                work.charge(explicit_bytes)
-                    .map_err(|error| invocation_work_refusal(Some(run), None, error))?;
-                rendered_explicits
-            };
-        let token = derive_capability_token(&project.spec, run)?;
-        let governor = Governor::new();
-        let session = token.session;
-        let open_id = governor
-            .session_open_id(session, &format!("solve-open-{}", run.to_hex()))
-            .map_err(|error| session_refusal(run, &error))?;
-        governor
-            .open_session_declared(open_id, token.clone())
-            .map_err(|error| session_refusal(run, &error))?;
-        Ok(SolveEngine {
-            ledger,
-            work,
-            clock,
-            spec: &project.spec,
-            canonical_source: &project.canonical,
-            cards,
-            project_hash,
-            run,
-            governor,
-            session,
-            token,
+            work.charge(explicit_bytes)
+                .map_err(|error| invocation_work_refusal(Some(run), None, error))?;
+            rendered_explicits
+        };
+    let token = derive_capability_token(&project.spec, run)?;
+    let wall_budget_s = token.wall_s;
+    let session = DurableStageSession::open(
+        ledger,
+        clock,
+        run,
+        project_hash,
+        &THERMAL_PIPELINE_SCHEMA,
+        token,
+        SessionExplicits {
+            seed,
             versions_json,
             budget_json,
             capability_json,
-            seed,
-            progress: Vec::new(),
-        })
+        },
+    )?;
+    Ok((session, wall_budget_s))
+}
+
+impl StagePipeline for ThermalSolvePipeline<'_> {
+    type Stage = SolveStage;
+    type Context = StageContext;
+    type StageCommit = ThermalStageCommit;
+
+    fn schema(&self) -> &'static PipelineSchema {
+        &THERMAL_PIPELINE_SCHEMA
     }
 
-    // The stage loop reads as one narrative: gate poll, gap check,
-    // capability check, body, measure, persist, charge, enforce. Splitting
-    // it would scatter the invariant ordering the CONTRACT documents.
-    #[allow(clippy::too_many_lines)]
-    fn drive(
+    fn canonical_source(&self) -> &[u8] {
+        self.canonical_source.as_bytes()
+    }
+
+    fn seal_state(&self, run: SolveRunId, state: &SolveDriverState) -> Vec<u8> {
+        LegacySnapshotV1Adapter::<SolveDriverState>::seal(state, envelope_provenance(run))
+    }
+
+    fn declaration_gap(&self, stage: Self::Stage) -> Option<(&'static str, String, String)> {
+        declaration_gap(stage, self.spec)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.work.is_requested()
+    }
+
+    fn pre_publish_checkpoint(&self, stage: Self::Stage) -> Result<(), ()> {
+        self.work
+            .checkpoint(
+                SolveEvidencePhase::PrePublication,
+                None,
+                u64::from(stage.ordinal()),
+            )
+            .map_err(|_| ())
+    }
+
+    fn execute_stage(
         &mut self,
-        mut state: SolveDriverState,
-        mut context: StageContext,
-        mut predecessor_state: Option<ContentHash>,
-    ) -> Result<SolveOutcome, SolveRefusal> {
-        let prior_stages = u32::try_from(state.completed.len()).expect("stage count fits u32");
-        let mut summaries = Vec::new();
-        // A resumed run re-warns only fractions it has not yet crossed.
-        let mut warned = [false; BUDGET_WARN_FRACTIONS.len()];
-        for (index, &fraction) in BUDGET_WARN_FRACTIONS.iter().enumerate() {
-            warned[index] = state.consumed_wall_s >= self.token.wall_s * fraction;
+        stage: Self::Stage,
+        session: &StageSessionView<'_>,
+        state: &SolveDriverState,
+        context: &mut Self::Context,
+    ) -> Result<StageExecution<Self::StageCommit>, SolveRefusal> {
+        recompute_cache::execute_or_reuse_stage(self, stage, session, state, context)
+    }
+
+    fn note_stage_elapsed(&mut self, _stage: Self::Stage, elapsed_s: f64) {
+        let run_hex = self.run.to_hex();
+        self.recompute_state
+            .flush_pending(self.ledger, &run_hex, elapsed_s);
+    }
+
+    fn take_recompute_records(&mut self) -> Vec<crate::recompute_fork::StageRecomputeRecord> {
+        std::mem::take(&mut self.recompute_state.records)
+    }
+
+    fn format_stage_progress(
+        &self,
+        run_hex: &str,
+        stage: Self::Stage,
+        commit: &Self::StageCommit,
+        elapsed_s: f64,
+    ) -> Result<Option<String>, SolveRefusal> {
+        let Some(qoi) = commit.qoi_progress else {
+            return Ok(None);
+        };
+        let elapsed_ms = elapsed_s * 1000.0;
+        if !elapsed_ms.is_finite() {
+            return Err(SolveRefusal::staged(
+                "cli-solve-budget",
+                stage,
+                "the finite QoI wall interval overflowed its millisecond progress field",
+                "supply a bounded monotonic clock interval; no checkpoint was sealed",
+            ));
         }
-        for stage in SolveStage::ALL.into_iter().skip(state.completed.len()) {
-            if self.work.is_requested() {
-                return Err(self.cancelled_refusal(&state));
+        Ok(Some(qoi_progress_line(
+            run_hex,
+            stage.ordinal(),
+            "ok",
+            elapsed_s,
+            elapsed_ms,
+            qoi,
+        )))
+    }
+
+    fn commit_stage(&mut self, context: &mut Self::Context, commit: Self::StageCommit) {
+        if let Some(inputs) = commit.qoi_inputs {
+            context.qoi_inputs = Some(inputs);
+        }
+    }
+
+    fn link_initial_extra_inputs(&self, _ledger: &Ledger, op: i64) -> Result<(), LedgerError> {
+        // Card packs are run inputs, so they are retained against the
+        // run's first operation exactly as the project source is.
+        // Retaining them here rather than at `material-resolve` is
+        // what lets a run cancelled during an earlier stage resume at
+        // all: the recovered set is re-attested against the run
+        // identity, which binds its canonical root.
+        for pack in self.cards.iter() {
+            let retained =
+                self.ledger
+                    .put_artifact(pack.kind().artifact_kind(), pack.bytes(), None)?;
+            self.ledger.link(op, &retained.hash, EdgeRole::In)?;
+        }
+        Ok(())
+    }
+
+    fn link_stage_in_edges(
+        &self,
+        _ledger: &Ledger,
+        op: i64,
+        stage: Self::Stage,
+        state_before: &SolveDriverState,
+        context: &Self::Context,
+    ) -> Result<(), LedgerError> {
+        if stage == SolveStage::MaterialResolve {
+            for pack in self.cards.iter() {
+                self.ledger.link(op, &pack.artifact(), EdgeRole::In)?;
             }
-            if let Some(dependency) = stage.gap_dependency() {
-                let refusal = SolveRefusal {
-                    code: "cli-solve-stage-gap",
-                    stage: Some(stage.name()),
-                    what: format!(
-                        "stage `{}` is reserved but cannot execute until `{dependency}` \
-                         supplies its authoritative producer",
-                        stage.name()
-                    ),
-                    fix: format!(
-                        "complete and verify `{dependency}`; do not substitute a skeleton \
-                         stage or placeholder artifact"
-                    ),
-                    dependency: Some(dependency),
-                    run: Some(self.run.to_hex()),
-                    recorded_op: None,
-                };
-                return Err(self.record_refusal(&state, stage, refusal));
+        }
+        if stage == SolveStage::Qoi {
+            for required in [SolveStage::Conduction] {
+                let completed = state_before
+                    .completed
+                    .get(required.ordinal() as usize)
+                    .filter(|completed| completed.ordinal == required.ordinal())
+                    .ok_or_else(|| LedgerError::Invalid {
+                        field: "solve_qoi_prerequisite_receipt".to_string(),
+                        problem: format!(
+                            "QoI requires the completed {} stage receipt",
+                            required.name()
+                        ),
+                    })?;
+                self.ledger.link(op, &completed.receipt, EdgeRole::In)?;
             }
-            if let Some((code, what, fix)) = declaration_gap(stage, self.spec) {
-                let refusal = SolveRefusal {
-                    code,
-                    stage: Some(stage.name()),
-                    what,
-                    fix,
-                    dependency: None,
-                    run: Some(self.run.to_hex()),
-                    recorded_op: None,
-                };
-                return Err(self.record_refusal(&state, stage, refusal));
-            }
-            if !self.token.grants_op(stage.verb()) {
-                let refusal = SolveRefusal::staged(
-                    "cli-solve-capability",
-                    stage,
-                    format!("the session token does not grant `{}`", stage.verb()),
-                    "derive the token from project budgets through the solve driver",
-                );
-                return Err(self.record_refusal(&state, stage, refusal));
-            }
-            let started = (self.clock)();
-            if !started.is_finite() {
-                let refusal = SolveRefusal::staged(
-                    "cli-solve-budget",
-                    stage,
-                    "the solve clock returned a non-finite stage start",
-                    "supply a finite monotonic clock; no checkpoint was sealed",
-                );
-                return Err(self.record_refusal(&state, stage, refusal));
-            }
-            // Stages that retain no side evidence yield an empty list;
-            // material resolution retains replayable usage receipts and
-            // conduction retains its temperature field.
-            let mut pending_qoi_inputs = None;
-            let mut pending_qoi_progress = None;
-            let body = match stage {
-                SolveStage::ImportVerify => self
-                    .stage_import_verify(&mut context)
-                    .map(|receipt| (receipt, Vec::new())),
-                SolveStage::Assign => self
-                    .stage_assign(&context)
-                    .map(|receipt| (receipt, Vec::new())),
-                SolveStage::MaterialResolve => self.stage_material_resolve(),
-                SolveStage::FlowNetwork => self
-                    .stage_flow_network(&mut context)
-                    .map(|receipt| (receipt, Vec::new())),
-                SolveStage::Conduction => self.stage_conduction(&context, &state).map(|product| {
-                    pending_qoi_inputs = Some(product.qoi_inputs);
-                    (product.receipt, product.artifacts)
-                }),
-                SolveStage::Qoi => self.stage_qoi(&context, &state).map(|product| {
-                    pending_qoi_progress = Some(product.progress);
-                    (product.receipt, Vec::new())
-                }),
-                SolveStage::Report => self
-                    .stage_report(&state)
-                    .map(|product| (product.receipt, product.artifacts)),
-            };
-            let (receipt_json, usages) = match body {
-                Ok(produced) => produced,
-                Err(refusal) if refusal.code == "cli-solve-cancelled" => {
-                    return Err(self.cancelled_refusal(&state));
-                }
-                Err(refusal) if refusal.code == "cli-solve-work-envelope" => return Err(refusal),
-                Err(refusal) => return Err(self.record_refusal(&state, stage, refusal)),
-            };
-            if self
-                .work
-                .checkpoint(
-                    SolveEvidencePhase::PrePublication,
-                    None,
-                    u64::from(stage.ordinal()),
-                )
-                .is_err()
+            let qoi_inputs = context
+                .qoi_inputs
+                .as_ref()
+                .ok_or_else(|| LedgerError::Invalid {
+                    field: "solve_qoi_inputs".to_string(),
+                    problem: "QoI publication has no attested conduction solution input"
+                        .to_string(),
+                })?;
+            self.ledger
+                .link(op, &qoi_inputs.solution_artifact, EdgeRole::In)?;
+        }
+        if stage == SolveStage::Report {
+            // The report projects every earlier receipt; link each as an
+            // input so lineage queries reach the numbers it displays.
+            for required in SolveStage::ALL
+                .into_iter()
+                .filter(|candidate| *candidate != SolveStage::Report)
             {
-                return Err(self.cancelled_refusal(&state));
-            }
-            let finished = (self.clock)();
-            let elapsed = finished - started;
-            if !finished.is_finite() || !elapsed.is_finite() || elapsed < 0.0 {
-                let refusal = SolveRefusal::staged(
-                    "cli-solve-budget",
-                    stage,
-                    format!(
-                        "the solve clock did not produce a finite monotonic interval \
-                         (start={started}, finish={finished})"
-                    ),
-                    "supply a finite monotonic clock; no checkpoint was sealed",
-                );
-                return Err(self.record_refusal(&state, stage, refusal));
-            }
-            let qoi_elapsed_ms = if pending_qoi_progress.is_some() {
-                let elapsed_ms = elapsed * 1000.0;
-                if !elapsed_ms.is_finite() {
-                    let refusal = SolveRefusal::staged(
-                        "cli-solve-budget",
-                        stage,
-                        "the finite QoI wall interval overflowed its millisecond progress field",
-                        "supply a bounded monotonic clock interval; no checkpoint was sealed",
-                    );
-                    return Err(self.record_refusal(&state, stage, refusal));
-                }
-                Some(elapsed_ms)
-            } else {
-                None
-            };
-            #[allow(clippy::cast_precision_loss)]
-            let charge = Charge {
-                core_s: elapsed * SOLVE_CORES as f64,
-                mem_peak_bytes: 0,
-                wall_s: elapsed,
-            };
-            let consumed_core_s = state.consumed_core_s + charge.core_s;
-            let consumed_wall_s = state.consumed_wall_s + charge.wall_s;
-            if !consumed_core_s.is_finite()
-                || consumed_core_s < 0.0
-                || !consumed_wall_s.is_finite()
-                || consumed_wall_s < 0.0
-            {
-                let refusal = SolveRefusal::staged(
-                    "cli-solve-budget",
-                    stage,
-                    "the accumulated solve consumption is non-finite or negative",
-                    "repair the clock/budget source; no checkpoint was sealed",
-                );
-                return Err(self.record_refusal(&state, stage, refusal));
-            }
-            state.consumed_core_s = consumed_core_s;
-            state.consumed_wall_s = consumed_wall_s;
-            let (op_id, receipt_hash, state_hash) = self
-                .persist_stage(
-                    &state,
-                    stage,
-                    &receipt_json,
-                    &usages,
-                    &context,
-                    predecessor_state,
-                )
-                .map_err(|error| self.ledger_refusal(stage, &error))?;
-            if let Some(inputs) = pending_qoi_inputs {
-                context.qoi_inputs = Some(inputs);
-            }
-            state.completed.push(CompletedStage {
-                ordinal: stage.ordinal(),
-                op_id,
-                receipt: receipt_hash,
-            });
-            predecessor_state = Some(state_hash);
-            // Re-seal the state WITH the new stage and persist it in a second
-            // small transaction bound to the same op via a follow-up link is
-            // impossible (lineage seals at finish); instead the state sealed
-            // inside persist_stage already includes this stage. Nothing to do
-            // here; the push above mirrors what persist_stage encoded.
-            summaries.push(StageSummary {
-                stage: stage.name(),
-                op_id,
-                receipt: receipt_hash.to_hex(),
-                wall_s: elapsed,
-            });
-            self.progress.push(if let Some(qoi) = pending_qoi_progress {
-                qoi_progress_line(
-                    &self.run.to_hex(),
-                    stage.ordinal(),
-                    "ok",
-                    elapsed,
-                    qoi_elapsed_ms.expect("QoI progress has a prevalidated millisecond interval"),
-                    qoi,
-                )
-            } else {
-                progress_line(
-                    &self.run.to_hex(),
-                    stage.name(),
-                    stage.ordinal(),
-                    "ok",
-                    elapsed,
-                )
-            });
-            let enforcement = self.charge(stage.verb(), charge)?;
-            match enforcement {
-                Enforcement::Ok => {
-                    for (index, &fraction) in BUDGET_WARN_FRACTIONS.iter().enumerate() {
-                        if !warned[index] && state.consumed_wall_s >= self.token.wall_s * fraction {
-                            warned[index] = true;
-                            self.progress.push(budget_warning_line(
-                                &self.run.to_hex(),
-                                fraction,
-                                state.consumed_wall_s,
-                                self.token.wall_s,
-                            ));
-                        }
-                    }
-                }
-                Enforcement::Throttled {
-                    resource,
-                    used,
-                    granted,
-                }
-                | Enforcement::Paused {
-                    resource,
-                    used,
-                    granted,
-                    ..
-                } => {
-                    let status = SolveRunStatus::BudgetExceeded {
-                        resource,
-                        used,
-                        granted,
-                    };
-                    let receipt = self
-                        .persist_terminal(&state, &status)
-                        .map_err(|error| self.ledger_refusal(stage, &error))?;
-                    return Ok(SolveOutcome {
-                        run: self.run.to_hex(),
-                        status,
-                        stages: summaries,
-                        prior_stages,
-                        run_receipt: Some(receipt.to_hex()),
-                    });
-                }
+                let completed = state_before
+                    .completed
+                    .get(required.ordinal() as usize)
+                    .filter(|completed| completed.ordinal == required.ordinal())
+                    .ok_or_else(|| LedgerError::Invalid {
+                        field: "solve_report_prerequisite_receipt".to_string(),
+                        problem: format!(
+                            "report requires the completed {} stage receipt",
+                            required.name()
+                        ),
+                    })?;
+                self.ledger.link(op, &completed.receipt, EdgeRole::In)?;
             }
         }
-        let status = SolveRunStatus::Completed;
-        let receipt = self
-            .persist_terminal(&state, &status)
-            .map_err(|error| self.ledger_refusal(SolveStage::Qoi, &error))?;
-        Ok(SolveOutcome {
-            run: self.run.to_hex(),
-            status,
-            stages: summaries,
-            prior_stages,
-            run_receipt: Some(receipt.to_hex()),
-        })
-    }
-
-    fn charge(&self, meter_key: &str, charge: Charge) -> Result<Enforcement, SolveRefusal> {
-        let report_id = self
-            .governor
-            .meter_report_id(
-                self.session,
-                &format!("solve-meter-{}-{meter_key}", self.run.to_hex()),
-            )
-            .map_err(|error| session_refusal(self.run, &error))?;
-        let receipt = self
-            .governor
-            .charge(report_id, charge)
-            .map_err(|error| session_refusal(self.run, &error))?;
-        Ok(receipt.enforcement().clone())
-    }
-
-    fn cancelled_refusal(&self, state: &SolveDriverState) -> SolveRefusal {
-        if state.completed.is_empty() {
-            return cancelled_fresh_refusal(self.run, SolveStage::from_ordinal(0));
+        if stage == SolveStage::ImportVerify {
+            let import_summary = context.import_summary.ok_or_else(|| LedgerError::Invalid {
+                field: "solve_import_summary".to_string(),
+                problem: "import verification did not retain its exact summary input".to_string(),
+            })?;
+            self.ledger.link(op, &import_summary, EdgeRole::In)?;
+            for entry in &context.verified_imports {
+                self.ledger.link(op, &entry.promoted_mesh, EdgeRole::In)?;
+                self.ledger
+                    .link(op, &entry.assignment_report, EdgeRole::In)?;
+            }
         }
-        SolveRefusal {
-            code: "cli-solve-cancelled",
-            stage: SolveStage::from_ordinal(
-                u32::try_from(state.completed.len()).expect("stage count fits u32"),
-            )
-            .map(SolveStage::name),
-            what: format!(
-                "cancellation observed after {} completed stage(s); the completed prefix \
-                 is durable",
-                state.completed.len()
-            ),
-            fix: format!(
-                "resume with `frankensim solve --resume {} <ledger>`",
-                self.run.to_hex()
-            ),
-            dependency: None,
-            run: Some(self.run.to_hex()),
-            recorded_op: None,
-        }
+        Ok(())
     }
+}
 
+impl ThermalSolvePipeline<'_> {
     /// Verify retained import evidence against the pinned project.
-    fn stage_import_verify(&mut self, context: &mut StageContext) -> Result<String, SolveRefusal> {
+    fn stage_import_verify(
+        &mut self,
+        session: &StageSessionView<'_>,
+        context: &mut StageContext,
+    ) -> Result<String, SolveRefusal> {
         let stage = SolveStage::ImportVerify;
         let geometry = self.spec.geometry.as_deref().unwrap_or(&[]);
         if geometry.is_empty() {
@@ -3267,10 +3281,10 @@ impl<'a> SolveEngine<'a> {
                 ),
             })?;
         let expectations = RenderedExplicitsRef {
-            seed: &self.seed,
-            versions: &self.versions_json,
-            budget: &self.budget_json,
-            capability: &self.capability_json,
+            seed: session.seed,
+            versions: session.versions_json,
+            budget: session.budget_json,
+            capability: session.capability_json,
             canonical_project_json: &canonical_project_json,
         };
         let summary = match find_import_summary(
@@ -3304,7 +3318,7 @@ impl<'a> SolveEngine<'a> {
                 return Err(invocation_work_refusal(Some(self.run), Some(stage), error));
             }
             Err(ImportSummaryError::Ledger(error)) => {
-                return Err(self.ledger_refusal(stage, &error));
+                return Err(ledger_refusal(self.run, stage.name(), &error));
             }
             Err(ImportSummaryError::Invalid(what)) => {
                 return Err(SolveRefusal::staged(
@@ -3381,7 +3395,7 @@ impl<'a> SolveEngine<'a> {
             self.run,
             self.work,
             false,
-            self.token.wall_s - state.consumed_wall_s,
+            self.wall_budget_s - state.consumed_wall_s,
         )
     }
 
@@ -3410,374 +3424,17 @@ impl<'a> SolveEngine<'a> {
         report_receipt(
             self.ledger,
             self.spec,
+            self.defaults,
             state,
             self.run,
             self.project_hash,
             self.work,
         )
     }
-
-    /// Persist one completed stage as a ledgered op: stage receipt, sealed
-    /// driver state (including this stage), and lineage links, atomically.
-    fn persist_stage(
-        &mut self,
-        state_before: &SolveDriverState,
-        stage: SolveStage,
-        receipt_json: &str,
-        usages: &[RetainedSideArtifact],
-        context: &StageContext,
-        predecessor_state: Option<ContentHash>,
-    ) -> Result<(i64, ContentHash, ContentHash), LedgerError> {
-        let ordinal = stage.ordinal();
-        if state_before.completed.len() != ordinal as usize {
-            return Err(LedgerError::Invalid {
-                field: "solve_stage_prefix".to_string(),
-                problem: format!(
-                    "stage `{}` ordinal {ordinal} received a {}-stage prefix",
-                    stage.name(),
-                    state_before.completed.len()
-                ),
-            });
-        }
-        if predecessor_state.is_some() != (ordinal > 0) {
-            return Err(LedgerError::Invalid {
-                field: "solve_stage_predecessor".to_string(),
-                problem: format!(
-                    "stage `{}` ordinal {ordinal} has the wrong predecessor-state presence",
-                    stage.name()
-                ),
-            });
-        }
-        let ir = solve_stage_ir(stage, self.run, self.project_hash);
-        self.ledger.begin()?;
-        let result = (|| -> Result<(i64, ContentHash, ContentHash), LedgerError> {
-            let op = self.ledger.begin_op(
-                Some(self.run.as_bytes()),
-                &ir,
-                &FiveExplicits {
-                    seed: &self.seed,
-                    versions: &self.versions_json,
-                    budget: &self.budget_json,
-                    capability: &self.capability_json,
-                },
-                i64::from(ordinal) * 2,
-            )?;
-            if let Some(predecessor) = predecessor_state {
-                self.ledger.link(op, &predecessor, EdgeRole::In)?;
-            }
-            if ordinal == 0 {
-                let source = self.ledger.put_artifact(
-                    PROJECT_SOURCE_KIND,
-                    self.canonical_source.as_bytes(),
-                    None,
-                )?;
-                self.ledger.link(op, &source.hash, EdgeRole::In)?;
-                // Card packs are run inputs, so they are retained against the
-                // run's first operation exactly as the project source is.
-                // Retaining them here rather than at `material-resolve` is
-                // what lets a run cancelled during an earlier stage resume at
-                // all: the recovered set is re-attested against the run
-                // identity, which binds its canonical root.
-                for pack in self.cards.iter() {
-                    let retained = self.ledger.put_artifact(
-                        pack.kind().artifact_kind(),
-                        pack.bytes(),
-                        None,
-                    )?;
-                    self.ledger.link(op, &retained.hash, EdgeRole::In)?;
-                }
-            }
-            if stage == SolveStage::MaterialResolve {
-                for pack in self.cards.iter() {
-                    self.ledger.link(op, &pack.artifact(), EdgeRole::In)?;
-                }
-            }
-            if stage == SolveStage::Qoi {
-                for required in [SolveStage::Conduction] {
-                    let completed = state_before
-                        .completed
-                        .get(required.ordinal() as usize)
-                        .filter(|completed| completed.ordinal == required.ordinal())
-                        .ok_or_else(|| LedgerError::Invalid {
-                            field: "solve_qoi_prerequisite_receipt".to_string(),
-                            problem: format!(
-                                "QoI requires the completed {} stage receipt",
-                                required.name()
-                            ),
-                        })?;
-                    self.ledger.link(op, &completed.receipt, EdgeRole::In)?;
-                }
-                let qoi_inputs =
-                    context
-                        .qoi_inputs
-                        .as_ref()
-                        .ok_or_else(|| LedgerError::Invalid {
-                            field: "solve_qoi_inputs".to_string(),
-                            problem: "QoI publication has no attested conduction solution input"
-                                .to_string(),
-                        })?;
-                self.ledger
-                    .link(op, &qoi_inputs.solution_artifact, EdgeRole::In)?;
-            }
-            if stage == SolveStage::Report {
-                // The report projects every earlier receipt; link each as an
-                // input so lineage queries reach the numbers it displays.
-                for required in SolveStage::ALL
-                    .into_iter()
-                    .filter(|candidate| *candidate != SolveStage::Report)
-                {
-                    let completed = state_before
-                        .completed
-                        .get(required.ordinal() as usize)
-                        .filter(|completed| completed.ordinal == required.ordinal())
-                        .ok_or_else(|| LedgerError::Invalid {
-                            field: "solve_report_prerequisite_receipt".to_string(),
-                            problem: format!(
-                                "report requires the completed {} stage receipt",
-                                required.name()
-                            ),
-                        })?;
-                    self.ledger.link(op, &completed.receipt, EdgeRole::In)?;
-                }
-            }
-            for usage in usages {
-                let retained = self.ledger.put_artifact(usage.kind, &usage.bytes, None)?;
-                if retained.hash != usage.artifact {
-                    return Err(LedgerError::Invalid {
-                        field: "solve_stage_side_artifact".to_string(),
-                        problem: format!(
-                            "stage `{}` precomputed artifact {} but ledger retained {}",
-                            stage.name(),
-                            usage.artifact.to_hex(),
-                            retained.hash.to_hex()
-                        ),
-                    });
-                }
-                self.ledger.link(op, &retained.hash, EdgeRole::Out)?;
-            }
-            if stage == SolveStage::ImportVerify {
-                let import_summary =
-                    context.import_summary.ok_or_else(|| LedgerError::Invalid {
-                        field: "solve_import_summary".to_string(),
-                        problem: "import verification did not retain its exact summary input"
-                            .to_string(),
-                    })?;
-                self.ledger.link(op, &import_summary, EdgeRole::In)?;
-                for entry in &context.verified_imports {
-                    self.ledger.link(op, &entry.promoted_mesh, EdgeRole::In)?;
-                    self.ledger
-                        .link(op, &entry.assignment_report, EdgeRole::In)?;
-                }
-            }
-            let receipt =
-                self.ledger
-                    .put_artifact(STAGE_RECEIPT_KIND, receipt_json.as_bytes(), None)?;
-            self.ledger.link(op, &receipt.hash, EdgeRole::Out)?;
-            let mut sealed_state = state_before.clone();
-            sealed_state.completed.push(CompletedStage {
-                ordinal,
-                op_id: op,
-                receipt: receipt.hash,
-            });
-            let envelope = LegacySnapshotV1Adapter::<SolveDriverState>::seal(
-                &sealed_state,
-                envelope_provenance(self.run),
-            );
-            let state_artifact = self
-                .ledger
-                .put_artifact(STAGE_STATE_KIND, &envelope, None)?;
-            self.ledger.link(op, &state_artifact.hash, EdgeRole::Out)?;
-            let edges = self.ledger.op_artifact_edges_bounded(op, EDGE_SCAN_CAP)?;
-            if edges.truncated {
-                return Err(LedgerError::Invalid {
-                    field: "solve_stage_edges".to_string(),
-                    problem: format!(
-                        "stage `{}` exceeds the {EDGE_SCAN_CAP}-edge verification cap",
-                        stage.name()
-                    ),
-                });
-            }
-            self.ledger.seal_op_artifact_edges(op, edges.edges.len())?;
-            self.ledger
-                .finish_op(op, OpOutcome::Ok, None, i64::from(ordinal) * 2 + 1)?;
-            Ok((op, receipt.hash, state_artifact.hash))
-        })();
-        finish_solve_transaction(self.ledger, result)
-    }
-
-    /// Persist the run terminal receipt as its own ledgered op.
-    fn persist_terminal(
-        &mut self,
-        state: &SolveDriverState,
-        status: &SolveRunStatus,
-    ) -> Result<ContentHash, LedgerError> {
-        let (status_name, detail) = match status {
-            SolveRunStatus::Completed => ("completed", String::new()),
-            SolveRunStatus::BudgetExceeded {
-                resource,
-                used,
-                granted,
-            } => (
-                "budget-exceeded",
-                format!(
-                    ",\"resource\":{},\"used\":{used},\"granted\":{granted},\"resume\":{}",
-                    json_string(resource),
-                    json_string(
-                        "raising budgets changes the project identity and starts a fresh \
-                         run `frankensim solve <project> <ledger>`; completed artifacts \
-                         deduplicate by content"
-                    ),
-                ),
-            ),
-            SolveRunStatus::Cancelled => ("cancelled", String::new()),
-        };
-        let receipt_json =
-            run_receipt_json(self.run, self.project_hash, status_name, &detail, state);
-        let ir = format!(
-            "{{\"schema\":{},\"stage\":\"terminal\",\"ordinal\":{},\"run\":{},\"project\":{},\"driver_version\":{}}}",
-            json_string(SOLVE_STAGE_SCHEMA),
-            SolveStage::ALL.len(),
-            json_string(&self.run.to_hex()),
-            json_string(&self.project_hash.to_hex()),
-            SOLVE_DRIVER_VERSION,
-        );
-        self.ledger.begin()?;
-        let result = (|| -> Result<ContentHash, LedgerError> {
-            let op = self.ledger.begin_op(
-                Some(self.run.as_bytes()),
-                &ir,
-                &FiveExplicits {
-                    seed: &self.seed,
-                    versions: &self.versions_json,
-                    budget: &self.budget_json,
-                    capability: &self.capability_json,
-                },
-                100,
-            )?;
-            let receipt =
-                self.ledger
-                    .put_artifact(RUN_RECEIPT_KIND, receipt_json.as_bytes(), None)?;
-            self.ledger.link(op, &receipt.hash, EdgeRole::Out)?;
-            self.ledger.finish_op(op, OpOutcome::Ok, None, 101)?;
-            Ok(receipt.hash)
-        })();
-        finish_solve_transaction(self.ledger, result)
-    }
-
-    /// Retain a stage refusal as a ledgered error op, mirroring the import
-    /// verb's durable-refusal doctrine.
-    fn record_refusal(
-        &mut self,
-        state: &SolveDriverState,
-        stage: SolveStage,
-        mut refusal: SolveRefusal,
-    ) -> SolveRefusal {
-        refusal.run = Some(self.run.to_hex());
-        let diagnostic = format!(
-            "{{\"schema\":\"frankensim.cli.solve-refusal.v1\",\"run\":{},\"stage\":{},\"code\":{},\"what\":{},\"fix\":{}{}}}",
-            json_string(&self.run.to_hex()),
-            json_string(stage.name()),
-            json_string(refusal.code),
-            json_string(&refusal.what),
-            json_string(&refusal.fix),
-            refusal.dependency.map_or(String::new(), |dependency| {
-                format!(",\"dependency\":{}", json_string(dependency))
-            }),
-        );
-        let ir = solve_stage_ir(stage, self.run, self.project_hash);
-        self.ledger.begin().ok();
-        let recorded = (|| -> Result<i64, LedgerError> {
-            let op = self.ledger.begin_op(
-                Some(self.run.as_bytes()),
-                &ir,
-                &FiveExplicits {
-                    seed: &self.seed,
-                    versions: &self.versions_json,
-                    budget: &self.budget_json,
-                    capability: &self.capability_json,
-                },
-                i64::from(stage.ordinal()) * 2,
-            )?;
-            let artifact =
-                self.ledger
-                    .put_artifact("solve-refusal", diagnostic.as_bytes(), None)?;
-            self.ledger.link(op, &artifact.hash, EdgeRole::Out)?;
-            if stage.ordinal() == 0 && state.completed.is_empty() {
-                let source = self.ledger.put_artifact(
-                    PROJECT_SOURCE_KIND,
-                    self.canonical_source.as_bytes(),
-                    None,
-                )?;
-                self.ledger.link(op, &source.hash, EdgeRole::In)?;
-            }
-            self.ledger.finish_op(
-                op,
-                OpOutcome::Error,
-                Some(&diagnostic),
-                i64::from(stage.ordinal()) * 2 + 1,
-            )?;
-            Ok(op)
-        })();
-        match finish_solve_transaction(self.ledger, recorded) {
-            Ok(op) => refusal.recorded_op = Some(op),
-            Err(ledger_error) => {
-                refusal.what = format!(
-                    "{}; durable refusal recording also failed: {ledger_error}",
-                    refusal.what
-                );
-            }
-        }
-        refusal
-    }
-
-    fn ledger_refusal(&self, stage: SolveStage, error: &LedgerError) -> SolveRefusal {
-        SolveRefusal {
-            code: "cli-solve-ledger",
-            stage: Some(stage.name()),
-            what: format!("ledger transaction failed: {error}"),
-            fix: "repair the ledger or contention failure, verify ledger lint/integrity, \
-                  and retry"
-                .to_string(),
-            dependency: None,
-            run: Some(self.run.to_hex()),
-            recorded_op: None,
-        }
-    }
-}
-
-fn session_refusal(run: SolveRunId, error: &SessionError) -> SolveRefusal {
-    SolveRefusal {
-        code: "cli-solve-session",
-        stage: None,
-        what: format!("the session governor refused: {error:?}"),
-        fix: "the capability token derivation and governor wiring disagree; this is a \
-              driver defect"
-            .to_string(),
-        dependency: None,
-        run: Some(run.to_hex()),
-        recorded_op: None,
-    }
-}
-
-fn envelope_provenance(run: SolveRunId) -> u64 {
-    run.session_u64()
-}
-
-fn push_framed(preimage: &mut Vec<u8>, bytes: &[u8]) {
-    preimage.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    preimage.extend_from_slice(bytes);
 }
 
 fn solve_stage_ir(stage: SolveStage, run: SolveRunId, project_hash: ContentHash) -> String {
-    format!(
-        "{{\"schema\":{},\"stage\":{},\"ordinal\":{},\"run\":{},\"project\":{},\"driver_version\":{}}}",
-        json_string(SOLVE_STAGE_SCHEMA),
-        json_string(stage.name()),
-        stage.ordinal(),
-        json_string(&run.to_hex()),
-        json_string(&project_hash.to_hex()),
-        SOLVE_DRIVER_VERSION,
-    )
+    format_stage_ir(&THERMAL_PIPELINE_SCHEMA, stage, run, project_hash)
 }
 
 fn import_verify_receipt(
@@ -3868,19 +3525,6 @@ fn import_verify_receipt(
     Ok(receipt)
 }
 
-/// One replayable claim-usage receipt retained as its own ledger artifact.
-///
-/// The stage receipt carries semantic identities such as the `fs-matdb`
-/// receipt hash; `artifact` is independently the ledger content address of
-/// the exact retained bytes. `kind` keeps heterogeneous stage side outputs
-/// explicit rather than treating a temperature field as a usage receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RetainedSideArtifact {
-    kind: &'static str,
-    artifact: ContentHash,
-    bytes: Vec<u8>,
-}
-
 /// Canonical finite `f64` spelling, or `None` for a non-finite value.
 ///
 /// The retained-receipt reader requires `value.to_string() == spelling`, so a
@@ -3952,6 +3596,18 @@ fn uncertainty_json(
             format!(
                 "{{\"kind\":\"relative-half-width\",\"fraction\":{fraction},\
                  \"confidence\":{confidence}}}"
+            )
+        }
+        fs_matdb::UncertaintyModel::Range {
+            half_width,
+            relative,
+        } => {
+            let half_width = canonical_f64(half_width).ok_or_else(|| {
+                material_nonfinite(stage, format!("{context} carries a non-finite value"))
+            })?;
+            format!(
+                "{{\"kind\":\"range\",\"half_width\":{half_width},\"relative\":{relative},\
+                 \"confidence\":null}}"
             )
         }
     })
@@ -4249,10 +3905,12 @@ fn flow_network_receipt(
     // absence as its receipt and hands conduction no operating point. Any
     // partial air declaration still refuses below; the stage never infers.
     let airflow_law = cooling.conduction.as_ref().is_some_and(|setup| {
-        setup
-            .boundaries
-            .iter()
-            .any(|row| matches!(row.condition, ThermalBoundaryCondition::AirflowConvection { .. }))
+        setup.boundaries.iter().any(|row| {
+            matches!(
+                row.condition,
+                ThermalBoundaryCondition::AirflowConvection { .. }
+            )
+        })
     });
     if cooling.fans.is_empty()
         && cooling.vents.is_empty()
@@ -4988,7 +4646,28 @@ fn qoi_receipt(
                 "repair the engineering uncertainty budget or requirement units",
             )
         })?;
-    let _voi_recommendations = fs_voi::recommend_unknown_resolutions(&compliance_verdict, &[]);
+    let voi_cost_ctx = crate::voi_settle::RunCostContext::Cooling {
+        base_tets: inputs.mesh.complex().tets.len().max(1),
+        fidelity: spec
+            .solver
+            .as_ref()
+            .map_or_else(|| "auto".to_string(), |s| s.fidelity.clone()),
+        tolerance_rel: spec.solver.as_ref().map_or(1e-6, |s| s.tolerance_rel),
+        file_wall_budget_s: spec
+            .budgets
+            .as_ref()
+            .map_or(60.0, |b| b.solve_time.value),
+        file_memory_bytes: spec
+            .budgets
+            .as_ref()
+            .map_or(64 * 1024 * 1024, |b| b.memory_bytes),
+        is_transient: transient::requested(spec),
+        roundoff_supported: !transient::requested(spec),
+    };
+    let voi_candidates =
+        crate::voi_settle::build_voi_candidates(&compliance_verdict, &voi_cost_ctx, None);
+    let _voi_recommendations =
+        fs_voi::recommend_unknown_resolutions(&compliance_verdict, &voi_candidates);
     let mut terms = Vec::with_capacity(EngineeringUncertaintyKind::ALL.len());
     let mut measured_terms = 0usize;
     let kelvin = |name: &str, value: f64| {
@@ -5019,7 +4698,9 @@ fn qoi_receipt(
                 let (method, factor) = match ladder.status {
                     "observed-order" => ("richardson-gci", LADDER_SAFETY_FACTOR),
                     "transient-space-time" => ("spatial-gci-plus-temporal-order-one", 1.0),
-                    "adaptive-enrichment" => ("adaptive-enrichment-order-one", ADAPTIVE_ORDER_ONE_FACTOR),
+                    "adaptive-enrichment" => {
+                        ("adaptive-enrichment-order-one", ADAPTIVE_ORDER_ONE_FACTOR)
+                    }
                     "converged-exactly" => ("bitwise-agreement", 0.0),
                     _ => ("eca-hoekstra-data-range", LADDER_DATA_RANGE_FACTOR),
                 };
@@ -5119,15 +4800,19 @@ fn qoi_receipt(
         .witness
         .primary_vertex
         .expect("junction maximum has a witness");
-    let radiation_sensitivity = inputs.radiation_sensitivity.as_ref()
-        .map(radiation::RadiationSensitivity::json).transpose()?.unwrap_or_else(|| "null".to_string());
+    let radiation_sensitivity = inputs
+        .radiation_sensitivity
+        .as_ref()
+        .map(radiation::RadiationSensitivity::json)
+        .transpose()?
+        .unwrap_or_else(|| "null".to_string());
     // The receipt states the composition's actual outcome and budget total;
     // both were once hard-coded, which became false as soon as every term was
     // measured.
     let budget_total = match row.uncertainty.total() {
-        BudgetTotal::Bounded { conservative_half_width } => {
-            kelvin("budget conservative half-width", conservative_half_width)?
-        }
+        BudgetTotal::Bounded {
+            conservative_half_width,
+        } => kelvin("budget conservative half-width", conservative_half_width)?,
         _ => json_string("unknown"),
     };
     // The pressure drop is the flow-network stage's certified operating
@@ -5173,7 +4858,11 @@ fn qoi_receipt(
             // An estimate without a numerical bound carries (-inf, inf):
             // stated as no interval, never refused and never invented.
             if numerical.lo.is_finite() && numerical.hi.is_finite() {
-                format!("[{},{}]", finite("lo", numerical.lo)?, finite("hi", numerical.hi)?)
+                format!(
+                    "[{},{}]",
+                    finite("lo", numerical.lo)?,
+                    finite("hi", numerical.hi)?
+                )
             } else {
                 "null".to_string()
             },
@@ -5192,13 +4881,14 @@ fn qoi_receipt(
     };
     if pressure_drop_requested {
         let handoff = air_network("pressure-drop")?;
-        let qoi = fs_airflow::qoi::extract_pressure_drop_qoi(&handoff.operating).map_err(|error| {
-            qoi_error(
-                "cli-solve-qoi-pressure-drop",
-                format!("pressure-drop extraction refused: {error}"),
-                "report the operating-point evidence defect",
-            )
-        })?;
+        let qoi =
+            fs_airflow::qoi::extract_pressure_drop_qoi(&handoff.operating).map_err(|error| {
+                qoi_error(
+                    "cli-solve-qoi-pressure-drop",
+                    format!("pressure-drop extraction refused: {error}"),
+                    "report the operating-point evidence defect",
+                )
+            })?;
         push_row(
             "pressure-drop",
             None,
@@ -5278,16 +4968,24 @@ fn qoi_receipt(
                 "name the declared `(surface ...)` the family is taken over",
             )
         })?;
-        let slots = inputs.surface_slots.get(region).filter(|slots| !slots.is_empty()).ok_or_else(|| {
-            qoi_error(
-                "cli-solve-qoi-surface-region",
-                format!("surface `{region}` has no exterior face on the published mesh"),
-                "select a nonempty exterior patch for the surface's assignment",
-            )
-        })?;
+        let slots = inputs
+            .surface_slots
+            .get(region)
+            .filter(|slots| !slots.is_empty())
+            .ok_or_else(|| {
+                qoi_error(
+                    "cli-solve-qoi-surface-region",
+                    format!("surface `{region}` has no exterior face on the published mesh"),
+                    "select a nonempty exterior patch for the surface's assignment",
+                )
+            })?;
         let surface = fs_airflow::qoi::SurfaceRegion::try_new(region, slots.clone())
             .and_then(|surface| {
-                fs_airflow::qoi::extract_surface_uniformity(&inputs.mesh, &inputs.solution, &surface)
+                fs_airflow::qoi::extract_surface_uniformity(
+                    &inputs.mesh,
+                    &inputs.solution,
+                    &surface,
+                )
             })
             .map_err(|error| {
                 qoi_error(
@@ -5351,8 +5049,11 @@ fn qoi_receipt(
         json_string(&no_claim),
     );
     let mut receipt = receipt;
-    if let Some(time) = spec.cooling.as_ref().and_then(|cooling|
-        cooling.conduction.as_ref()).and_then(|setup| setup.transient.as_ref())
+    if let Some(time) = spec
+        .cooling
+        .as_ref()
+        .and_then(|cooling| cooling.conduction.as_ref())
+        .and_then(|setup| setup.transient.as_ref())
     {
         receipt.pop();
         receipt.push_str(&format!(
@@ -5362,7 +5063,9 @@ fn qoi_receipt(
     }
     if inputs.radiation_sensitivity.is_some() {
         receipt.pop();
-        receipt.push_str(&format!(",\"model_form_sensitivity\":{{\"radiation\":{radiation_sensitivity}}}}}"));
+        receipt.push_str(&format!(
+            ",\"model_form_sensitivity\":{{\"radiation\":{radiation_sensitivity}}}}}"
+        ));
     }
     work.charge(u64::try_from(receipt.len()).map_err(|_| {
         invocation_work_refusal(
@@ -5784,7 +5487,11 @@ fn scaled_conductivity(
     factor: f64,
     region: &str,
 ) -> Result<fs_conduction::ConductivityTable, SolveRefusal> {
-    let knots: Vec<(f64, f64)> = table.knots().iter().map(|&(t, k)| (t, k * factor)).collect();
+    let knots: Vec<(f64, f64)> = table
+        .knots()
+        .iter()
+        .map(|&(t, k)| (t, k * factor))
+        .collect();
     let scaled = if knots.len() > 1 {
         fs_conduction::ConductivityTable::declared_curve(knots)
     } else {
@@ -5816,13 +5523,19 @@ fn offset_mesh(
         .geometry
         .iter()
         .flatten()
-        .filter_map(|artifact| artifact.surface_offset.as_ref().map(|o| (artifact.role.as_str(), o.offset_m)))
+        .filter_map(|artifact| {
+            artifact
+                .surface_offset
+                .as_ref()
+                .map(|o| (artifact.role.as_str(), o.offset_m))
+        })
         .collect();
     let mut region_offset: BTreeMap<u32, f64> = BTreeMap::new();
     for assignment in spec.assignments.iter().flatten() {
-        if let (Some(&offset), Some(&region)) =
-            (offsets.get(assignment.artifact.as_str()), region_ids.get(&assignment.target))
-        {
+        if let (Some(&offset), Some(&region)) = (
+            offsets.get(assignment.artifact.as_str()),
+            region_ids.get(&assignment.target),
+        ) {
             let entry = region_offset.entry(region).or_insert(offset);
             *entry = entry.max(offset);
         }
@@ -5831,7 +5544,9 @@ fn offset_mesh(
     let mut normal = vec![[0.0f64; 3]; positions.len()];
     let mut offset = vec![0.0f64; positions.len()];
     for face in mesh.boundary() {
-        let Some(&d) = region_offset.get(&labels[face.element]) else { continue };
+        let Some(&d) = region_offset.get(&labels[face.element]) else {
+            continue;
+        };
         for &vertex in &face.vertices {
             let v = vertex as usize;
             for c in 0..3 {
@@ -5855,15 +5570,25 @@ fn offset_mesh(
     let tets = mesh.complex().tets.clone();
     let volume = |x: &[[f64; 3]], t: &[u32; 4]| {
         let [a, b, c, d] = t.map(|v| x[v as usize]);
-        let (u, v, w) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]), [0, 1, 2].map(|k| d[k] - a[k]));
-        u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0])
+        let (u, v, w) = (
+            [0, 1, 2].map(|k| b[k] - a[k]),
+            [0, 1, 2].map(|k| c[k] - a[k]),
+            [0, 1, 2].map(|k| d[k] - a[k]),
+        );
+        u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0])
+            + u[2] * (v[0] * w[1] - v[1] * w[0])
     };
     for (index, tet) in tets.iter().enumerate() {
         let (before, after) = (volume(positions, tet), volume(&moved, tet));
-        if !(after.is_finite() && after.signum() == before.signum() && after.abs() >= 0.1 * before.abs()) {
+        if !(after.is_finite()
+            && after.signum() == before.signum()
+            && after.abs() >= 0.1 * before.abs())
+        {
             return Err(conduction_error(
                 "cli-solve-geometry-offset-inverts",
-                format!("the declared surface offset collapses tet {index} below a tenth of its volume"),
+                format!(
+                    "the declared surface offset collapses tet {index} below a tenth of its volume"
+                ),
                 "declare a smaller surface offset, or refine the mesh near thin features",
             ));
         }
@@ -6015,7 +5740,10 @@ fn surface_heat(spec: &ProjectSpec) -> Result<SurfaceHeat, SolveRefusal> {
         if !(delivered.is_finite() && delivered >= 0.0) {
             return Err(conduction_error(
                 "cli-solve-conduction-power",
-                format!("surface power for `{}` evaluates to {delivered} W", row.region),
+                format!(
+                    "surface power for `{}` evaluates to {delivered} W",
+                    row.region
+                ),
                 "declare finite non-negative watts and duty in 0..=1",
             ));
         }
@@ -6099,11 +5827,10 @@ fn conduction_boundary(
             .collect()
     };
     let mut claimed = BTreeSet::new();
-    for name in surface_heat
-        .names
-        .iter()
-        .filter(|name| surface_heat.watts.contains_key(*name) || setup.boundaries.iter().any(|row| &row.target == *name))
-    {
+    for name in surface_heat.names.iter().filter(|name| {
+        surface_heat.watts.contains_key(*name)
+            || setup.boundaries.iter().any(|row| &row.target == *name)
+    }) {
         claimed.extend(parents_of(name)?);
     }
     for (name, _) in &surface_heat.watts {
@@ -6244,7 +5971,9 @@ fn conduction_boundary(
             .filter(|(_, face)| {
                 let key = coordinate_face_key(mesh.positions(), face.vertices);
                 !interface_faces.contains(&key)
-                    && parent_by_boundary.get(&key).is_some_and(|parent| parents.contains(parent))
+                    && parent_by_boundary
+                        .get(&key)
+                        .is_some_and(|parent| parents.contains(parent))
             })
             .map(|(slot, _)| slot)
             .collect::<Vec<_>>();
@@ -6255,16 +5984,23 @@ fn conduction_boundary(
         let in_surface = |face: &fs_conduction::BoundaryFace| {
             let key = coordinate_face_key(mesh.positions(), face.vertices);
             !interface_faces.contains(&key)
-                && parent_by_boundary.get(&key).is_some_and(|parent| parents.contains(parent))
+                && parent_by_boundary
+                    .get(&key)
+                    .is_some_and(|parent| parents.contains(parent))
         };
-        let area_m2: f64 = mesh.boundary().iter().enumerate()
+        let area_m2: f64 = mesh
+            .boundary()
+            .iter()
+            .enumerate()
             .filter(|(_, face)| in_surface(face))
             .map(|(slot, _)| physical_mesh.boundary()[slot].area)
             .sum();
         if !(area_m2.is_finite() && area_m2 > 0.0) {
             return Err(conduction_error(
                 "cli-solve-conduction-boundary-empty",
-                format!("powered surface `{name}` selects no exterior face after volumetricization"),
+                format!(
+                    "powered surface `{name}` selects no exterior face after volumetricization"
+                ),
                 "select a nonempty exterior patch of a declared region",
             ));
         }
@@ -6279,13 +6015,15 @@ fn conduction_boundary(
                 "declare finite surface watts",
             )
         })?;
-        builder = builder.region(name, |face| in_surface(face), condition).map_err(|error| {
-            conduction_error(
-                "cli-solve-conduction-boundary",
-                format!("thermal boundary partition refused: {error}"),
-                "make declared thermal face sets non-overlapping and physically admissible",
-            )
-        })?;
+        builder = builder
+            .region(name, |face| in_surface(face), condition)
+            .map_err(|error| {
+                conduction_error(
+                    "cli-solve-conduction-boundary",
+                    format!("thermal boundary partition refused: {error}"),
+                    "make declared thermal face sets non-overlapping and physically admissible",
+                )
+            })?;
     }
     if setup.adiabatic_remainder {
         builder = builder.adiabatic_remainder();
@@ -6457,11 +6195,12 @@ fn lower_thermal_interface_surfaces(
         // Binding already proves continuous support by this same claim.
         // Equal endpoints alone do not prove a piecewise-linear law constant.
         let interior_varies = match &claim.value {
-            fs_matdb::PropertyValue::Curve { abscissa, knots, .. }
-                if abscissa == &requirements.temperature_axis => knots.iter().any(|(t, value)| {
-                    (binding.range_lo..=binding.range_hi).contains(t)
-                        && value.to_bits() != property.value_lo.to_bits()
-                }),
+            fs_matdb::PropertyValue::Curve {
+                abscissa, knots, ..
+            } if abscissa == &requirements.temperature_axis => knots.iter().any(|(t, value)| {
+                (binding.range_lo..=binding.range_hi).contains(t)
+                    && value.to_bits() != property.value_lo.to_bits()
+            }),
             // A manufactured-state curve is evaluated at one fixed state.
             // Pressure/thickness knots are not temperatures, even if their
             // numerical coordinates happen to lie in the temperature range.
@@ -6477,21 +6216,32 @@ fn lower_thermal_interface_surfaces(
                 "use a constant-within-validity contact claim until temperature-dependent contact is coupled into the nonlinear solve",
             ));
         }
-        let declared = spec.interface_cards.as_deref().unwrap_or(&[]).iter()
+        let declared = spec
+            .interface_cards
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
             .find(|row| row.interface == name)
-            .ok_or_else(|| conduction_error(
-                "cli-solve-conduction-interface-card",
-                format!("resolved interface `{name}` has no original manufactured state"),
-                "preserve the original interface binding through thermal lowering",
-            ))?;
+            .ok_or_else(|| {
+                conduction_error(
+                    "cli-solve-conduction-interface-card",
+                    format!("resolved interface `{name}` has no original manufactured state"),
+                    "preserve the original interface binding through thermal lowering",
+                )
+            })?;
         let point = fs_project::interface_state::query_point(
-            &declared.state, &requirements.temperature_axis, binding.range_lo,
+            &declared.state,
+            &requirements.temperature_axis,
+            binding.range_lo,
             fs_project::interface_state::StatePoint::Nominal,
-        ).map_err(|error| conduction_error(
-            "cli-solve-conduction-interface-card",
-            format!("interface `{name}` query point refused: {}", error.detail),
-            "repair the admitted temperature range or manufactured joint state",
-        ))?;
+        )
+        .map_err(|error| {
+            conduction_error(
+                "cli-solve-conduction-interface-card",
+                format!("interface `{name}` query point refused: {}", error.detail),
+                "repair the admitted temperature range or manufactured joint state",
+            )
+        })?;
         let resistance = match binding.pinned_claim.as_deref() {
             Some(pin) => fs_conduction::InterfaceResistance::from_card_pinned(
                 name,
@@ -6559,12 +6309,14 @@ fn bind_thermal_interfaces(
 /// complex a fresh call would build; a requested cancellation is still
 /// honoured before the cached complex is returned.
 fn volumetricize_memo(
+    ledger: &Ledger,
+    run: SolveRunId,
     positions: Vec<[f64; 3]>,
     regions: Vec<fs_mesh::RegionSpec>,
     policy: fs_mesh::VolumetricPolicy,
     cx: &fs_exec::Cx<'_>,
 ) -> Result<fs_mesh::AuditedLabeledTetComplex, fs_mesh::VolumetricError> {
-    type Memo = Option<(ContentHash, fs_mesh::AuditedLabeledTetComplex)>;
+    type Memo = Option<(SolveRunId, ContentHash, fs_mesh::AuditedLabeledTetComplex)>;
     thread_local! {
         static MEMO: std::cell::RefCell<Memo> = const { std::cell::RefCell::new(None) };
     }
@@ -6572,16 +6324,18 @@ fn volumetricize_memo(
     let hit = MEMO.with(|memo| {
         memo.borrow()
             .as_ref()
-            .filter(|(cached, _)| *cached == key)
-            .map(|(_, audited)| audited.clone())
+            .filter(|(cached_run, cached_key, _)| *cached_run == run && *cached_key == key)
+            .map(|(_, _, audited)| audited.clone())
     });
     if let Some(audited) = hit {
         cx.checkpoint()
             .map_err(|_| fs_mesh::VolumetricError::Mesh(fs_mesh::MeshError::Cancelled))?;
         return Ok(audited);
     }
-    let audited = fs_mesh::volumetricize(fs_mesh::UnverifiedPlc::new(positions, regions), policy, cx)?;
-    MEMO.with(|memo| *memo.borrow_mut() = Some((key, audited.clone())));
+    let audited = recompute_cache::volumetricize_with_ledger_cache(
+        ledger, run, key, positions, regions, policy, cx,
+    )?;
+    MEMO.with(|memo| *memo.borrow_mut() = Some((run, key, audited.clone())));
     Ok(audited)
 }
 
@@ -6601,16 +6355,23 @@ fn conduction_solve_receipt(
 ) -> Result<ConductionStageProduct, SolveRefusal> {
     transient::admit(spec)?;
     let transient_requested = transient::requested(spec);
-    let mixed_requested = spec.cooling.as_ref().and_then(|c| c.conduction.as_ref())
+    let mixed_requested = spec
+        .cooling
+        .as_ref()
+        .and_then(|c| c.conduction.as_ref())
         .is_some_and(natural::has_mixed_boundaries);
     // Output intent is admitted before geometry/numerical work. Propagation
     // vertices must not masquerade as the nominal report or repeat its adjoint.
     let adjoint_requested = nominal_adjoint::requested(spec)?
-        && flow_override.is_none() && htc_scale == 1.0
-        && conductivity_side == 0.0 && geometry_side == 0.0;
+        && flow_override.is_none()
+        && htc_scale == 1.0
+        && conductivity_side == 0.0
+        && geometry_side == 0.0;
     let mean_bound_requested = mean_bound::requested(spec)?
-        && flow_override.is_none() && htc_scale == 1.0
-        && conductivity_side == 0.0 && geometry_side == 0.0;
+        && flow_override.is_none()
+        && htc_scale == 1.0
+        && conductivity_side == 0.0
+        && geometry_side == 0.0;
     let temperature_contact = contact::prepare(spec, cards)?.map(std::sync::Arc::new);
     if temperature_contact.is_some() {
         contact::admit(spec, adjoint_requested, mean_bound_requested)?;
@@ -6619,35 +6380,44 @@ fn conduction_solve_receipt(
     // retains the last completed pipeline prefix. Successful receipts replay
     // numerically without making their identity depend on replay machine speed.
     let deadline = (!resume
-        && (transient_requested || mixed_requested || temperature_contact.is_some() || spec
-            .solver
-            .as_ref()
-            .is_some_and(|solver| solver.fidelity == SOLVER_FIDELITY_ADAPTIVE)))
+        && (transient_requested
+            || mixed_requested
+            || temperature_contact.is_some()
+            || spec
+                .solver
+                .as_ref()
+                .is_some_and(|solver| solver.fidelity == SOLVER_FIDELITY_ADAPTIVE)))
     .then(|| (std::time::Instant::now(), available_wall_s));
-    let check_deadline = || if transient_requested {
-        transient::check_deadline(deadline)
-    } else if mixed_requested {
-        if deadline.is_some_and(|(started, available_s)|
-            started.elapsed().as_secs_f64() >= available_s)
-        {
-            Err(conduction_error(
-                "cli-solve-conduction-mixed-wall-budget",
-                "mixed steady convection exhausted the remaining solve-time budget between solid responses",
-                "increase budgets.solve-time and rerun; the accepted pipeline prefix remains retained",
-            ))
-        } else { Ok(()) }
-    } else if temperature_contact.is_some() {
-        if deadline.is_some_and(|(started, available_s)|
-            started.elapsed().as_secs_f64() >= available_s)
-        {
-            Err(conduction_error(
-                "cli-solve-conduction-contact-wall-budget",
-                "temperature-varying contact exhausted the remaining solve-time budget",
-                "increase budgets.solve-time and rerun; the accepted pipeline prefix remains retained",
-            ))
-        } else { Ok(()) }
-    } else {
-        adaptive_deadline(deadline)
+    let check_deadline = || {
+        if transient_requested {
+            transient::check_deadline(deadline)
+        } else if mixed_requested {
+            if deadline.is_some_and(|(started, available_s)| {
+                started.elapsed().as_secs_f64() >= available_s
+            }) {
+                Err(conduction_error(
+                    "cli-solve-conduction-mixed-wall-budget",
+                    "mixed steady convection exhausted the remaining solve-time budget between solid responses",
+                    "increase budgets.solve-time and rerun; the accepted pipeline prefix remains retained",
+                ))
+            } else {
+                Ok(())
+            }
+        } else if temperature_contact.is_some() {
+            if deadline.is_some_and(|(started, available_s)| {
+                started.elapsed().as_secs_f64() >= available_s
+            }) {
+                Err(conduction_error(
+                    "cli-solve-conduction-contact-wall-budget",
+                    "temperature-varying contact exhausted the remaining solve-time budget",
+                    "increase budgets.solve-time and rerun; the accepted pipeline prefix remains retained",
+                ))
+            } else {
+                Ok(())
+            }
+        } else {
+            adaptive_deadline(deadline)
+        }
     };
     let stage = SolveStage::Conduction;
     let cancelled = || {
@@ -6799,7 +6569,7 @@ fn conduction_solve_receipt(
             max_tets,
             refinement,
         };
-        let audited = volumetricize_memo(positions, regions.clone(), policy, &cx)
+        let audited = volumetricize_memo(ledger, run, positions, regions.clone(), policy, &cx)
         .map_err(|error| match error {
             fs_mesh::VolumetricError::Mesh(fs_mesh::MeshError::Cancelled) => cancelled(),
             other => conduction_error(
@@ -7446,12 +7216,25 @@ fn conduction_solve_receipt(
         check_deadline()?;
         Ok((audited, solved, region_ids, rungs, estimate, space_time, adaptive_fragment, adaptive_discretization, roundoff, nominal_adjoint_fragment, mean_bound_fragment))
     })?;
-    let (audited, solved, region_ids, ladder_rungs, ladder_estimate, space_time, adaptive_fragment, adaptive_discretization, roundoff, nominal_adjoint_fragment, mean_bound_fragment) =
-        result;
-    let nominal_adjoint_fragment = nominal_adjoint_fragment.map_or_else(String::new,
-        |receipt| format!(",\"nominal_adjoint\":{receipt}"));
-    let mean_bound_fragment = mean_bound_fragment.map_or_else(String::new,
-        |receipt| format!(",\"volume_mean_bound\":{receipt}"));
+    let (
+        audited,
+        solved,
+        region_ids,
+        ladder_rungs,
+        ladder_estimate,
+        space_time,
+        adaptive_fragment,
+        adaptive_discretization,
+        roundoff,
+        nominal_adjoint_fragment,
+        mean_bound_fragment,
+    ) = result;
+    let nominal_adjoint_fragment = nominal_adjoint_fragment.map_or_else(String::new, |receipt| {
+        format!(",\"nominal_adjoint\":{receipt}")
+    });
+    let mean_bound_fragment = mean_bound_fragment.map_or_else(String::new, |receipt| {
+        format!(",\"volume_mean_bound\":{receipt}")
+    });
     let RungSolved {
         census,
         mesh,
@@ -7504,7 +7287,12 @@ fn conduction_solve_receipt(
             grid.add_point(x, y, z);
         }
         for tet in &mesh.complex().tets {
-            grid.add_tetra(tet[0] as usize, tet[1] as usize, tet[2] as usize, tet[3] as usize);
+            grid.add_tetra(
+                tet[0] as usize,
+                tet[1] as usize,
+                tet[2] as usize,
+                tet[3] as usize,
+            );
         }
         grid.add_array(
             fs_viz::vtu::DataArray::new_point_scalar("temperature", solution.temperature.clone())
@@ -7625,28 +7413,41 @@ fn conduction_solve_receipt(
     let discretization = if transient_requested {
         space_time_discretization
     } else {
-        ladder_estimate.half_width_k.map(|half_width_k| LadderDiscretization {
-            half_width_k,
-            status: ladder_estimate.status,
-            order: ladder_estimate.order,
-            rungs: ladder_estimate.rungs,
-        }).or(adaptive_discretization)
+        ladder_estimate
+            .half_width_k
+            .map(|half_width_k| LadderDiscretization {
+                half_width_k,
+                status: ladder_estimate.status,
+                order: ladder_estimate.order,
+                rungs: ladder_estimate.rungs,
+            })
+            .or(adaptive_discretization)
     };
     // For a transient field the net input is physical heat storage. Numerical
     // closure additionally subtracts the independently checked final ΔU/dt.
-    let (energy_closure_w, energy_relative_closure, storage_fragment) =
-        match transient_energy_w {
-            Some((storage_w, residual_w)) => {
-                let scale_w = report.energy.scale_w.max(storage_w.abs());
-                (-residual_w, residual_w.abs() / scale_w,
-                    format!(",\"storage_w\":{}", finite("energy.storage_w", storage_w)?))
-            }
-            None => (report.energy.closure_w, report.energy.relative_closure(), String::new()),
-        };
-    let transient_json = transient_fragment.as_ref().map_or_else(String::new,
-        |fragment| format!(",\"transient\":{fragment}"));
-    let contact_json = temperature_contact_fragment.as_ref().map_or_else(String::new,
-        |fragment| format!(",\"temperature_contact\":{fragment}"));
+    let (energy_closure_w, energy_relative_closure, storage_fragment) = match transient_energy_w {
+        Some((storage_w, residual_w)) => {
+            let scale_w = report.energy.scale_w.max(storage_w.abs());
+            (
+                -residual_w,
+                residual_w.abs() / scale_w,
+                format!(",\"storage_w\":{}", finite("energy.storage_w", storage_w)?),
+            )
+        }
+        None => (
+            report.energy.closure_w,
+            report.energy.relative_closure(),
+            String::new(),
+        ),
+    };
+    let transient_json = transient_fragment
+        .as_ref()
+        .map_or_else(String::new, |fragment| format!(",\"transient\":{fragment}"));
+    let contact_json = temperature_contact_fragment
+        .as_ref()
+        .map_or_else(String::new, |fragment| {
+            format!(",\"temperature_contact\":{fragment}")
+        });
     let receipt = format!(
         "{{\"schema\":{},\"run\":{},\"stage\":\"conduction\",\
          \"mesh\":{{\"vertices\":{},\"elements\":{},\"boundary_faces\":{},\
@@ -7717,10 +7518,16 @@ fn conduction_solve_receipt(
         ),
         json_string(if transient_requested {
             "retained-promoted-mesh-plus-declared-region-seeds-plus-audited-labeled-volume-plus-matdb-backed-transient-conduction-and-declared-storage"
-        } else { CONDUCTION_AUTHORITY }),
-        json_string(if transient_requested { transient::no_claim(spec) }
-            else if temperature_contact_fragment.is_some() { contact::NO_CLAIM }
-            else { CONDUCTION_NO_CLAIM }),
+        } else {
+            CONDUCTION_AUTHORITY
+        }),
+        json_string(if transient_requested {
+            transient::no_claim(spec)
+        } else if temperature_contact_fragment.is_some() {
+            contact::NO_CLAIM
+        } else {
+            CONDUCTION_NO_CLAIM
+        }),
     );
     let charge = solution_bytes
         .len()
@@ -7790,9 +7597,15 @@ fn roundoff_term(
     region_ids: &BTreeMap<String, u32>,
     work: EvidenceWork<'_>,
 ) -> Result<PropagatedTerm, SolveRefusal> {
-    let unmeasured = |reason: &str| Ok(PropagatedTerm::Unmeasured { reason: reason.to_string() });
+    let unmeasured = |reason: &str| {
+        Ok(PropagatedTerm::Unmeasured {
+            reason: reason.to_string(),
+        })
+    };
     if solved.natural_fragment.is_some() {
-        return unmeasured("natural-convection roundoff requires the complete coefficient-feedback response; a frozen solid operator is not that bound");
+        return unmeasured(
+            "natural-convection roundoff requires the complete coefficient-feedback response; a frozen solid operator is not that bound",
+        );
     }
     let Some(data) = &solved.adjoint_data else {
         return unmeasured("the published rung retained no final-state operator");
@@ -7815,7 +7628,10 @@ fn roundoff_term(
         )
     })?;
     let temperature = &solved.solution.temperature;
-    let Some(&vertex) = vertices.iter().max_by(|&&a, &&b| temperature[a].total_cmp(&temperature[b])) else {
+    let Some(&vertex) = vertices
+        .iter()
+        .max_by(|&&a, &&b| temperature[a].total_cmp(&temperature[b]))
+    else {
         return unmeasured("the temperature-maximum region has no vertices");
     };
     let problem = fs_conduction::ConductionProblem {
@@ -7826,7 +7642,12 @@ fn roundoff_term(
         source: &data.source,
     };
     match fs_conduction::roundoff::nodal_roundoff_bound(
-        cx, problem, data.interfaces.as_ref(), temperature, vertex, data.linear,
+        cx,
+        problem,
+        data.interfaces.as_ref(),
+        temperature,
+        vertex,
+        data.linear,
     ) {
         Ok(bound) => Ok(PropagatedTerm::Measured {
             half_width_k: bound.half_width_k,
@@ -7842,7 +7663,9 @@ fn roundoff_term(
             "the roundoff adjoint was cancelled",
             "rerun the solve",
         )),
-        Err(error) => Ok(PropagatedTerm::Unmeasured { reason: format!("roundoff bound refused: {error}") }),
+        Err(error) => Ok(PropagatedTerm::Unmeasured {
+            reason: format!("roundoff bound refused: {error}"),
+        }),
     }
 }
 
@@ -7875,10 +7698,20 @@ struct InputPropagation {
 
 #[derive(Debug, Clone)]
 enum PropagatedTerm {
-    Measured { half_width_k: f64, method: &'static str, detail: String, vertices: Vec<(String, f64)> },
-    Unmeasured { reason: String },
+    Measured {
+        half_width_k: f64,
+        method: &'static str,
+        detail: String,
+        vertices: Vec<(String, f64)>,
+    },
+    Unmeasured {
+        reason: String,
+    },
     /// A bounded budget explanation with full diagnostics in the conduction receipt.
-    UnmeasuredWithDetail { reason: String, detail: String },
+    UnmeasuredWithDetail {
+        reason: String,
+        detail: String,
+    },
 }
 
 impl PropagatedTerm {
@@ -7900,11 +7733,20 @@ impl PropagatedTerm {
             })
         };
         Ok(match self {
-            Self::Measured { half_width_k, method, detail, vertices } => {
+            Self::Measured {
+                half_width_k,
+                method,
+                detail,
+                vertices,
+            } => {
                 let rows = vertices
                     .iter()
                     .map(|(label, value)| {
-                        Ok(format!("{{\"vertex\":{},\"t_max_k\":{}}}", json_string(label), number(label, *value)?))
+                        Ok(format!(
+                            "{{\"vertex\":{},\"t_max_k\":{}}}",
+                            json_string(label),
+                            number(label, *value)?
+                        ))
                     })
                     .collect::<Result<Vec<_>, SolveRefusal>>()?
                     .join(",");
@@ -7917,11 +7759,17 @@ impl PropagatedTerm {
                 )
             }
             Self::Unmeasured { reason } => {
-                format!("{{\"state\":\"no-data\",\"reason\":{}}}", json_string(reason))
+                format!(
+                    "{{\"state\":\"no-data\",\"reason\":{}}}",
+                    json_string(reason)
+                )
             }
             Self::UnmeasuredWithDetail { reason, detail } => {
-                format!("{{\"state\":\"no-data\",\"reason\":{},\"detail\":{}}}",
-                    json_string(reason), json_string(detail))
+                format!(
+                    "{{\"state\":\"no-data\",\"reason\":{},\"detail\":{}}}",
+                    json_string(reason),
+                    json_string(detail)
+                )
             }
         })
     }
@@ -7981,9 +7829,18 @@ fn propagation_term_receipts(
     let mut terms: Vec<(EngineeringUncertaintyKind, &PropagatedTerm)> = Vec::new();
     if let Some(propagation) = propagation {
         terms.extend([
-            (EngineeringUncertaintyKind::BoundaryConditions, &propagation.boundary),
-            (EngineeringUncertaintyKind::ModelForm, &propagation.model_form),
-            (EngineeringUncertaintyKind::Parameters, &propagation.parameters),
+            (
+                EngineeringUncertaintyKind::BoundaryConditions,
+                &propagation.boundary,
+            ),
+            (
+                EngineeringUncertaintyKind::ModelForm,
+                &propagation.model_form,
+            ),
+            (
+                EngineeringUncertaintyKind::Parameters,
+                &propagation.parameters,
+            ),
             (EngineeringUncertaintyKind::Geometry, &propagation.geometry),
         ]);
     }
@@ -7996,7 +7853,12 @@ fn propagation_term_receipts(
     for (kind, term) in terms {
         receipts.push(
             match term {
-                PropagatedTerm::Measured { half_width_k, method, detail, vertices } => {
+                PropagatedTerm::Measured {
+                    half_width_k,
+                    method,
+                    detail,
+                    vertices,
+                } => {
                     // The re-solved region maxima travel with the derivation, so a
                     // reader can see each bound's direction, not only the width.
                     let solved = vertices
@@ -8004,13 +7866,23 @@ fn propagation_term_receipts(
                         .map(|(label, value)| format!("{label} = {value} K"))
                         .collect::<Vec<_>>()
                         .join("; ");
-                    let solved = if solved.is_empty() { String::new() } else { format!("; re-solved maxima: {solved}") };
-                    QoiTermReceipt::interval(kind, *half_width_k, cite(&format!("{method}: {detail}{solved}")))
+                    let solved = if solved.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; re-solved maxima: {solved}")
+                    };
+                    QoiTermReceipt::interval(
+                        kind,
+                        *half_width_k,
+                        cite(&format!("{method}: {detail}{solved}")),
+                    )
                 }
                 PropagatedTerm::Unmeasured { reason }
-                | PropagatedTerm::UnmeasuredWithDetail { reason, .. } => {
-                    QoiTermReceipt::gap(kind, reason.clone(), cite("declared-input propagation gap"))
-                }
+                | PropagatedTerm::UnmeasuredWithDetail { reason, .. } => QoiTermReceipt::gap(
+                    kind,
+                    reason.clone(),
+                    cite("declared-input propagation gap"),
+                ),
             }
             .map_err(refused)?,
         );
@@ -8022,9 +7894,9 @@ fn propagation_term_receipts(
 /// declares one (the QoI stage enforces the singleton; absence skips).
 fn temperature_maximum_region(spec: &ProjectSpec) -> Option<&str> {
     let requirements = spec.requirements.as_deref()?;
-    let mut matched = requirements
-        .iter()
-        .filter(|requirement| QoiSemanticId::parse(&requirement.qoi) == Some(QoiSemanticId::JunctionMaximum));
+    let mut matched = requirements.iter().filter(|requirement| {
+        QoiSemanticId::parse(&requirement.qoi) == Some(QoiSemanticId::JunctionMaximum)
+    });
     let first = matched.next()?;
     matched.next().is_none().then_some(first.region.as_str())
 }
@@ -8055,7 +7927,9 @@ fn region_maximum(
     Ok(vertices
         .iter()
         .map(|&vertex| inputs.solution.temperature[vertex])
-        .fold(None, |best: Option<f64>, value| Some(best.map_or(value, |best| best.max(value)))))
+        .fold(None, |best: Option<f64>, value| {
+            Some(best.map_or(value, |best| best.max(value)))
+        }))
 }
 
 /// A copy of the project that solves once on the base mesh: vertex runs
@@ -8064,7 +7938,8 @@ fn region_maximum(
 fn base_fidelity(spec: &ProjectSpec) -> ProjectSpec {
     let mut base = spec.clone();
     if let Some(solver) = base.solver.as_mut()
-        && (solver.fidelity == SOLVER_FIDELITY_LADDER || solver.fidelity == SOLVER_FIDELITY_ADAPTIVE)
+        && (solver.fidelity == SOLVER_FIDELITY_LADDER
+            || solver.fidelity == SOLVER_FIDELITY_ADAPTIVE)
     {
         solver.fidelity = "auto".to_string();
     }
@@ -8081,7 +7956,11 @@ fn with_inlet_temperature(spec: &ProjectSpec, temperature_k: f64) -> ProjectSpec
 /// Scale every declared fan-curve pressure by `factor`.
 fn with_fan_pressure_scale(spec: &ProjectSpec, factor: f64) -> ProjectSpec {
     let mut perturbed = spec.clone();
-    if let Some(system) = perturbed.cooling.as_mut().and_then(|cooling| cooling.fan_system.as_mut()) {
+    if let Some(system) = perturbed
+        .cooling
+        .as_mut()
+        .and_then(|cooling| cooling.fan_system.as_mut())
+    {
         for bank in &mut system.banks {
             for point in &mut bank.curve.points {
                 point.static_pressure.value *= factor;
@@ -8100,7 +7979,9 @@ fn fan_pressure_tolerance(spec: &ProjectSpec) -> f64 {
             system
                 .banks
                 .iter()
-                .filter(|bank| bank.curve.tolerance_basis != fs_project::spec::FanToleranceBasis::Analytic)
+                .filter(|bank| {
+                    bank.curve.tolerance_basis != fs_project::spec::FanToleranceBasis::Analytic
+                })
                 .map(|bank| bank.curve.pressure_tolerance_rel)
                 .fold(0.0, f64::max)
         })
@@ -8127,20 +8008,37 @@ fn propagate_declared_inputs(
     // Their diagnostic receipts are discarded, so a requested nominal bound
     // or adjoint must neither consume extra work nor reject an input vertex.
     if let Some(outputs) = &mut base.outputs {
-        outputs.retain(|output| !matches!(output.name.as_str(),
-            "temperature-volume-mean-bound"
-                | "temperature-max-adjoint"
-                | "temperature-max-contact-adjoint"
-                | "temperature-max-boundary-adjoint"
-                | "temperature-max-contact-boundary-adjoint"
-                | "temperature-volume-mean-adjoint"
-        ));
+        outputs.retain(|output| {
+            !matches!(
+                output.name.as_str(),
+                "temperature-volume-mean-bound"
+                    | "temperature-max-adjoint"
+                    | "temperature-max-contact-adjoint"
+                    | "temperature-max-boundary-adjoint"
+                    | "temperature-max-contact-boundary-adjoint"
+                    | "temperature-volume-mean-adjoint"
+            )
+        });
     }
-    let solve = |project: &ProjectSpec, htc_scale: f64, conductivity_side: f64, geometry_side: f64| -> Result<Option<f64>, SolveRefusal> {
+    let solve = |project: &ProjectSpec,
+                 htc_scale: f64,
+                 conductivity_side: f64,
+                 geometry_side: f64|
+     -> Result<Option<f64>, SolveRefusal> {
         let (_, handoff) = flow_network_receipt(project, run, work, resume)?;
         let product = conduction_solve_receipt(
-            ledger, project, cards, context, run, work, resume, available_wall_s,
-            handoff.as_ref(), htc_scale, conductivity_side, geometry_side,
+            ledger,
+            project,
+            cards,
+            context,
+            run,
+            work,
+            resume,
+            available_wall_s,
+            handoff.as_ref(),
+            htc_scale,
+            conductivity_side,
+            geometry_side,
         )?;
         region_maximum(&product.qoi_inputs, region, work)
     };
@@ -8148,22 +8046,44 @@ fn propagate_declared_inputs(
         return Ok(None);
     };
     let deviation = |values: &[(String, f64)]| {
-        values.iter().map(|(_, value)| (value - nominal).abs()).fold(0.0, f64::max)
+        values
+            .iter()
+            .map(|(_, value)| (value - nominal).abs())
+            .fold(0.0, f64::max)
     };
     // A refused vertex (for example a fan curve that no longer reaches an
     // operating point) leaves its term NO-DATA with the refusal as reason.
-    let vertex_at = |label: String, project: &ProjectSpec, htc_scale: f64, conductivity_side: f64, geometry_side: f64| -> Result<Result<(String, f64), String>, SolveRefusal> {
+    let vertex_at = |label: String,
+                     project: &ProjectSpec,
+                     htc_scale: f64,
+                     conductivity_side: f64,
+                     geometry_side: f64|
+     -> Result<Result<(String, f64), String>, SolveRefusal> {
         match solve(project, htc_scale, conductivity_side, geometry_side) {
             Ok(Some(value)) => Ok(Ok((label, value))),
             Ok(None) => Ok(Err(format!("vertex `{label}` produced no region maximum"))),
-            Err(error) if matches!(error.code, "cli-solve-cancelled" | "cli-solve-work-envelope") => Err(error),
-            Err(error) => Ok(Err(format!("vertex `{label}` refused: {} ({})", error.what, error.code))),
+            Err(error)
+                if matches!(
+                    error.code,
+                    "cli-solve-cancelled" | "cli-solve-work-envelope"
+                ) =>
+            {
+                Err(error)
+            }
+            Err(error) => Ok(Err(format!(
+                "vertex `{label}` refused: {} ({})",
+                error.what, error.code
+            ))),
         }
     };
-    let vertex_with = |label: String, project: &ProjectSpec, htc_scale: f64, conductivity_side: f64| {
-        vertex_at(label, project, htc_scale, conductivity_side, 0.0)
-    };
-    let vertex = |label: String, project: &ProjectSpec, htc_scale: f64| -> Result<Result<(String, f64), String>, SolveRefusal> {
+    let vertex_with =
+        |label: String, project: &ProjectSpec, htc_scale: f64, conductivity_side: f64| {
+            vertex_at(label, project, htc_scale, conductivity_side, 0.0)
+        };
+    let vertex = |label: String,
+                  project: &ProjectSpec,
+                  htc_scale: f64|
+     -> Result<Result<(String, f64), String>, SolveRefusal> {
         vertex_at(label, project, htc_scale, 0.0, 0.0)
     };
 
@@ -8171,15 +8091,24 @@ fn propagate_declared_inputs(
     // the declared ambient envelope, crossed with the fan-curve tolerance.
     let (lo, hi) = (envelope.ambient_lo.value, envelope.ambient_hi.value);
     let tolerance = fan_pressure_tolerance(spec);
-    let fan_factors: Vec<f64> = if tolerance > 0.0 { vec![1.0 - tolerance, 1.0 + tolerance] } else { vec![1.0] };
+    let fan_factors: Vec<f64> = if tolerance > 0.0 {
+        vec![1.0 - tolerance, 1.0 + tolerance]
+    } else {
+        vec![1.0]
+    };
     let mut boundary_values = Vec::new();
     // (inlet temperature, fan factor, region maximum) per boundary vertex.
     let mut boundary_points: Vec<(f64, f64, f64)> = Vec::new();
     let mut boundary_refusal = None;
     for temperature in [lo, hi] {
         for &factor in &fan_factors {
-            let project = with_fan_pressure_scale(&with_inlet_temperature(&base, temperature), factor);
-            match vertex(format!("inlet {temperature} K, fan pressure x{factor}"), &project, 1.0)? {
+            let project =
+                with_fan_pressure_scale(&with_inlet_temperature(&base, temperature), factor);
+            match vertex(
+                format!("inlet {temperature} K, fan pressure x{factor}"),
+                &project,
+                1.0,
+            )? {
                 Ok(row) => {
                     boundary_points.push((temperature, factor, row.1));
                     boundary_values.push(row);
@@ -8202,7 +8131,10 @@ fn propagate_declared_inputs(
 
     // Model form: the convection card's declared discrepancy allowance on
     // the derived coefficient. A declared (user) coefficient has none.
-    let setup = spec.cooling.as_ref().and_then(|cooling| cooling.conduction.as_ref());
+    let setup = spec
+        .cooling
+        .as_ref()
+        .and_then(|cooling| cooling.conduction.as_ref());
     let mut allowance: Option<f64> = None;
     let mut model_gap = None;
     for boundary in setup.map_or(&[][..], |setup| &setup.boundaries[..]) {
@@ -8213,7 +8145,9 @@ fn propagate_declared_inputs(
                     .into_iter()
                     .find(|card| card.id.name() == correlation.as_str());
                 match card {
-                    Some(card) => allowance = Some(allowance.unwrap_or(0.0).max(card.model.discrepancy_rel)),
+                    Some(card) => {
+                        allowance = Some(allowance.unwrap_or(0.0).max(card.model.discrepancy_rel))
+                    }
                     None => model_gap = Some(format!("card `{correlation}` is not in the catalog")),
                 }
             }
@@ -8229,7 +8163,8 @@ fn propagate_declared_inputs(
     let model_form = match (model_gap, allowance) {
         (Some(reason), _) => PropagatedTerm::Unmeasured { reason },
         (None, None) => PropagatedTerm::Unmeasured {
-            reason: "no convection closure is declared, so no card allowance exists to propagate".to_string(),
+            reason: "no convection closure is declared, so no card allowance exists to propagate"
+                .to_string(),
         },
         (None, Some(rel)) => {
             let mut values = Vec::new();
@@ -8257,13 +8192,19 @@ fn propagate_declared_inputs(
     // Complete boundary/model-form corner design, with at most eight distinct
     // re-solves. Stronger convection can amplify either heating or cooling.
     // Charge excess over the separate widths once; do not publish a subset.
-    let (boundary, interaction_excess_k) = if let (Some(_), Some(mf), Some(rel)) = (
-        boundary.half_width(), model_form.half_width(), allowance,
-    ) {
+    let (boundary, interaction_excess_k) = if let (Some(_), Some(mf), Some(rel)) =
+        (boundary.half_width(), model_form.half_width(), allowance)
+    {
         input_propagation::account_joint_design(
-            boundary, mf, nominal, &boundary_points, rel, input_propagation::MAX_CORNERS,
+            boundary,
+            mf,
+            nominal,
+            &boundary_points,
+            rel,
+            input_propagation::MAX_CORNERS,
             |label, temperature, factor, scale| {
-                let project = with_fan_pressure_scale(&with_inlet_temperature(&base, temperature), factor);
+                let project =
+                    with_fan_pressure_scale(&with_inlet_temperature(&base, temperature), factor);
                 vertex(label, &project, scale)
             },
         )?
@@ -8313,7 +8254,10 @@ fn propagate_declared_inputs(
         .flatten()
         .filter_map(|binding| {
             binding.conductivity_tolerance.as_ref().map(|t| {
-                format!("`{}` +/-{} ({}: {})", binding.region, t.rel, t.basis, t.source)
+                format!(
+                    "`{}` +/-{} ({}: {})",
+                    binding.region, t.rel, t.basis, t.source
+                )
             })
         })
         .collect();
@@ -8325,7 +8269,15 @@ fn propagate_declared_inputs(
         let mut values = Vec::new();
         let mut refusal = None;
         for side in [-1.0, 1.0] {
-            match vertex_with(format!("declared conductivity at its {} bound", if side < 0.0 { "lower" } else { "upper" }), &base, 1.0, side)? {
+            match vertex_with(
+                format!(
+                    "declared conductivity at its {} bound",
+                    if side < 0.0 { "lower" } else { "upper" }
+                ),
+                &base,
+                1.0,
+                side,
+            )? {
                 Ok(row) => values.push(row),
                 Err(reason) => refusal = refusal.or(Some(reason)),
             }
@@ -8346,8 +8298,14 @@ fn propagate_declared_inputs(
 
     // Extend declared-parameter propagation without changing the original
     // conductivity-only path or inventing distributions from joint tolerances.
-    let parameters = joint_parameters::propagate(&base, cards, nominal, parameters, work,
-        |label, project, side| vertex_with(label, project, 1.0, side))?;
+    let parameters = joint_parameters::propagate(
+        &base,
+        cards,
+        nominal,
+        parameters,
+        work,
+        |label, project, side| vertex_with(label, project, 1.0, side),
+    )?;
 
     // Geometry: every declared surface-offset band moved outward and then
     // inward together, re-solved on the same topology. Undeclared stays
@@ -8359,7 +8317,10 @@ fn propagate_declared_inputs(
         .flatten()
         .filter_map(|artifact| {
             artifact.surface_offset.as_ref().map(|o| {
-                format!("`{}` +/-{} m ({}: {})", artifact.role, o.offset_m, o.basis, o.source)
+                format!(
+                    "`{}` +/-{} m ({}: {})",
+                    artifact.role, o.offset_m, o.basis, o.source
+                )
             })
         })
         .collect();
@@ -8371,7 +8332,10 @@ fn propagate_declared_inputs(
         let mut values = Vec::new();
         let mut refusal = None;
         for side in [-1.0, 1.0] {
-            let label = format!("declared surface offset {}", if side < 0.0 { "inward" } else { "outward" });
+            let label = format!(
+                "declared surface offset {}",
+                if side < 0.0 { "inward" } else { "outward" }
+            );
             match vertex_at(label, &base, 1.0, 0.0, side)? {
                 Ok(row) => values.push(row),
                 Err(reason) => refusal = refusal.or(Some(reason)),
@@ -8417,22 +8381,74 @@ fn conduction_receipt(
     available_wall_s: f64,
 ) -> Result<ConductionStageProduct, SolveRefusal> {
     let mut product = conduction_solve_receipt(
-        ledger, spec, cards, context, run, work, resume, available_wall_s, None, 1.0, 0.0, 0.0,
+        ledger,
+        spec,
+        cards,
+        context,
+        run,
+        work,
+        resume,
+        available_wall_s,
+        None,
+        1.0,
+        0.0,
+        0.0,
     )?;
     // The declared time-work cap includes exactly one coarse and one nested
     // fine trajectory. Steady perturbation re-solves and their certificates
     // describe a different equation and cannot enter this final-time budget.
     if transient::requested(spec) {
+        // A finite-time capacity model still has an ordinary radiation-off
+        // endpoint: the same transient without radiation, solved as its own
+        // coarse/fine pair (docs/NATIVE_RADIATION_ONLY.md). A base-fidelity
+        // nominal is already the radiation-on side; a ladder nominal is
+        // compared at base fidelity, so measure_sensitivity re-solves it.
+        let radiates = spec
+            .cooling
+            .as_ref()
+            .and_then(|cooling| cooling.conduction.as_ref())
+            .is_some_and(|setup| setup.radiation.is_some() || setup.enclosure_radiation.is_some());
+        if radiates {
+            let base_mesh = spec.solver.as_ref().is_none_or(|solver| {
+                solver.fidelity != SOLVER_FIDELITY_LADDER
+                    && solver.fidelity != SOLVER_FIDELITY_ADAPTIVE
+            });
+            let radiation_on_k = match temperature_maximum_region(spec) {
+                Some(region) if base_mesh => region_maximum(&product.qoi_inputs, region, work)?,
+                _ => None,
+            };
+            attach_radiation_sensitivity(
+                &mut product,
+                ledger,
+                spec,
+                cards,
+                context,
+                run,
+                work,
+                resume,
+                available_wall_s,
+                radiation_on_k,
+            )?;
+        }
         return Ok(product);
     }
-    if let Some(propagation) =
-        propagate_declared_inputs(
-            ledger, spec, cards, context, run, work, resume, available_wall_s,
-            product.qoi_inputs.solver_algebraic.as_ref(),
-        )?
-    {
+    if let Some(propagation) = propagate_declared_inputs(
+        ledger,
+        spec,
+        cards,
+        context,
+        run,
+        work,
+        resume,
+        available_wall_s,
+        product.qoi_inputs.solver_algebraic.as_ref(),
+    )? {
         let closing = product.receipt.pop();
-        debug_assert_eq!(closing, Some('}'), "a conduction receipt is one JSON object");
+        debug_assert_eq!(
+            closing,
+            Some('}'),
+            "a conduction receipt is one JSON object"
+        );
         product.receipt.push_str(",\"propagation\":");
         product.receipt.push_str(&propagation.json()?);
         product.receipt.push('}');
@@ -8446,22 +8462,69 @@ fn conduction_receipt(
     }
     if let Some(roundoff) = &product.qoi_inputs.roundoff {
         let closing = product.receipt.pop();
-        debug_assert_eq!(closing, Some('}'), "a conduction receipt is one JSON object");
+        debug_assert_eq!(
+            closing,
+            Some('}'),
+            "a conduction receipt is one JSON object"
+        );
         product.receipt.push_str(",\"roundoff\":");
         product.receipt.push_str(&roundoff.json()?);
         product.receipt.push('}');
     }
+    let radiation_on_k = product
+        .qoi_inputs
+        .propagation
+        .as_ref()
+        .map(|propagation| propagation.nominal_k);
+    attach_radiation_sensitivity(
+        &mut product,
+        ledger,
+        spec,
+        cards,
+        context,
+        run,
+        work,
+        resume,
+        available_wall_s,
+        radiation_on_k,
+    )?;
+    Ok(product)
+}
+
+/// Retain the paired radiation-on/off comparison, when the project radiates,
+/// in the conduction receipt and the QoI stage inputs.
+#[allow(clippy::too_many_arguments)]
+fn attach_radiation_sensitivity(
+    product: &mut ConductionStageProduct,
+    ledger: &Ledger,
+    spec: &ProjectSpec,
+    cards: &CardPackSet,
+    context: &StageContext,
+    run: SolveRunId,
+    work: EvidenceWork<'_>,
+    resume: bool,
+    available_wall_s: f64,
+    radiation_on_k: Option<f64>,
+) -> Result<(), SolveRefusal> {
     if let Some(sensitivity) = radiation::measure_sensitivity(
-        ledger, spec, cards, context, run, work, resume, available_wall_s,
-        product.qoi_inputs.propagation.as_ref().map(|propagation| propagation.nominal_k),
+        ledger,
+        spec,
+        cards,
+        context,
+        run,
+        work,
+        resume,
+        available_wall_s,
+        radiation_on_k,
     )? {
         product.receipt.pop();
         product.receipt.push_str(&format!(
-            ",\"model_form_sensitivity\":{{\"radiation\":{}}}}}", sensitivity.json()?,
+            ",\"model_form_sensitivity\":{{\"radiation\":{}}}}}",
+            sensitivity.json()?,
         ));
         product.qoi_inputs.radiation_sensitivity = Some(sensitivity);
     }
-    Ok(product)
+    Ok(())
 }
 
 fn assignment_receipt(
@@ -8586,15 +8649,6 @@ fn assignment_receipt(
     Ok(receipt)
 }
 
-fn progress_line(run: &str, stage: &str, ordinal: u32, status: &str, wall_s: f64) -> String {
-    format!(
-        "{{\"schema\":\"frankensim.cli.solve-progress.v1\",\"run\":{},\"stage\":{},\"ordinal\":{ordinal},\"status\":{},\"wall_s\":{wall_s}}}",
-        json_string(run),
-        json_string(stage),
-        json_string(status),
-    )
-}
-
 fn qoi_progress_line(
     run: &str,
     ordinal: u32,
@@ -8616,32 +8670,6 @@ fn qoi_progress_line(
         summary.budget_terms_measured,
         summary.budget_terms_total,
     )
-}
-
-fn budget_warning_line(run: &str, fraction: f64, used: f64, granted: f64) -> String {
-    format!(
-        "{{\"schema\":\"frankensim.cli.solve-progress.v1\",\"run\":{},\"stage\":\"budget\",\"status\":\"warning\",\"fraction\":{fraction},\"used_wall_s\":{used},\"granted_wall_s\":{granted}}}",
-        json_string(run),
-    )
-}
-
-fn finish_solve_transaction<T>(
-    ledger: &Ledger,
-    result: Result<T, LedgerError>,
-) -> Result<T, LedgerError> {
-    match result {
-        Ok(value) => match ledger.commit() {
-            Ok(()) => Ok(value),
-            Err(error) => {
-                let _ = ledger.rollback();
-                Err(error)
-            }
-        },
-        Err(error) => {
-            let _ = ledger.rollback();
-            Err(error)
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -9046,7 +9074,7 @@ fn controlled_candidate_text(
     })
 }
 
-fn read_visible_op_page(
+pub(crate) fn read_visible_op_page(
     ledger: &Ledger,
     cursor: Option<VisibleOpCursor>,
     work: EvidenceWork<'_>,
@@ -9105,7 +9133,7 @@ fn read_visible_op_page(
     }
 }
 
-fn read_op_edges_controlled(
+pub(crate) fn read_op_edges_controlled(
     ledger: &Ledger,
     op: i64,
     work: EvidenceWork<'_>,
@@ -9135,7 +9163,7 @@ fn read_op_edges_controlled(
     Ok(page)
 }
 
-fn read_artifact_info_controlled(
+pub(crate) fn read_artifact_info_controlled(
     ledger: &Ledger,
     artifact: &ContentHash,
     work: EvidenceWork<'_>,
@@ -9178,7 +9206,7 @@ fn read_artifact_info_controlled(
     Ok(info)
 }
 
-fn read_candidate_op(
+pub(crate) fn read_candidate_op(
     ledger: &Ledger,
     op: i64,
     work: EvidenceWork<'_>,
@@ -9524,7 +9552,7 @@ impl Drop for TraceSpan {
     }
 }
 
-fn dump_trace_spans() {
+pub(crate) fn dump_trace_spans() {
     TRACE_SPANS.with(|spans| {
         for (name, (calls, secs)) in spans.borrow().iter() {
             eprintln!("TRACE span {name}: {calls} calls, {secs:.3}s");
@@ -9539,342 +9567,68 @@ fn dump_trace_spans() {
 /// grants no authority. Resume eligibility comes exclusively from
 /// [`validate_resume_candidate`], which re-attests the complete canonical
 /// operation and checkpoint chain before a governor is opened.
-fn load_latest_state(
-    ledger: &Ledger,
-    run: SolveRunId,
-    work: EvidenceWork<'_>,
+struct ThermalResumeAttestor {
+    import_cache: Option<Rc<ResumeImportCache>>,
     proof: ResumeProof,
-) -> Result<VerifiedResume, SolveRefusal> {
-    let mut cursor = None;
-    let mut page_index = 0usize;
-    let mut candidate_index = 0usize;
-    let mut visible_ids = 0usize;
-    let mut best: Option<VerifiedResume> = None;
-    let mut best_is_ambiguous = false;
-    let mut import_cache = None;
-    let mut candidates: Vec<(SolveDriverState, ContentHash, i64)> = Vec::new();
-    let trace_export = std::env::var_os("FS_CLI_TRACE_EXPORT").is_some();
-    let t_scan = std::time::Instant::now();
-    // Ops that belong to this run but were not admissible, by reason, so a
-    // run retained under another driver or receipt schema is reported as
-    // incompatible rather than nonexistent.
-    let run_bytes: &[u8] = run.as_bytes().as_slice();
-    let mut seen_for_run = 0usize;
-    let mut rejections: BTreeMap<String, usize> = BTreeMap::new();
-    loop {
-        if page_index >= MAX_SOLVE_VISIBLE_OP_PAGES {
-            return Err(invocation_work_refusal(
-                Some(run),
-                Some(SolveStage::ImportVerify),
-                InvocationWorkExceeded::VisiblePages {
-                    limit: MAX_SOLVE_VISIBLE_OP_PAGES,
-                },
-            ));
-        }
-        let page =
-            read_visible_op_page(ledger, cursor, work, page_index).map_err(
-                |error| match error {
-                    VisibleOpScanError::Cancelled => cancelled_resume_refusal(run),
-                    VisibleOpScanError::WorkEnvelope(error) => {
-                        invocation_work_refusal(Some(run), Some(SolveStage::ImportVerify), error)
-                    }
-                    VisibleOpScanError::Ledger(error) => {
-                        resume_ledger("scanning the ledger for the run failed", error)
-                    }
-                },
-            )?;
-        page_index = page_index.saturating_add(1);
-        if page.truncated != page.next_cursor.is_some() {
-            return Err(resume_ledger(
-                "scanning the ledger for the run failed",
-                LedgerError::Invalid {
-                    field: "visible_op_page".to_string(),
-                    problem: "controlled page truncation and continuation disagree".to_string(),
-                },
-            ));
-        }
-        for id in page.op_ids {
-            if visible_ids >= MAX_SOLVE_VISIBLE_OP_IDS {
-                return Err(invocation_work_refusal(
-                    Some(run),
-                    Some(SolveStage::ImportVerify),
-                    InvocationWorkExceeded::VisibleIds {
-                        limit: MAX_SOLVE_VISIBLE_OP_IDS,
-                    },
-                ));
-            }
-            visible_ids = visible_ids.saturating_add(1);
-            let this_candidate = candidate_index;
-            candidate_index = candidate_index.saturating_add(1);
-            let Some(candidate) = read_candidate_op(ledger, id, work, this_candidate).map_err(
-                |error| match error {
-                    CandidateOpReadError::Cancelled => cancelled_resume_refusal(run),
-                    CandidateOpReadError::WorkEnvelope(error) => {
-                        invocation_work_refusal(Some(run), Some(SolveStage::ImportVerify), error)
-                    }
-                    CandidateOpReadError::Ledger(error) => {
-                        resume_ledger("scanning the ledger for the run failed", error)
-                    }
-                },
-            )?
-            else {
-                continue;
-            };
-            let this_run = candidate.row.session.as_deref() == Some(run_bytes);
-            if this_run {
-                seen_for_run = seen_for_run.saturating_add(1);
-            }
-            let rejection = if candidate.branch != MAIN_BRANCH {
-                Some("op is not on the main branch".to_string())
-            } else if candidate.exec_mode != ExecMode::Deterministic {
-                Some("op did not execute deterministically".to_string())
-            } else {
-                stage_discovery_rejection(&candidate.row, run).err()
-            };
-            if let Some(reason) = rejection {
-                if this_run {
-                    *rejections.entry(reason).or_insert(0) += 1;
-                }
-                continue;
-            }
-            let mut saw_state = false;
-            let edges = resume_edges(
-                ledger,
-                run,
-                SolveStage::ImportVerify,
-                id,
-                work,
-                this_candidate,
-            )?;
-            for (descriptor_index, edge) in edges.iter().enumerate() {
-                if edge.role != EdgeRole::Out {
-                    continue;
-                }
-                let Some(info) =
-                    read_artifact_info_controlled(ledger, &edge.artifact, work, descriptor_index)
-                        .map_err(|error| match error {
-                        EvidenceReadError::Cancelled => cancelled_resume_refusal(run),
-                        EvidenceReadError::WorkEnvelope(error) => invocation_work_refusal(
-                            Some(run),
-                            Some(SolveStage::ImportVerify),
-                            error,
-                        ),
-                        EvidenceReadError::Ledger(error) => resume_ledger(
-                            "reading a retained driver-state descriptor failed",
-                            error,
-                        ),
-                    })?
-                else {
-                    continue;
-                };
-                if info.kind != STAGE_STATE_KIND {
-                    continue;
-                }
-                saw_state = true;
-                let state = decode_driver_state(ledger, run, edge.artifact, work)?;
-                validate_state_shape(&state, run)?;
-                // Collect now, validate later: every retained state of the run
-                // is a candidate, but validating each one re-reads and re-hashes
-                // its whole prefix (bridge plan B8a measured 60-130 s exports on
-                // a 7-stage ledger from exactly this). The longest prefix is
-                // validated first below; shorter ones only if it fails.
-                candidates.push((state, edge.artifact, id));
-            }
-            if !saw_state {
-                *rejections
-                    .entry("op retains no driver-state artifact".to_string())
-                    .or_insert(0) += 1;
-            }
-        }
-        match page.next_cursor {
-            Some(next) => {
-                if visible_ids >= MAX_SOLVE_VISIBLE_OP_IDS {
-                    return Err(invocation_work_refusal(
-                        Some(run),
-                        Some(SolveStage::ImportVerify),
-                        InvocationWorkExceeded::VisibleIds {
-                            limit: MAX_SOLVE_VISIBLE_OP_IDS,
-                        },
-                    ));
-                }
-                cursor = Some(next);
-            }
-            None => break,
-        }
+}
+
+impl ResumeAttestor for ThermalResumeAttestor {
+    type Stage = SolveStage;
+    type Verified = VerifiedResume;
+
+    fn schema(&self) -> &'static PipelineSchema {
+        &THERMAL_PIPELINE_SCHEMA
     }
-    if trace_export {
-        eprintln!(
-            "TRACE export: op scan {:.3}s ({visible_ids} ops, {} candidates)",
-            t_scan.elapsed().as_secs_f64(),
-            candidates.len()
-        );
+
+    fn decode_state(
+        &self,
+        ledger: &Ledger,
+        run: SolveRunId,
+        artifact: ContentHash,
+        work: EvidenceWork<'_>,
+    ) -> Result<SolveDriverState, SolveRefusal> {
+        decode_driver_state(ledger, run, artifact, work)
     }
-    // Longest prefix first (ties in op order so the ambiguity refusal is
-    // deterministic); stop as soon as a strictly shorter prefix would follow
-    // an accepted one. Validation errors still refuse, as before.
-    candidates.sort_by(|left, right| {
-        right
-            .0
-            .completed
-            .len()
-            .cmp(&left.0.completed.len())
-            .then_with(|| left.2.cmp(&right.2))
-    });
-    for (state, state_artifact, discovery_op) in candidates {
-        if let Some(existing) = best.as_ref()
-            && existing.state.completed.len() > state.completed.len()
-        {
-            break;
-        }
-        let t_validate = std::time::Instant::now();
-        let prefix_len = state.completed.len();
-        let verified = validate_resume_candidate(
+
+    fn validate_candidate(
+        &mut self,
+        ledger: &Ledger,
+        run: SolveRunId,
+        state: SolveDriverState,
+        state_artifact: ContentHash,
+        discovery_op: i64,
+        work: EvidenceWork<'_>,
+    ) -> Result<Self::Verified, SolveRefusal> {
+        validate_resume_candidate(
             ledger,
             run,
             state,
             state_artifact,
             discovery_op,
             work,
-            &mut import_cache,
-            proof,
-        )?;
-        if trace_export {
-            eprintln!(
-                "TRACE export: validate prefix {prefix_len} {:.3}s",
-                t_validate.elapsed().as_secs_f64()
-            );
-        }
-        match best.as_ref() {
-            Some(existing) if existing.state.completed.len() == verified.state.completed.len() => {
-                best_is_ambiguous = true;
-            }
-            Some(_) => {}
-            None => {
-                best = Some(verified);
-                best_is_ambiguous = false;
-            }
-        }
-    }
-    let best = best.ok_or_else(|| {
-        if seen_for_run > 0 {
-            let mut reasons: Vec<String> = rejections
-                .iter()
-                .map(|(reason, count)| format!("{count} x {reason}"))
-                .collect();
-            if reasons.is_empty() {
-                reasons.push("no candidate op carried an admissible driver state".to_string());
-            }
-            return SolveRefusal::plain(
-                "cli-solve-run-incompatible",
-                format!(
-                    "solve run `{}` has {seen_for_run} retained operation(s) in this ledger but \
-                     none is admissible under driver version {SOLVE_DRIVER_VERSION}: {}",
-                    run.to_hex(),
-                    reasons.join("; ")
-                ),
-                "the run was retained by a different driver or stage-receipt schema; re-run the \
-                 solve with this binary (the retained run stays in the ledger) or export it with \
-                 the binary that produced it",
-            );
-        }
-        SolveRefusal::plain(
-            "cli-solve-unknown-run",
-            format!("no solve run `{}` exists in this ledger", run.to_hex()),
-            "pass the run id printed by `frankensim solve` and the same ledger path",
+            &mut self.import_cache,
+            self.proof,
         )
-    })?;
-    if best_is_ambiguous {
-        return Err(resume_identity(format!(
-            "the ledger carries competing independently valid {}-stage checkpoints for run `{}`",
-            best.state.completed.len(),
-            run.to_hex()
-        )));
     }
-    drop(import_cache);
-    if trace_export {
-        dump_trace_spans();
+
+    fn completed_len(verified: &Self::Verified) -> usize {
+        verified.state.completed.len()
     }
+}
+
+fn load_latest_state(
+    ledger: &Ledger,
+    run: SolveRunId,
+    work: EvidenceWork<'_>,
+    proof: ResumeProof,
+) -> Result<VerifiedResume, SolveRefusal> {
+    let mut attestor = ThermalResumeAttestor {
+        import_cache: None,
+        proof,
+    };
+    let best = discover_and_attest_resume(ledger, run, work, &mut attestor)?;
+    drop(attestor.import_cache);
     Ok(best)
-}
-
-/// Why an op row is NOT a discovery candidate for `run` (or the stage it
-/// names when it is). Every predicate names itself so the loader can tell
-/// "no op for this run" from "ops exist, none admissible" — the latter was
-/// reported as `cli-solve-unknown-run` until 2026-09-02, which blamed the
-/// user for a run their previous binary retained (bridge plan A13).
-fn stage_discovery_rejection(row: &OpRow, run: SolveRunId) -> Result<SolveStage, String> {
-    if row.id <= 0 {
-        return Err("op id is not positive".to_string());
-    }
-    if row.session.as_deref() != Some(run.as_bytes().as_slice()) {
-        return Err("op belongs to another run".to_string());
-    }
-    if row.outcome.as_deref() != Some("ok") {
-        return Err(format!(
-            "op outcome is {}, not ok",
-            row.outcome.as_deref().unwrap_or("absent")
-        ));
-    }
-    if row.diag.is_some() {
-        return Err("op carries a diagnostic".to_string());
-    }
-    if row.ir.len() > 512 {
-        return Err("op IR exceeds the discovery size cap".to_string());
-    }
-    let stage = parse_stage_discovery_ir(&row.ir, run)
-        .map_err(|error| format!("discovery IR rejected ({error})"))?;
-    // Conduction and the request-selective QoI are conditional on the retained
-    // project. Discovery cannot inspect that project yet, so admit every
-    // producing stage's candidates here and let `validate_resume_candidate`
-    // re-attest the project and enforce `declaration_gap`. Report is an
-    // unconditional projection of the retained producer prefix.
-    if stage.gap_dependency().is_some() {
-        return Err(format!(
-            "stage `{}` has no producer under this driver",
-            stage.name()
-        ));
-    }
-    if row.t_start != i64::from(stage.ordinal()) * 2
-        || row.t_end != Some(i64::from(stage.ordinal()) * 2 + 1)
-    {
-        return Err(format!(
-            "stage `{}` timing slots do not match its ordinal",
-            stage.name()
-        ));
-    }
-    Ok(stage)
-}
-
-fn parse_stage_discovery_ir(ir: &str, run: SolveRunId) -> Result<SolveStage, String> {
-    let mut cursor = JsonCursor::new(ir);
-    cursor.expect("{\"schema\":")?;
-    if cursor.parse_string()? != SOLVE_STAGE_SCHEMA {
-        return Err("solve-stage discovery schema does not match the driver".to_string());
-    }
-    cursor.expect(",\"stage\":")?;
-    let stage_name = cursor.parse_string()?;
-    let stage = SolveStage::ALL
-        .iter()
-        .copied()
-        .find(|stage| stage.name() == stage_name)
-        .ok_or_else(|| "solve-stage discovery names an unknown stage".to_string())?;
-    cursor.expect(",\"ordinal\":")?;
-    if cursor.parse_u64()? != u64::from(stage.ordinal()) {
-        return Err("solve-stage discovery ordinal does not match its stage".to_string());
-    }
-    cursor.expect(",\"run\":")?;
-    if cursor.parse_string()? != run.to_hex() {
-        return Err("solve-stage discovery run does not match the requested run".to_string());
-    }
-    cursor.expect(",\"project\":")?;
-    let _ = parse_hash_string(&mut cursor, "project")?;
-    cursor.expect(",\"driver_version\":")?;
-    if cursor.parse_u64()? != u64::from(SOLVE_DRIVER_VERSION) {
-        return Err("solve-stage discovery driver version is unsupported".to_string());
-    }
-    cursor.expect("}")?;
-    cursor.finish()?;
-    Ok(stage)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -10010,7 +9764,7 @@ fn sealed_conduction_outputs(
 fn validate_resume_candidate(
     ledger: &Ledger,
     run: SolveRunId,
-    state: SolveDriverState,
+    mut state: SolveDriverState,
     state_artifact: ContentHash,
     discovery_op: i64,
     work: EvidenceWork<'_>,
@@ -10083,6 +9837,7 @@ fn validate_resume_candidate(
     let mut recovered_cards: Option<CardPackSet> = None;
     let mut predecessor_state = None;
     let mut predecessor_checkpoint: Option<SolveDriverState> = None;
+    let mut resolved_consumption: Option<(f64, f64)> = None;
     let mut last_expected_edges = Vec::new();
     let mut sealed_solution: Option<ContentHash> = None;
     for (index, completed) in state.completed.iter().enumerate() {
@@ -10179,6 +9934,14 @@ fn validate_resume_candidate(
         let checkpoint_hash = checkpoint_outputs[0];
         let checkpoint = decode_driver_state(ledger, run, checkpoint_hash, work)?;
         validate_checkpoint_prefix(&checkpoint, &state, index, predecessor_checkpoint.as_ref())?;
+        let stage_consumption = resolve_stage_consumption(
+            ledger,
+            completed.op_id,
+            completed.ordinal,
+            &checkpoint,
+            resolved_consumption,
+            SOLVE_CORES,
+        )?;
 
         if let Some(predecessor) = predecessor_state {
             let has_predecessor =
@@ -10780,8 +10543,15 @@ fn validate_resume_candidate(
                     0,
                 )
                 .map_err(|_| cancelled_resume_refusal(run))?;
-                let rebuilt =
-                    report_receipt(ledger, &project.spec, &state, run, project_hash, work);
+                let rebuilt = report_receipt(
+                    ledger,
+                    &project.spec,
+                    &project.defaults,
+                    &state,
+                    run,
+                    project_hash,
+                    work,
+                );
                 work.checkpoint(
                     SolveEvidencePhase::ResumeStageReceiptCanonicalCompare,
                     receipt_stage_index,
@@ -10935,6 +10705,11 @@ fn validate_resume_candidate(
         }
         predecessor_state = Some(checkpoint_hash);
         predecessor_checkpoint = Some(checkpoint);
+        resolved_consumption = Some(stage_consumption);
+    }
+    if let Some((consumed_core_s, consumed_wall_s)) = resolved_consumption {
+        state.consumed_core_s = consumed_core_s;
+        state.consumed_wall_s = consumed_wall_s;
     }
 
     let cards = recovered_cards.ok_or_else(|| {
@@ -10955,44 +10730,7 @@ fn validate_resume_candidate(
 
 fn validate_state_shape(state: &SolveDriverState, run: SolveRunId) -> Result<(), SolveRefusal> {
     let _span = TraceSpan::new("validate_state_shape");
-    if state.run != *run.as_bytes() {
-        return Err(resume_identity(
-            "the retained driver state carries a different run identity",
-        ));
-    }
-    if !state.consumed_core_s.is_finite()
-        || state.consumed_core_s < 0.0
-        || !state.consumed_wall_s.is_finite()
-        || state.consumed_wall_s < 0.0
-        || state.consumed_core_s != state.consumed_wall_s
-    {
-        return Err(resume_identity(
-            "the retained driver state carries non-finite or negative consumption",
-        ));
-    }
-    if state.completed.is_empty() || state.completed.len() > SolveStage::ALL.len() {
-        return Err(resume_identity(format!(
-            "the retained driver state has an impossible {}-stage prefix",
-            state.completed.len()
-        )));
-    }
-    let mut previous_op = 0i64;
-    for (index, completed) in state.completed.iter().enumerate() {
-        if completed.ordinal as usize != index {
-            return Err(resume_identity(format!(
-                "completed stage index {index} carries ordinal {}",
-                completed.ordinal
-            )));
-        }
-        if completed.op_id <= 0 || completed.op_id <= previous_op {
-            return Err(resume_identity(format!(
-                "completed stage index {index} carries non-positive or non-increasing operation id {}",
-                completed.op_id
-            )));
-        }
-        previous_op = completed.op_id;
-    }
-    Ok(())
+    validate_state_shape_for::<SolveStage>(state, run, SOLVE_CORES)
 }
 
 fn validate_stage_row(
@@ -11067,29 +10805,7 @@ fn validate_checkpoint_prefix(
     predecessor: Option<&SolveDriverState>,
 ) -> Result<(), SolveRefusal> {
     let _span = TraceSpan::new("validate_checkpoint_prefix");
-    if checkpoint.run != final_state.run
-        || checkpoint.project != final_state.project
-        || checkpoint.completed.as_slice() != &final_state.completed[..=index]
-        || !checkpoint.consumed_core_s.is_finite()
-        || checkpoint.consumed_core_s < 0.0
-        || !checkpoint.consumed_wall_s.is_finite()
-        || checkpoint.consumed_wall_s < 0.0
-        || checkpoint.consumed_core_s != checkpoint.consumed_wall_s
-    {
-        return Err(resume_identity(format!(
-            "stage {index} checkpoint does not encode the exact trusted prefix"
-        )));
-    }
-    if let Some(predecessor) = predecessor {
-        if checkpoint.consumed_core_s < predecessor.consumed_core_s
-            || checkpoint.consumed_wall_s < predecessor.consumed_wall_s
-        {
-            return Err(resume_identity(format!(
-                "stage {index} checkpoint consumption regresses from its predecessor"
-            )));
-        }
-    }
-    Ok(())
+    validate_checkpoint_prefix_for(checkpoint, final_state, index, predecessor, SOLVE_CORES)
 }
 
 fn resume_edges(
@@ -11351,7 +11067,7 @@ fn attest_retained_project(
     })
 }
 
-fn resume_identity(what: impl Into<String>) -> SolveRefusal {
+pub(crate) fn resume_identity(what: impl Into<String>) -> SolveRefusal {
     SolveRefusal::plain(
         "cli-solve-resume-identity",
         what,
@@ -11368,10 +11084,13 @@ fn cancelled_before_run_refusal() -> SolveRefusal {
     )
 }
 
-fn cancelled_fresh_refusal(run: SolveRunId, stage: Option<SolveStage>) -> SolveRefusal {
+pub(crate) fn cancelled_fresh_refusal_named(
+    run: SolveRunId,
+    stage: Option<&'static str>,
+) -> SolveRefusal {
     SolveRefusal {
         code: "cli-solve-cancelled",
-        stage: stage.map(SolveStage::name),
+        stage,
         what: "cancellation observed during bounded solve derivation; no new solve publication \
                was made"
             .to_string(),
@@ -11382,9 +11101,13 @@ fn cancelled_fresh_refusal(run: SolveRunId, stage: Option<SolveStage>) -> SolveR
     }
 }
 
-fn invocation_work_refusal(
+fn cancelled_fresh_refusal(run: SolveRunId, stage: Option<SolveStage>) -> SolveRefusal {
+    cancelled_fresh_refusal_named(run, stage.map(SolveStage::name))
+}
+
+pub(crate) fn invocation_work_refusal_named(
     run: Option<SolveRunId>,
-    stage: Option<SolveStage>,
+    stage: Option<&'static str>,
     exceeded: InvocationWorkExceeded,
 ) -> SolveRefusal {
     let what = match exceeded {
@@ -11403,7 +11126,7 @@ fn invocation_work_refusal(
     };
     SolveRefusal {
         code: "cli-solve-work-envelope",
-        stage: stage.map(SolveStage::name),
+        stage,
         what,
         fix: "compact or split unrelated ledger history, or reduce retained candidate evidence, \
               then retry; the driver will not report a false not-found result"
@@ -11414,21 +11137,42 @@ fn invocation_work_refusal(
     }
 }
 
-fn cancelled_resume_refusal(run: SolveRunId) -> SolveRefusal {
+fn invocation_work_refusal(
+    run: Option<SolveRunId>,
+    stage: Option<SolveStage>,
+    exceeded: InvocationWorkExceeded,
+) -> SolveRefusal {
+    invocation_work_refusal_named(run, stage.map(SolveStage::name), exceeded)
+}
+
+pub(crate) fn cancelled_resume_refusal_named(
+    run: SolveRunId,
+    stage: Option<&'static str>,
+    schema: &PipelineSchema,
+) -> SolveRefusal {
     SolveRefusal {
         code: "cli-solve-cancelled",
-        stage: Some(SolveStage::ImportVerify.name()),
+        stage,
         what: "cancellation observed while re-attesting retained solve evidence; no new solve \
                publication was made"
             .to_string(),
         fix: format!(
-            "retry `frankensim solve --resume {} <ledger>` with a fresh cancellation gate",
+            "retry `{} {} <ledger>` with a fresh cancellation gate",
+            schema.resume_command_prefix,
             run.to_hex()
         ),
         dependency: None,
         run: Some(run.to_hex()),
         recorded_op: None,
     }
+}
+
+fn cancelled_resume_refusal(run: SolveRunId) -> SolveRefusal {
+    cancelled_resume_refusal_named(
+        run,
+        Some(SolveStage::ImportVerify.name()),
+        &THERMAL_PIPELINE_SCHEMA,
+    )
 }
 
 fn resume_import_envelope(run: SolveRunId, what: impl Into<String>) -> SolveRefusal {
@@ -11445,7 +11189,7 @@ fn resume_import_envelope(run: SolveRunId, what: impl Into<String>) -> SolveRefu
     }
 }
 
-fn resume_ledger(context: &str, error: LedgerError) -> SolveRefusal {
+pub(crate) fn resume_ledger(context: &str, error: LedgerError) -> SolveRefusal {
     SolveRefusal::plain(
         "cli-solve-ledger",
         format!("{context}: {error}"),
@@ -14222,7 +13966,10 @@ fn parse_verified_import_entry(cursor: &mut JsonCursor<'_>) -> Result<VerifiedIm
     })
 }
 
-fn parse_hash_string(cursor: &mut JsonCursor<'_>, field: &str) -> Result<ContentHash, String> {
+pub(crate) fn parse_hash_string(
+    cursor: &mut JsonCursor<'_>,
+    field: &str,
+) -> Result<ContentHash, String> {
     let value = cursor.parse_string()?;
     let hash = ContentHash::from_hex(&value)
         .ok_or_else(|| format!("field `{field}` is not a 64-hex content hash"))?;
@@ -14234,7 +13981,7 @@ fn parse_hash_string(cursor: &mut JsonCursor<'_>, field: &str) -> Result<Content
     Ok(hash)
 }
 
-struct JsonCursor<'a> {
+pub(crate) struct JsonCursor<'a> {
     input: &'a str,
     pos: usize,
     poll: Option<JsonPoll<'a>>,
@@ -14250,7 +13997,7 @@ struct JsonPoll<'a> {
 }
 
 impl<'a> JsonCursor<'a> {
-    fn new(input: &'a str) -> Self {
+    pub(crate) fn new(input: &'a str) -> Self {
         Self {
             input,
             pos: 0,
@@ -14289,7 +14036,7 @@ impl<'a> JsonCursor<'a> {
         format!("{what} at byte {}", self.pos)
     }
 
-    fn expect(&mut self, expected: &str) -> Result<(), String> {
+    pub(crate) fn expect(&mut self, expected: &str) -> Result<(), String> {
         if self.cancelled {
             return Err("solve evidence parsing stopped at phase entry".to_string());
         }
@@ -14300,7 +14047,7 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn finish(&mut self) -> Result<(), String> {
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
         if self.cancelled {
             return Err("solve evidence parsing stopped at phase entry".to_string());
         }
@@ -14384,7 +14131,7 @@ impl<'a> JsonCursor<'a> {
         self.checkpoint_current("at completion")
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    pub(crate) fn parse_string(&mut self) -> Result<String, String> {
         self.expect("\"")?;
         let mut value = String::new();
         loop {
@@ -14480,7 +14227,7 @@ impl<'a> JsonCursor<'a> {
             .map_err(|_| self.problem("JSON integer is outside i64"))
     }
 
-    fn parse_u64(&mut self) -> Result<u64, String> {
+    pub(crate) fn parse_u64(&mut self) -> Result<u64, String> {
         let start = self.pos;
         match self.peek() {
             Some(b'0') => {
@@ -14654,13 +14401,20 @@ mod tests {
             let cx = Cx::new(
                 &gate,
                 arena,
-                StreamKey { seed: 7, kernel_id: 1, tile: 0, iteration: 0 },
+                StreamKey {
+                    seed: 7,
+                    kernel_id: 1,
+                    tile: 0,
+                    iteration: 0,
+                },
                 Budget::INFINITE,
                 ExecMode::Deterministic,
             );
             let positions = vec![
-                [0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
             ];
             let triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
             let regions = vec![fs_mesh::RegionSpec {
@@ -14673,30 +14427,38 @@ mod tests {
                 fs_mesh::UnverifiedPlc::new(positions, regions.clone()),
                 fs_mesh::VolumetricPolicy::fixture_default("m"),
                 &cx,
-            ).unwrap();
+            )
+            .unwrap();
             let labeled = audited.labeled();
             let labels: Vec<u32> = labeled.region_of_tet().iter().map(|id| id.0).collect();
             let mesh = ConductionMesh::new_region_owned(
                 TetComplex::from_tets(labeled.positions().len(), labeled.tets().to_vec()),
                 labeled.positions().to_vec(),
                 &labels,
-            ).unwrap();
+            )
+            .unwrap();
             let surfaces = BTreeMap::from([
-                ("heater".to_string(), super::AssignmentSurface {
-                    triangles: vec![triangles[0]], enclosed_volume: None,
-                }),
-                ("flux".to_string(), super::AssignmentSurface {
-                    triangles: vec![triangles[1]], enclosed_volume: None,
-                }),
+                (
+                    "heater".to_string(),
+                    super::AssignmentSurface {
+                        triangles: vec![triangles[0]],
+                        enclosed_volume: None,
+                    },
+                ),
+                (
+                    "flux".to_string(),
+                    super::AssignmentSurface {
+                        triangles: vec![triangles[1]],
+                        enclosed_volume: None,
+                    },
+                ),
             ]);
             let setup = fs_project::ConductionSetup {
                 regions: Vec::new(),
                 boundaries: vec![fs_project::spec::ThermalBoundary {
                     target: "flux".to_string(),
                     condition: fs_project::ThermalBoundaryCondition::HeatFlux {
-                        outward_flux: fs_qty::QtyAny::new(
-                            2.0, fs_project::spec::dims::HEAT_FLUX,
-                        ),
+                        outward_flux: fs_qty::QtyAny::new(2.0, fs_project::spec::dims::HEAT_FLUX),
                     },
                 }],
                 adiabatic_remainder: true,
@@ -14710,26 +14472,46 @@ mod tests {
             };
             let lower = |physical_mesh: &ConductionMesh| {
                 super::conduction_boundary(
-                    &setup, &mesh, physical_mesh, labeled, &surfaces, &regions,
-                    &BTreeSet::new(), &BTreeMap::new(), &heat,
-                ).unwrap()
+                    &setup,
+                    &mesh,
+                    physical_mesh,
+                    labeled,
+                    &surfaces,
+                    &regions,
+                    &BTreeSet::new(),
+                    &BTreeMap::new(),
+                    &heat,
+                )
+                .unwrap()
             };
             let nominal = lower(&mesh);
             for scale in [0.75, 1.0, 1.25] {
                 let physical = ConductionMesh::new(
                     mesh.complex().clone(),
-                    mesh.positions().iter().map(|p| p.map(|x| scale * x)).collect(),
-                ).unwrap();
+                    mesh.positions()
+                        .iter()
+                        .map(|p| p.map(|x| scale * x))
+                        .collect(),
+                )
+                .unwrap();
                 let lowered = lower(&physical);
                 assert_eq!(lowered.surface_slots, nominal.surface_slots);
-                assert_eq!(lowered.boundary.region_names(), nominal.boundary.region_names());
+                assert_eq!(
+                    lowered.boundary.region_names(),
+                    nominal.boundary.region_names()
+                );
                 let mut heater_outward_w = 0.0;
                 let mut prescribed_outward_w = 0.0;
                 for (slot, face) in physical.boundary().iter().enumerate() {
-                    let Some(region) = lowered.boundary.region_for(slot) else { continue };
-                    let Some(ThermalBc::Neumann { outward_flux: ScalarField::Uniform(flux) }) =
-                        lowered.boundary.condition_for(slot)
-                    else { panic!("both authored surface laws are uniform Neumann rows") };
+                    let Some(region) = lowered.boundary.region_for(slot) else {
+                        continue;
+                    };
+                    let Some(ThermalBc::Neumann {
+                        outward_flux: ScalarField::Uniform(flux),
+                    }) = lowered.boundary.condition_for(slot)
+                    else {
+                        panic!("both authored surface laws are uniform Neumann rows")
+                    };
                     match lowered.boundary.region_names()[region].as_str() {
                         "heater" => heater_outward_w += *flux * face.area,
                         "flux" => {
@@ -14739,10 +14521,14 @@ mod tests {
                         _ => panic!("lowering invented a boundary region"),
                     }
                 }
-                assert!((heater_outward_w + 7.0).abs() < 1e-12,
-                    "declared watts must survive changed surface area: {heater_outward_w}");
-                assert!((prescribed_outward_w - scale * scale).abs() < 1e-12,
-                    "prescribed density must integrate over the physical half-unit face");
+                assert!(
+                    (heater_outward_w + 7.0).abs() < 1e-12,
+                    "declared watts must survive changed surface area: {heater_outward_w}"
+                );
+                assert!(
+                    (prescribed_outward_w - scale * scale).abs() < 1e-12,
+                    "prescribed density must integrate over the physical half-unit face"
+                );
                 for target in ["heater", "flux"] {
                     assert!((lowered.target_area_m2[target] - 0.5 * scale * scale).abs() < 1e-12);
                 }
@@ -14753,17 +14539,30 @@ mod tests {
     #[test]
     fn envelope_vertices_move_inlet_reference_and_radiative_reservoirs_together() {
         let source = include_str!("../../../data/reference-project/cooling-radiation.fsim");
-        let spec = fs_project::parse_sexpr_migrating(source).expect("radiation reference").decoded.spec;
+        let spec = fs_project::parse_sexpr_migrating(source)
+            .expect("radiation reference")
+            .decoded
+            .spec;
         let moved = super::with_inlet_temperature(&spec, 313.15);
-        let setup = moved.cooling.as_ref().and_then(|c| c.conduction.as_ref()).expect("conduction");
+        let setup = moved
+            .cooling
+            .as_ref()
+            .and_then(|c| c.conduction.as_ref())
+            .expect("conduction");
         let mut fluid_rows = 0;
         for boundary in &setup.boundaries {
             match &boundary.condition {
-                fs_project::spec::ThermalBoundaryCondition::Convection { reference_temperature, .. } => {
+                fs_project::spec::ThermalBoundaryCondition::Convection {
+                    reference_temperature,
+                    ..
+                } => {
                     fluid_rows += 1;
                     assert_eq!(reference_temperature.value, 313.15);
                 }
-                fs_project::spec::ThermalBoundaryCondition::AirflowConvection { inlet_temperature, .. } => {
+                fs_project::spec::ThermalBoundaryCondition::AirflowConvection {
+                    inlet_temperature,
+                    ..
+                } => {
                     fluid_rows += 1;
                     assert_eq!(inlet_temperature.value, 313.15);
                 }
@@ -14771,12 +14570,32 @@ mod tests {
             }
         }
         assert!(fluid_rows > 0, "the fixture declares a fluid boundary");
-        let surfaces = &setup.radiation.as_ref().expect("declared radiation").surfaces;
+        let surfaces = &setup
+            .radiation
+            .as_ref()
+            .expect("declared radiation")
+            .surfaces;
         assert!(!surfaces.is_empty());
-        assert!(surfaces.iter().all(|surface| surface.reservoir_temperature.value == 293.15));
+        assert!(
+            surfaces
+                .iter()
+                .all(|surface| surface.reservoir_temperature.value == 293.15)
+        );
         // The input project is untouched.
-        let original = spec.cooling.as_ref().and_then(|c| c.conduction.as_ref()).unwrap();
-        assert!(original.radiation.as_ref().unwrap().surfaces.iter().all(|surface| surface.reservoir_temperature.value == 293.15));
+        let original = spec
+            .cooling
+            .as_ref()
+            .and_then(|c| c.conduction.as_ref())
+            .unwrap();
+        assert!(
+            original
+                .radiation
+                .as_ref()
+                .unwrap()
+                .surfaces
+                .iter()
+                .all(|surface| surface.reservoir_temperature.value == 293.15)
+        );
     }
     use super::{
         CONDUCTION_MIN_DIHEDRAL_DEG, EVIDENCE_POLL_BYTES, EvidenceReadError, EvidenceUtf8Error,

@@ -1,0 +1,21 @@
+{
+  "schema": "frankensim-spine-e2e-receipt-v1",
+  "bead": "frankensim-rc-1109-root-3gc12.28.19",
+  "run": {
+    "script": "scripts/e2e/verify_cooling_kitchen_ledger_p0.sh",
+    "binary_provenance": "cargo-build-head",
+    "binary_sha256": "57ee2f630e3ffe574ffe6b2bb46b37cf98fc821c7082330012f7b5c1da9c6c75",
+    "head_sha": "694e1e7f7c84dd0fe325902e4e8846a78090a176",
+    "producer_merkle_root": "3b5b83a0ac22bfbb57ae53344e941815b2971e3d2e7790670bf0f5eb90bf5af1",
+    "host": "Darwin-arm64",
+    "recorded_utc": "2026-12-19T09:00:57Z"
+  },
+  "stages": [
+    {
+      "capability": "ledger.design-ledger",
+      "stage": "ledger-e2e",
+      "status": "executed",
+      "plan_or_run_hash": "f9b9e3180dad6410a7cfcdfba28467c6be37b4e06c3e3668f46b622a5798a7a3"
+    }
+  ]
+}

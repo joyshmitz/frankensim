@@ -1,3 +1,60 @@
+## Finite flexural detent
+
+`flexural_detent::Leaf` accepts a positive rectangular section, length,
+modulus and engagement below one fifth of the length. A positive penetration
+loads a frictionless Euler–Bernoulli cantilever. Its two work-conjugate forces
+follow from the bending energy. The first integral of the squared slope
+locates edge escape. The caller owns travel, inertia and the disposition of
+stored energy after release. The quasi-static law requires a positive contact
+abscissa and deflection below 55% of it. It makes no large-rotation claim.
+`try_rectangular` and `try_touch` return `None` for inadmissible input
+or unrepresentable loads. Separation gives a valid zero force. Escape
+also reports `released` so callers can latch it for the rest of a stroke.
+G1 checks work and integrated shortening. G3 varies rigidity.
+
+`Mount::linear` tilts the strip and varies its width and thickness
+linearly from the rectangular root. Each tip dimension must be between
+half and all of its root dimension. Travel and force use the guide axes.
+Station and bend use the local axes. The variable-section compliance,
+end slope and shortening use eight-point Gauss–Legendre integration.
+`bending` gives the root moment for a uniform strip. On a taper it
+bounds nominal bending stress at the loaded sections after division by
+the root section modulus. It omits stress concentrations, shear failure,
+fatigue and post-release vibration. G1 compares an inclined relay blade
+against the energy gradient and a tapered pawl against exact compliance,
+independent slope integration and a scan along the section.
+
+`Pawl` carries a uniform strip on a moving axle. `Return` waits for a
+nonnegative underside gap before applying reverse contact. It rotates
+both components of the elastic force and takes their moment about the
+axle. After one edge release the spring, preload and viscous drag bring
+the carrier back against an inelastic stop. Supply positive finite rise,
+inertia and stiffness, nonnegative preload and drag, and a time step that
+resolves the loaded rotation. Translation belongs to the caller. The
+model omits eccentric inertial coupling, sliding friction and the brief
+edge traverse. Remaining strip strain energy is lost on escape. G1 checks
+the wrench against the energy gradient. G0 checks clearance, single release
+and reseating on a feed pawl.
+
+`flexural_detent::rounded::Strip` replaces the point follower with
+a cylinder and a semicircular strip end. Each call takes SI geometry,
+free relative motion and the cylinder's translational and rolling
+compliances (m/N). It returns the reaction on the cylinder in N,
+tip bend in m and projected station in m. Subtract the original
+reach for signed clearance. The common normal may turn past the
+end while the strip is still pushing. Latch on `released`.
+
+The state carries the first bending coordinate and its speed plus
+the travel from quasistatic twist. The assumed bending shape is the
+static tip-load cubic. Each step projects onto that curved strip and
+solves a linearized unilateral constraint and Coulomb friction with
+implicit Euler. Resolve the tip frequency and traverse of the edge
+in time. This model omits higher modes, indentation of the two solids,
+large rotations and friction along the cylinder axis. It assumes a
+single contact approaching the working face from the root side.
+G1 checks a relay blade under a roller and the normal, stick and
+sliding reactions on a torsionally restrained feed pin in both directions.
+
 ## Analytic affine Hertz stopping, static hold and reversal
 
 The original rate-driven Hertz owner now recognizes invariant pure translation
@@ -2005,6 +2062,31 @@ source-card/patch replay mutation, and a no-target-field source scan.
 
 `tests/sw_calibration_law.rs` (no feature) covers the calibration curves: the eq. (13) curve equals `FrictionLaw::ShiftedPower` bit for bit, `Hyperbolic` maps to rounding, the eq. (13) calibration reproduces eq. (13) through Eq. (20) at relative 1e-12 and its steady sliding approaches eq. (13), an over-fast decay and the other laws refuse by name.
 
+## Sliding film with bounded diffusion memory
+
+`rosin_thermal::finite_memory` resolves two sliding contacts on a common
+reciprocal support. Each patch has a temperature and 36 diffusion rates
+on each side. `RosinContact::diffusive_layer` maps the thermal solids,
+radius and layer thickness into those coefficients. The API takes
+loads in N, velocities in m/s and mobility in (m/s)/N. It returns two
+tractions in N. A lifted edge contributes no new heat. A band drive,
+a sliding carriage or a fabric transport roller with a resin coating
+can present this interface. G0 checks heat input in partial slip, G1
+compares sliding friction to the direct power law and G3 swaps the
+detached edge. The steady fit extrapolates above 0.3 m/s and the yield
+table saturates at its 5 m/s endpoint. The bounded reduction carries
+none of the full-history model's error guarantees.
+
+`finite_memory::coupled_patches` uses the same branch and thermal update
+for unequal patch mobilities and two pairs coupled across a split backing.
+It evaluates the fractional power directly and continues cooling through
+separation. The four-patch reduction assumes a common cross-link between
+corresponding patches and positive definite even and odd reference blocks.
+It accepts only balanced velocities (residual below 1e-10 m/s) and commits
+all patch histories together. G1 checks reactions and lift on unequal rail
+shoes. G0 verifies that refusal leaves all four hot surfaces unchanged. G3
+varies substrate effusivity at 48 and 96 kHz.
+
 ## No-claim boundaries
 
 The rate-and-state and LuGre benchmarks carry synthetic parameters. The Smith
@@ -3607,3 +3689,112 @@ go through fs-system); a source whose law changes with temperature, named
 with words for the mapping; a friction state whose last load is not
 finite (it is not written). Not covered: a codec for any law but
 `FrictionLaw`.
+
+## Concentric and Sommerfeld Eccentric Journal Bearing Component (`journal::component::JournalBearing`)
+
+Gated behind `feature = "component"`, `journal::component::JournalBearing`
+exposes `JournalGeometry::resistance_factor_m3()` combined with the exact
+Sommerfeld (1904) full-film (`2*pi`) torque multiplier
+`M(epsilon) = 2 * (1 + 2 * epsilon^2) / ((2 + epsilon^2) * sqrt(1 - epsilon^2))`
+(`epsilon in [0, 1)`) as an `fs-ports` `Component` with `PortTangent` (`jvp`
+and `vjp`), zero-unknown `StageResidual`, and
+`STATE_CHARTER = "fs-tribo::journal::component::JournalBearing"`.
+Ports: `a` (`RotationalTorqueAngularVelocity`, `FlowIn`), `b`
+(`RotationalTorqueAngularVelocity`, `FlowIn`), `heat` (`Heat`, `EffortIn`).
+Supports both constant `mu` (declaring `output_input_mask = 0b011` and linear
+mechanical ports for `linear_core_cached` reuse) and live card-backed `mu(T)`
+through `fs_material::graph::ComponentParameterBlock` (`dynamic_viscosity` or
+`density * kinematic_viscosity`), using the card's own `axis_sensitivity` for
+exact `d(mu)/dT` and refusing outside the card's declared temperature validity
+domain. No claim: half-Sommerfeld cavitation rupture, squeeze-film radial
+dynamics, axial end leakage, or non-Newtonian shear thinning.
+
+## Ordered `fs-matdb` Dry-Tribology Bridge, Checkpointed Sessions, and Scale-Invariant Guards (`frankensim-ext-tribo-dry-baseline-tgbj`)
+
+- `matdb` binds immutable `fs-matdb::InterfaceSystemCard` and `fs-matdb::MaterialCard`
+  queries into `fs-tribo`'s dry-contact physics while retaining every
+  `PropertyUsageReceipt`, `ValidityDomain`, ordered `(surface_a, surface_b)`
+  content hash, and honest `InputAuthority` (`Estimated` when uncertainty is
+  `Unstated` or observation backing is absent; never fabricating `Validated`).
+- `query_dry_interface_card` enforces explicitly dry media (`is_explicitly_dry_medium`,
+  refusing lubricated/oil/grease/wet media and lubricated third bodies), supports
+  `Coulomb`, `VelocityDependent`, `Stribeck`, and `KineticOnly` rungs, and refuses
+  static-capacity queries on kinetic-only cards rather than inventing `static_mu = kinetic_mu`.
+- `hertz_reduced_modulus_pa`, `hertz_effective_radius_m`, `hertz_sphere_from_matdb`,
+  and `hertz_cylinder_from_matdb` derive checked elastic reduced moduli (`E > 0`,
+  `-1 < nu < 0.5`) and effective radii from material cards with full receipts.
+- `archard_hardness_from_matdb` requires pressure-valued `QuantityKind::IndentationHardness`
+  [Pa] with explicit `HardnessTestContext`, refusing empirical dimensionless scales
+  (Rockwell, Vickers, Brinell, Knoop, Shore) without empirical conversion.
+  `ArchardWearCard` binds explicit `WearCardAuthority` (`Validated` or `Estimated`).
+- `surface_thermal_from_matdb` derives `(k, alpha = k / (rho * c_p))` with receipts for
+  `HeatPartition::semi_infinite_surfaces` and `flash_temperature_candidate`.
+- `DryTribologySession` owns runtime tangential state, `WorkLedger`, `WearState`,
+  cumulative sliding distance, and strict-sequence step keys (never stored in `fs-matdb`),
+  with explicit step/work/wear budgets, cooperative cancellation, atomic rollback,
+  and integrity-checked deterministic checkpoint encode/decode.
+- `DryInterfaceSystemCard` now implements `TangentialLaw::encode_state`,
+  `decode_state`, and `identity_words` (binding the card's ordered identity,
+  authority, medium, law, and applicability bounds).
+- Scale-invariant guards: `TangentialSlip::new` refuses any out-of-plane normal
+  component relative to `speed` (not `speed.max(1.0)`), `DryInterfaceSystemCard::query`
+  refuses zero-vs-nonzero slip-speed mismatches and checks the actual slip magnitude
+  against applicability, and `DissipationStep`/`WorkLedger` scale energy closure
+  strictly by actual dissipated work (`0.0` at zero work).
+- Release no-mock E2 gate: `crates/fs-tribo/tests/tribology_dry_e2.rs` and
+  `tests/e2e/new_domains/contributions/tgbj/e2.toml` (`case_id = e2.tribology_dry`).
+
+## Releases of a driven stick-slip contact (`release_history`)
+
+- `releases` and `chatter` read the force history of a firm support at the end
+  of a taut line (belt, cable, slender shaft) along which a dry contact is
+  dragged. One clean release per period lowers that force by
+  `2 Z v / station`, with `Z` the characteristic impedance [kg/s], `v` the
+  speed [m/s] and `station` the distance from contact to support as a share of
+  the length. Neither the load nor the friction law enters.
+- `Chatter::wait` is the time in seconds until four clean periods in a row;
+  `Chatter::lost` the seconds spent on second releases and on periods without
+  any. `Chatter::cost` ranks starts: `lost + wait/4`.
+- The shares .275 (no release), .45 (second release) and .13 of a period
+  (distance between two releases) are thresholds of the reading, chosen, not
+  measured. They decide which start is called clean. They change no force.
+- Deterministic and pure. Histories shorter than six periods are not judged
+  and return zero.
+- Tests: a brake pad on a taut cable (exact kinematic fall, either sign of the
+  support, chatter that stops at a known period, sliding without release).
+- No claim: it does not say why a contact chatters, and a support that yields
+  by more than a small share of the line's own motion is outside it.
+
+## Lubrication Ladder: Reynolds Films, Elrod–Adams Cavitation, Mixed/Stribeck, Hamrock–Dowson EHL, and Surface Damage (`lubrication`, `frankensim-ext-tribo-lubrication-e1ob`)
+
+- `ResolvedLubricantState::from_matdb` resolves temperature/pressure-bound
+  `dynamic_viscosity` [Pa s], optional Barus `pressure_viscosity_coefficient`
+  [1/Pa], and optional `density` [kg/m^3] from `fs-matdb::MaterialCard` with full
+  `MaterialAnswer` provenance and refuses outside declared temperature or pressure
+  validity domains (`PressureEnvelopeExceeded` / `MatDbError`).
+- `solve_slider_closed_form`, `slider_closed_form_pressure_pa`, and
+  `solve_slider_fv` supply 1-D inclined-slider Reynolds closed forms and exact
+  flux-conserving finite-volume solves (`O(h^2)` convergence) with starvation /
+  minimum-gap breakdown refusals.
+- `solve_journal_full_sommerfeld_closed_form` and `solve_journal_elrod_adams`
+  supply the flooded `2*pi` Sommerfeld benchmark and a periodic finite-volume
+  Elrod–Adams complementarity solver (`p >= p_c`, `0 <= theta <= 1`,
+  `(p - p_c)(1 - theta) = 0`) enforcing cell-by-cell mass conservation across
+  cavitation rupture and reformation fronts, emitting force/torque/power/flow/mass-defect
+  QoIs and refusing starvation or clearance collapse.
+- `LoadSharingModelCard` and `evaluate_mixed_lubrication` compute smooth `C^2`
+  Tallian-lambda load sharing (`W_asp + W_film = W_total`) across continuous
+  `Boundary -> Mixed -> Hydrodynamic` Stribeck transitions, export the neutral
+  `LubricatedInterfaceReceipt` (traction/state/analytical tangents `dF/dU`, `dF/dh`),
+  and delegate heat partition and flash temperature directly to `fs-tribo`'s
+  shared dry-baseline `HeatPartition`, `flash_temperature_candidate`, and
+  `DissipationStep` owners.
+- `evaluate_hamrock_dowson_point` (NASA-TP-1342) and `evaluate_hamrock_dowson_line`
+  compute EHL `h_min` and `h_cen` under explicit `LubricationAuthority::ValidatedCorrelation`
+  (never `Verified`), refusing whenever any named dimensionless group (`U`, `G`,
+  `W`, or `k`) exits `HamrockDowsonValidityBounds`.
+- `SurfaceDamageModelCard` screens Blok scuffing margin, ISO/TS 6336-22
+  micropitting lambda safety factor, and ISO 281 / Lundberg–Palmgren `L_10`
+  subsurface pitting life (`LubricationAuthority::EstimatedModelCard`).
+- Release no-mock E3 gate: `crates/fs-tribo/tests/tribology_lubrication_e3.rs`
+  and `tests/e2e/new_domains/contributions/e1ob/e3.toml` (`case_id = e3.tribology_lubrication`).

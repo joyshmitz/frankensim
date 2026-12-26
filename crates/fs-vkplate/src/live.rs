@@ -1,7 +1,7 @@
-//! Real-time play: one kit piece on a grid `scale` times coarser than the offline reference,
-//! struck anywhere on its playing surface, stepped in blocks at the 48 kHz output rate, and not
-//! stepped at all while it is silent. Everything else (heads, shells, air, contacts, microphone)
-//! is the same solver as the offline renders.
+//! Streaming impact and force inputs on finite-difference structures.
+//! [Live::from_assembly] binds explicit body, contact and node indices to a
+//! physical trajectory. [Live::new] describes the browser presets using those
+//! same interfaces. Motion and pressure come from [Instrument::try_step].
 
 use crate::kit::{self, CymbalSpec, DrumSpec, Piece, BRONZE, OUT_RATE};
 use crate::materials::KitMaterials;
@@ -12,12 +12,153 @@ use std::sync::Arc;
 /// Every piece the live kit knows, in the order a drummer names them.
 pub const PIECES: [&str; 10] = ["kick", "snare", "snare-off", "tom-12", "tom-14", "hihat", "hihat-closed", "hihat-open", "crash", "ride"];
 
+/// An inactive contact already described by the assembly, or a new one
+/// between the probe and surface. Both use work-conjugate surface weights.
+#[derive(Clone, Copy, Debug)]
+pub enum ImpactInterface {
+    Existing(usize),
+    Create(Law),
+}
+
+/// Physical attachment of a free point mass to an impact surface. Body
+/// indices are supplied by the caller and independent of insertion order.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceImpact {
+    pub surface: usize,
+    pub probe: usize,
+    pub interface: ImpactInterface,
+    /// Radial extent for presentation and pointer gestures [m].
+    pub radius_m: f64,
+    /// Contact patch radius [m], zero for point interpolation.
+    pub footprint_m: f64,
+    /// Initial free flight above the instantaneous contact surface [m].
+    pub clearance_m: f64,
+}
+
+/// Another free point mass that can land on the surface of a [Live]: a second hammer head, a fingertip beside
+/// a thumb, one hailstone among others.
+#[derive(Clone, Copy, Debug)]
+pub struct Striker {
+    /// What moves with the place of contact [kg].
+    pub mass: f64,
+    pub contact: Law,
+    /// The load of its own soft matter as it lands side on, if it has any ([`crate::blunt_entry`]).
+    pub entry: Option<crate::blunt_entry::BluntEntry>,
+    /// Radius of its face [m]; zero is a point.
+    pub patch_m: f64,
+}
+
+impl Striker {
+    /// Five numbers, eight, nine or ten: mass [kg], F = k d^alpha (1 + mu d') in SI units, the radius of its face [m], then
+    /// the density [kg/m^3], radius and length [m] of the soft matter that it lands on side on, then the angle [rad]
+    /// between that side and the surface (0 if it is not given), then the radius [m] of the curve that the side has
+    /// along its length (straight if it is not given).
+    ///
+    /// # Errors
+    /// Refuses another count, a number that is not finite, soft matter without extent and an angle at which the end lands.
+    pub fn from_numbers(values: &[f64]) -> Result<Self, String> {
+        let wrong = || format!("a striker is five, eight, nine or ten finite numbers, not {values:?}");
+        if values.iter().any(|v| !v.is_finite()) { return Err(wrong()); }
+        let (&[mass, k, alpha, mu, patch_m], soft) = values.split_first_chunk::<5>().ok_or_else(wrong)?;
+        let entry = match *soft {
+            [] => None,
+            [density, radius, length] => Some(crate::blunt_entry::BluntEntry::new(density, radius, length)?),
+            [density, radius, length, pitch] => Some(crate::blunt_entry::BluntEntry::new(density, radius, length)?.pitched(pitch)?),
+            [density, radius, length, pitch, along] => Some(crate::blunt_entry::BluntEntry::new(density, radius, length)?.curved(along, pitch)?),
+            _ => return Err(wrong()),
+        };
+        Ok(Self { mass, contact: Law::Power { k, alpha, mu }, entry, patch_m })
+    }
+}
+
+/// A signed force port on an assembly. Each (body, node, ratio) contributes
+/// ratio × displacement to the measured travel and receives ratio × force.
+/// Keep the handle with its assembly and clone them together.
 #[derive(Clone)]
-struct HiHatPedal {
-    rod: usize,
+pub struct ForceActuator {
+    patch: Vec<(usize, usize, f64)>,
     drive: usize,
     transition_end: f64,
     transition_seconds: f64,
+}
+
+impl ForceActuator {
+    /// Attach unloaded. Opposite signs allow an internal push-pull pair.
+    /// Ratios may include a lever advantage, so they need not sum to one.
+    pub fn attach(ins: &mut Instrument, patch: &[(usize, usize, f64)]) -> Result<Self, String> {
+        let mut nodes = std::collections::BTreeSet::new();
+        for &(body, node, ratio) in patch {
+            if !ins.bodies.get(body).is_some_and(|b| node < b.n)
+                || !ratio.is_finite() || !nodes.insert((body, node)) {
+                return Err("need distinct actuator nodes and finite force ratios".into());
+            }
+        }
+        if !patch.iter().any(|&(_, _, ratio)| ratio != 0.) {
+            return Err("need a nonzero force ratio".into());
+        }
+        let drive = ins.drives.len();
+        ins.drives.extend(patch.iter().map(|&(body, node, _)| Drive { body, node, knots: vec![(0., 0.)] }));
+        Ok(Self { patch: patch.to_vec(), drive, transition_end: ins.time(), transition_seconds: 0. })
+    }
+
+    fn drives<'a>(&self, ins: &'a Instrument) -> Result<&'a [Drive], String> {
+        ins.drives.get(self.drive..).and_then(|d| d.get(..self.patch.len()))
+            .filter(|ds| ds.iter().zip(&self.patch).all(|(d, &(b, n, _))| {
+                d.body == b && d.node == n && ins.bodies.get(b).is_some_and(|body| n < body.w.len())
+            })).ok_or_else(|| "force actuator was modified externally".to_string())
+    }
+
+    /// Current displacement conjugate to the applied force [m].
+    pub fn displacement_m(&self, ins: &Instrument) -> Result<f64, String> {
+        self.drives(ins)?;
+        let x: f64 = self.patch.iter().map(|&(b, i, r)| r * ins.bodies[b].w[i]).sum();
+        if !x.is_finite() { return Err("nonfinite actuator displacement".into()); }
+        Ok(x)
+    }
+
+    /// Interrupt any current ramp from its present load. Validate every
+    /// coordinate before changing any. Returns false for a repeated command.
+    pub fn schedule(&mut self, ins: &mut Instrument, force_n: f64, transition_seconds: f64) -> Result<bool, String> {
+        if !force_n.is_finite() {
+            return Err("external force must be finite [N]".into());
+        }
+        if !transition_seconds.is_finite() || transition_seconds < 0.0 {
+            return Err("force transition must be finite and nonnegative [s]".into());
+        }
+        let now = ins.time();
+        let end = now + transition_seconds;
+        if !end.is_finite() || (transition_seconds > 0.0 && end <= now) {
+            return Err("force transition is outside the integration clock's range".into());
+        }
+        let mut held = self.transition_end <= now;
+        let mut repeated = self.transition_seconds == transition_seconds;
+        for (drive, &(_, _, ratio)) in self.drives(ins)?.iter().zip(&self.patch) {
+            let current = drive.at(now);
+            let target = ratio * force_n;
+            if !target.is_finite() || !current.is_finite()
+                || (transition_seconds > 0.0 && !(target - current).is_finite()) {
+                return Err("force ramp is not representable".into());
+            }
+            held &= current == target;
+            repeated &= drive.knots.last().is_some_and(|&(_, f)| f == target);
+        }
+        if held || repeated { return Ok(false); }
+        for (drive, &(_, _, ratio)) in ins.drives[self.drive..].iter_mut().zip(&self.patch) {
+            let current = drive.at(now);
+            drive.knots.clear();
+            if transition_seconds > 0.0 { drive.knots.push((now, current)); }
+            drive.knots.push((end, ratio * force_n));
+        }
+        self.transition_end = end;
+        self.transition_seconds = transition_seconds;
+        Ok(true)
+    }
+
+    /// The ramp under way, out or in. Its knots belong to the instrument's drives.
+    pub(crate) fn pass_on(&mut self, c: &mut crate::suspended::Carry) -> Result<(), String> {
+        c.real(&mut self.transition_end)?;
+        c.real(&mut self.transition_seconds)
+    }
 }
 
 /// A clone holds every bit of the piece's state, so it steps exactly as the original would from
@@ -27,23 +168,42 @@ struct HiHatPedal {
 pub struct Live {
     pub ins: Instrument,
     pub name: String,
-    /// The struck body (batter head, top hi-hat shell, cymbal) and its radius [m].
+    /// The struck body and its radial extent [m].
     pub target: usize,
     pub radius: f64,
     /// (point-mass body, contact) slots shared by successive, non-overlapping impacts.
-    strikers: Vec<(usize, usize)>,
+    pub(crate) strikers: Vec<(usize, usize)>,
+    /// Further kinds of striker, each with its own slots of the same sort, made as they are needed.
+    pub(crate) kinds: Vec<(Striker, Vec<(usize, usize)>, Option<crate::unresolved_dimple::UnresolvedDimple>)>,
     oversample: usize,
-    decimator: StreamingDecimator,
+    /// Output frames per step of a solver slower than its output, and how many of them the last step has given.
+    pub(crate) frames_per_step: usize,
+    pub(crate) phase: usize,
+    pub(crate) heard: OutputFilter,
+    /// Further receivers of the same solve, each with its own filter and
+    /// its pressure [Pa] at the last frame. They change nothing that is heard
+    /// at the first and never wake or keep awake the piece.
+    pub(crate) others: Vec<(OutputFilter, f64)>,
     /// Striker face radius (a felt beater) or 0 for a stick tip.
     foot: f64,
-    asleep: bool,
-    quiet_samples: usize,
-    ke_peak: f64,
-    sleep_frames: usize,
-    sleep_peak: f64,
-    sleep_force: f64,
-    /// One movable pair of cymbals. Fixed open/closed presets retain their original geometry.
-    pedal: Option<HiHatPedal>,
+    clearance_m: f64,
+    /// Browser presets may suspend a settled, unforced interval. An arbitrary
+    /// measurement rig can have long propagation delays or future drive knots.
+    suspend_when_quiet: bool,
+    /// What the struck sheet's grid lacks under the probe's own patch.
+    dimple: Option<crate::unresolved_dimple::UnresolvedDimple>,
+    /// The body that holds the struck plate's short waves (`short_waves`).
+    short: Option<usize>,
+    /// Rate at which a drag in proportion to mass stops all motion while an initial load settles [1/s].
+    settling_drag: Option<f64>,
+    pub(crate) asleep: bool,
+    pub(crate) quiet_samples: usize,
+    pub(crate) ke_peak: f64,
+    pub(crate) sleep_frames: usize,
+    pub(crate) sleep_peak: f64,
+    pub(crate) sleep_force: f64,
+    /// Optional external nodal force with an independently scheduled ramp.
+    pub(crate) pedal: Option<ForceActuator>,
     /// Kinetic energy of every elastic body after the last block [J].
     pub kinetic: f64,
     /// Largest contact force of the last block [N].
@@ -54,13 +214,19 @@ pub struct Live {
     atmosphere_source: Option<Arc<GasRecord>>,
 }
 
+/// Most receivers one streaming solve can carry.
+pub const MAX_RECEIVERS: usize = 48;
 /// Stays awake this long after the motion has died away.
 const QUIET_S: f64 = 0.3;
 const SLEEP_FRAMES: usize = 128;
 const HIHAT_PREPARE_MIN_S: f64 = 0.5;
 const HIHAT_PREPARE_EXTRA_S: f64 = 8.0;
 
-fn gas_record(record: &str) -> Result<GasState, String> {
+/// The state a declarative gas record describes: `T_K P_Pa RH`, or a mixture of species.
+///
+/// # Errors
+/// Refuses a malformed record and a state outside the gas model.
+pub fn gas_record(record: &str) -> Result<GasState, String> {
     let mut fields = record.split_ascii_whitespace();
     let gas = fs_material::gas_species::input::read_gas_state(&mut fields, None)
         .map_err(|e| e.to_string())?;
@@ -97,7 +263,7 @@ impl Live {
         if !initial_pedal_n.is_finite() || initial_pedal_n < 0.0 {
             return Err("hi-hat pedal force must be finite and nonnegative [N]".into());
         }
-        if self.name != "hihat" || self.pedal.is_none() {
+        if !self.suspend_when_quiet || self.pedal.is_none() {
             return Err("pedal preparation requires the shared hihat instrument".into());
         }
         if self.strokes != 0 || !self.ins.strikes.is_empty() {
@@ -122,6 +288,7 @@ impl Live {
         let mut scratch = [0.0; SLEEP_FRAMES];
         // Ordinary rendering preserves all physical and causal output state.
         // Only its unchanged quiet gate may stop the motion and clear its filter.
+        let kept = self.settling_drag.map(|rate| (-rate * SLEEP_FRAMES as f64 / OUT_RATE).exp());
         while rendered < minimum || !self.asleep() {
             if rendered == limit {
                 return Err(format!("hi-hat initial load did not become quiescent within {} s",
@@ -129,11 +296,17 @@ impl Live {
             }
             let boundary = if rendered < minimum { minimum } else { limit };
             let count = scratch.len().min(boundary - rendered);
-            self.render(&mut scratch[..count], 1.0);
+            self.try_render(&mut scratch[..count], 1.0)
+                .map_err(|error| format!("hi-hat initial load failed after {rendered} frames: {error}"))?;
             if scratch[..count].iter().any(|sample| !sample.is_finite()) || !self.kinetic.is_finite() {
                 return Err("hi-hat initial load produced nonfinite state during preparation".into());
             }
             rendered += count;
+            let Some(kept) = kept.filter(|_| self.pedal.as_ref().is_none_or(|p| self.ins.time() >= p.transition_end)) else { continue };
+            for body in &mut self.ins.bodies {
+                for (before, now) in body.wp.iter_mut().zip(&body.w) { *before = now - kept * (now - *before); }
+                body.sync();
+            }
         }
         Ok(())
     }
@@ -223,11 +396,11 @@ impl Live {
             };
             Ok((piece, c.radius, 0.0))
         };
-        let rim = kit::HIHAT_RIM_LAW;
+        let rim = *kit::HIHAT_RIM_LAW;
         let hat = kit::hihat_spec().0.radius;
         let hihat = |gap, pedal| match materials {
-            Some(m) => kit::hihat_grid_mu_with_materials(gap, pedal, &[], rim, 0.8, scale, kit::BRONZE_RIM_FRICTION, gas, m),
-            None => kit::hihat_grid_mu_with_gas(gap, pedal, &[], rim, 0.8, scale, kit::BRONZE_RIM_FRICTION, gas),
+            Some(m) => kit::hihat_grid_mu_with_materials(gap, pedal, &[], rim, 0.8, scale, *kit::BRONZE_RIM_FRICTION, gas, m),
+            None => kit::hihat_grid_mu_with_gas(gap, pedal, &[], rim, 0.8, scale, *kit::BRONZE_RIM_FRICTION, gas),
         };
         let (mut p, radius, foot) = match piece {
             "kick" => drum(kit::kick())?,
@@ -242,62 +415,173 @@ impl Live {
             "ride" => cym(kit::ride())?,
             other => return Err(format!("unknown piece {other}")),
         };
-        let (ratio, who) = p.instrument.stability();
-        if ratio >= 0.95 {
-            return Err(format!("{piece}: leapfrog unstable at scale {scale} ({ratio:.3}, {who})"));
-        }
         let ins = &mut p.instrument;
         let stick = ins.bodies.len() - 1; // every kit piece adds its striker last
-        let target = 0; // batter head, top hi-hat shell or the cymbal itself
-        let contact = if ins.contacts.last().is_some_and(|c| c.b.iter().any(|&(b, _, _)| b == stick)) {
-            ins.contacts.len() - 1 // a drum's striker contact (inactive until the first stroke)
+        let interface = if ins.contacts.last().is_some_and(|c| c.b.iter().any(|&(b, _, _)| b == stick)) {
+            ImpactInterface::Existing(ins.contacts.len() - 1)
         } else {
             // hi-hats and cymbals: one stick contact, moved to wherever the next stroke lands
             let tip = if matches!(piece, "hihat" | "hihat-open" | "hihat-closed") {
-                kit::HIHAT_STICK_TIP_RADIUS_M
+                *kit::HIHAT_STICK_TIP_RADIUS_M
             } else if piece == "ride" { 0.004 } else if piece == "crash" { 0.008 } else { 0.005 };
             let law = materials.map_or_else(|| kit::hertz_stick(tip, BRONZE.0, BRONZE.1), KitMaterials::impact_law);
-            let mut c = Contact::new(vec![(target, 0, 1.0)], vec![(stick, 0, 1.0)], 0.0, law);
-            c.active = false;
-            ins.contacts.push(c);
-            ins.contacts.len() - 1
+            ImpactInterface::Create(law)
         };
         // Closed rim contacts frequently reach a rounded Newton fixed point.
         // Open-rim chatter keeps its existing solve policy.
         if piece == "hihat-closed" {
-            for rim in &mut ins.contacts[..contact] {
+            for rim in &mut ins.contacts {
                 rim.fixed_point_exit = true;
             }
         }
-
-        // Snare-wire preload retains its existing path. Loaded hi-hats settle
-        // below through Live::render, including the microphone/decimator history.
-        let settle = if piece == "hihat-closed" { 0 } else {
-            (p.settle * p.instrument.rate).round() as usize
-        };
-        let mut out = [0.0; 1];
-        for _ in 0..settle {
-            p.instrument.step(&mut out);
-        }
-        let pedal = if piece == "hihat" {
-            let rod = p.instrument.bodies.iter().position(|b| b.name == "rod")
+        let force_node = if piece == "hihat" {
+            let rod = ins.bodies.iter().position(|b| b.name == "rod")
                 .ok_or_else(|| "shared hi-hat is missing its pull rod".to_string())?;
-            let drive = p.instrument.drives.len();
-            p.instrument.drives.push(Drive { body: rod, node: 0, knots: vec![(0.0, 0.0)] });
-            Some(HiHatPedal { rod, drive, transition_end: p.instrument.time(), transition_seconds: 0.0 })
+            Some((rod, 0))
         } else { None };
-        let mut live = Live {
-            ins: p.instrument, name: piece.into(), target, radius, strikers: vec![(stick, contact)], foot,
-            oversample: p.oversample, decimator: StreamingDecimator::new(p.oversample),
-            asleep: false, quiet_samples: 0, ke_peak: 0.0, kinetic: 0.0, force: 0.0, strokes: 0,
-            sleep_frames: 0, sleep_peak: 0.0, sleep_force: 0.0,
-            pedal,
-            atmosphere_source: None,
+        // The loaded rim uses the full receiver clock while it settles.
+        let preload_s = if piece == "hihat-closed" { 0.0 } else { p.settle };
+        let binding = SurfaceImpact {
+            surface: 0, probe: stick, interface, radius_m: radius,
+            footprint_m: foot, clearance_m: 2e-4,
         };
+        let mut live = Self::from_assembly(p.instrument, binding, force_node, preload_s)
+            .map_err(|error| format!("{piece} at scale {scale}: {error}"))?;
+        live.name = piece.into();
+        live.suspend_when_quiet = true;
         if piece == "hihat-closed" {
             live.settle_initial_hihat_load()?;
         }
         Ok(live)
+    }
+
+    /// Bind a cold mechanical assembly with its pressure receivers. The first
+    /// is the one that is rendered; `other_pressures` reads the rest. The
+    /// optional external force targets an arbitrary (body, node) coordinate.
+    /// The physical clock determines the integer decimation ratio. A preload
+    /// advances the unstruck solver, retaining its full delay history. The
+    /// assembly clock continues through silent blocks, including free flight.
+    pub fn from_assembly(mut ins: Instrument, impact: SurfaceImpact,
+        force_node: Option<(usize, usize)>, preload_s: f64) -> Result<Live, String> {
+        let SurfaceImpact { surface: target, probe: stick, interface,
+            radius_m: radius, footprint_m: foot, clearance_m } = impact;
+        let Some((oversample, frames_per_step)) = kit::clock_ratio(ins.rate) else {
+            return Err(format!("a solver at {} Hz cannot be read at {OUT_RATE} Hz: it takes 1 to 32 steps per output frame, or 2 to 4 frames per step", ins.rate));
+        };
+        if !(1..=MAX_RECEIVERS).contains(&ins.mics.len()) || ins.step_index != 0 || !ins.strikes.is_empty()
+            || !preload_s.is_finite() || !(0.0..=8.5).contains(&preload_s)
+        {
+            return Err("need a cold assembly, 1 to 48 pressure receivers and 0..=8.5 s preload".into());
+        }
+        let Some(surface) = ins.bodies.get(target) else { return Err("missing impact surface".into()) };
+        let Some(probe) = ins.bodies.get(stick) else { return Err("missing probe mass".into()) };
+        if target == stick || surface.n < 2 || surface.xy.len() != surface.n
+            || !surface.xy.iter().flatten().all(|x| x.is_finite()) || !surface.h.is_finite() || surface.h <= 0.0
+            || !radius.is_finite() || radius <= 0.0 || !foot.is_finite() || foot < 0.0
+            || !clearance_m.is_finite() || clearance_m < 0.0 || probe.n != 1 || probe.radiates
+            || probe.mass.len() != 1 || !probe.mass[0].is_finite() || probe.mass[0] <= 0.0
+        {
+            return Err("impact requires a surface, a separate free point mass and finite geometry".into());
+        }
+        if let Some((body, node)) = force_node {
+            if body == stick || !ins.bodies.get(body).is_some_and(|b| node < b.n) {
+                return Err("external force node must belong to the structure".into());
+            }
+        }
+        let name = surface.name.clone();
+        let contact = match interface {
+            ImpactInterface::Existing(index) => {
+                let Some(c) = ins.contacts.get(index) else { return Err("missing probe contact".into()) };
+                if c.active || c.b != [(stick, 0, 1.0)] || c.a.iter().any(|&(b, i, _)| b != target || i >= surface.n)
+                    || c.crush.is_some() || c.retardation_s.is_some() {
+                    return Err("need an inactive surface-to-probe power contact".into());
+                }
+                index
+            }
+            ImpactInterface::Create(law) => {
+                let mut c = Contact::new(vec![(target, 0, 1.0)], vec![(stick, 0, 1.0)], 0.0, law);
+                c.active = false;
+                ins.contacts.push(c);
+                ins.contacts.len() - 1
+            }
+        };
+        let Law::Power { k, alpha, mu } = ins.contacts[contact].law;
+        if !k.is_finite() || k <= 0.0 || !alpha.is_finite() || alpha < 1.0 || !mu.is_finite() || mu < 0.0 {
+            return Err("need a positive power-law stiffness, exponent >= 1 and nonnegative loss".into());
+        }
+        ins.validate_mutual_radiation()?;
+        ins.validate_bending_loss_clock()?;
+        let (ratio, who) = ins.stability();
+        if !ratio.is_finite() || ratio >= 0.95 {
+            return Err(format!("leapfrog unstable ({ratio:.3}, {who})"));
+        }
+        let mut out = vec![0.0; ins.mics.len()];
+        for _ in 0..(preload_s * ins.rate).round() as usize {
+            ins.try_step(&mut out).map_err(|error| format!("initial load failed: {error}"))?;
+        }
+        let pedal = force_node.map(|(body, node)| ForceActuator::attach(&mut ins, &[(body, node, 1.)])).transpose()?;
+        let others = (1..ins.mics.len()).map(|_| (OutputFilter::new(oversample, frames_per_step), 0.0)).collect();
+        Ok(Live {
+            others,
+            ins, name, target, radius, strikers: vec![(stick, contact)], kinds: Vec::new(), foot, clearance_m,
+            oversample, frames_per_step, phase: 0, heard: OutputFilter::new(oversample, frames_per_step),
+            suspend_when_quiet: false, dimple: None, short: None, asleep: false, quiet_samples: 0, ke_peak: 0.0,
+            kinetic: 0.0, force: 0.0, strokes: 0,
+            settling_drag: None, sleep_frames: 0, sleep_peak: 0.0, sleep_force: 0.0,
+            pedal,
+            atmosphere_source: None,
+        })
+    }
+
+    /// With its shape passes on a quarter of the grid where the piece allows it: the same physics in other last
+    /// bits ([`Instrument::fold_mirror_images`]).
+    #[must_use]
+    pub fn folding_mirrors(mut self) -> Live {
+        self.ins.fold_mirror_images();
+        self
+    }
+
+    /// An initial load settles against a drag in proportion to mass (dynamic relaxation, Day 1965) that alone would
+    /// stop a motion at `rate` [1/s]. Pressed rims ring for many seconds and only the rest they come to is wanted; near
+    /// critical for the slowest motion, the load sinking on its spring, the drag brings that rest soonest. It acts
+    /// in no other call.
+    #[must_use]
+    pub fn settling_by_drag(mut self, rate: f64) -> Live {
+        self.settling_drag = Some(rate);
+        self
+    }
+
+    /// Every stroke sinks into the struck sheet as its own round patch of radius `patch_m` would, also where
+    /// that is smaller than the grid's cell (`unresolved_dimple`). Such a stroke lands on nine nodes
+    /// ([`Body::spline_footprint`]): on fewer the sheet is as stiff or as soft as the place between the nodes makes
+    /// it, and a hard body bounces on a single one. Strikers added later sink by their own patches.
+    ///
+    /// # Errors
+    /// Refuses a surface without tension, whose grid already holds the give under a point.
+    pub fn giving_under_patch(mut self, patch_m: f64) -> Result<Live, String> {
+        self.dimple = Some(crate::unresolved_dimple::UnresolvedDimple::new(&self.ins.bodies[self.target], patch_m)?);
+        Ok(self)
+    }
+
+    /// Every stroke also drives body `short`, the struck plate's waves that its grid cannot carry
+    /// ([`Body::short_waves`]).
+    ///
+    /// # Errors
+    /// Refuses a body that is not there or holds no such waves.
+    pub fn with_short_waves(mut self, short: usize) -> Result<Live, String> {
+        if !self.ins.bodies.get(short).is_some_and(|b| !b.short_wave_hz().is_empty()) {
+            return Err(format!("body {short} holds no short waves"));
+        }
+        self.short = Some(short);
+        Ok(self)
+    }
+
+    /// Stop stepping while nothing moves, until the next stroke or force: for a player, whose instruments
+    /// are silent most of the time. Not for a measurement, whose receivers may still wait for a late sound.
+    #[must_use]
+    pub fn sleeping_when_quiet(mut self) -> Live {
+        self.suspend_when_quiet = true;
+        self
     }
 
     /// Prescribe downward force on the shared hi-hat's pull rod [N], ramped from its
@@ -310,35 +594,18 @@ impl Live {
         if !force_n.is_finite() || force_n < 0.0 {
             return Err("hi-hat pedal force must be finite and nonnegative [N]".into());
         }
-        if !transition_seconds.is_finite() || transition_seconds < 0.0 {
-            return Err("hi-hat pedal transition must be finite and nonnegative [s]".into());
-        }
-        let now = self.ins.time();
-        let end = now + transition_seconds;
-        if !end.is_finite() || (transition_seconds > 0.0 && end <= now) {
-            return Err("hi-hat pedal transition is outside the integration clock's range".into());
-        }
+        self.schedule_force(-force_n, transition_seconds)
+    }
+
+    /// Prescribe signed force in the actuator's displacement coordinate [N].
+    /// Interrupting a ramp reads the current force before replacing its knots.
+    pub fn schedule_force(&mut self, force_n: f64, transition_seconds: f64) -> Result<(), String> {
         let pedal = self.pedal.as_mut().ok_or_else(||
-            "pedal control requires the shared hihat instrument".to_string())?;
-        let drive = self.ins.drives.get_mut(pedal.drive).filter(|d| d.body == pedal.rod && d.node == 0)
-            .ok_or_else(|| "shared hi-hat pedal drive was modified externally".to_string())?;
-        let current = drive.at(now);
-        if pedal.transition_end <= now && current == -force_n {
-            return Ok(());
+            "this assembly has no force actuator".to_string())?;
+        if pedal.schedule(&mut self.ins, force_n, transition_seconds)? {
+            self.asleep = false;
+            self.quiet_samples = 0;
         }
-        if pedal.transition_seconds == transition_seconds
-            && drive.knots.last().is_some_and(|&(_, target)| target == -force_n) {
-            return Ok(());
-        }
-        drive.knots = if transition_seconds == 0.0 {
-            vec![(now, -force_n)]
-        } else {
-            vec![(now, current), (end, -force_n)]
-        };
-        pedal.transition_end = end;
-        pedal.transition_seconds = transition_seconds;
-        self.asleep = false;
-        self.quiet_samples = 0;
         Ok(())
     }
 
@@ -346,24 +613,108 @@ impl Live {
     /// moving at `speed` [m/s]; it lands on the next step. Overlapping impacts get separate
     /// strikers on the same surface, including calls made before any samples are rendered.
     pub fn strike(&mut self, x: f64, y: f64, speed: f64) {
-        let speed = speed.clamp(0.05, 12.0);
+        // Pointer controls retain their radius and speed envelope; what lies outside it lands nowhere.
+        let _ = self.land(None, x, y, speed);
+    }
+
+    /// Give this piece another kind of striker and return its number for [`Live::strike_by`].
+    ///
+    /// # Errors
+    /// Refuses a mass that is not positive and finite and a patch that is negative or not finite.
+    pub fn add_striker(&mut self, striker: Striker) -> Result<usize, String> {
+        if !(striker.mass > 0.0 && striker.mass.is_finite() && striker.patch_m >= 0.0 && striker.patch_m.is_finite()) {
+            return Err("a striker needs a positive finite mass and a nonnegative finite patch".into());
+        }
+        let dimple = match self.dimple {
+            Some(_) if striker.patch_m > 0.0 =>
+                Some(crate::unresolved_dimple::UnresolvedDimple::new(&self.ins.bodies[self.target], striker.patch_m)?),
+            _ => None,
+        };
+        self.kinds.push((striker, Vec::new(), dimple));
+        Ok(self.kinds.len() - 1)
+    }
+
+    /// [`Live::strike`] with a striker of another kind.
+    ///
+    /// # Errors
+    /// Refuses a kind that was never added, a place that is not finite and a speed that is not positive.
+    pub fn strike_by(&mut self, kind: usize, x: f64, y: f64, speed: f64) -> Result<(), String> {
+        if kind >= self.kinds.len() { return Err(format!("no striker {kind}: this piece was given {}", self.kinds.len())); }
+        self.land(Some(kind), x, y, speed)
+    }
+
+    fn land(&mut self, kind: Option<usize>, x: f64, y: f64, speed: f64) -> Result<(), String> {
+        if !speed.is_finite() || speed <= 0.0 || !x.is_finite() || !y.is_finite() {
+            return Err("need a finite place and a positive finite speed".into());
+        }
+        let speed = speed.min(12.0);
         let r = (x * x + y * y).sqrt();
+        if !r.is_finite() { return Err("need a finite place".into()); }
         let lim = 0.97 * self.radius;
         let (x, y) = if r > lim { (x * lim / r, y * lim / r) } else { (x, y) };
-        let fp = self.ins.bodies[self.target].footprint(x, y, self.foot);
+        let patch_m = kind.map_or(self.foot, |k| self.kinds[k].0.patch_m);
+        let sheet = &self.ins.bodies[self.target];
+        // A patch that the grid cannot tell from a point is laid on nine nodes, and the dent makes up the rest.
+        let fp = kind.map_or(self.dimple.as_ref(), |k| self.kinds[k].2.as_ref())
+            .and_then(|dimple| sheet.spline_footprint(x, y).filter(|nine| dimple.missing(sheet, nine) > 0.0))
+            .unwrap_or_else(|| sheet.footprint(x, y, patch_m));
+        self.launch(kind, &fp, speed)?;
+        if let Some(short) = self.short {
+            let waves = &self.ins.bodies[short];
+            let (grid, shapes) = (waves.long_waves_at(&fp), waves.short_waves_at(x, y, patch_m));
+            let landing = self.ins.strikes.last().map(|s| s.contact);
+            if let Some(contact) = landing {
+                let on_grid = grid.into_iter().map(|(node, w)| (self.target, node, w));
+                self.ins.contacts[contact].a = on_grid.chain(shapes.into_iter().map(|(mode, w)| (short, mode, w))).collect();
+            }
+        }
+        Ok(())
+    }
+
+    /// Launch a point probe at the supplied speed [m/s]. Each pair gives a
+    /// surface node and its share of the normal traction. The same weights
+    /// interpolate displacement and distribute the equal and opposite force.
+    pub fn launch_probe(&mut self, patch: &[(usize, f64)], speed: f64) -> Result<(), String> {
+        self.launch(None, patch, speed)
+    }
+
+    fn launch(&mut self, kind: Option<usize>, patch: &[(usize, f64)], speed: f64) -> Result<(), String> {
+        let surface = self.ins.bodies.get(self.target).ok_or("missing impact surface")?;
+        let mass = kind.map_or(self.ins.bodies[self.strikers[0].0].mass[0], |k| self.kinds[k].0.mass);
+        if speed <= 0.0 || !(0.5 * mass * speed * speed).is_finite()
+            || patch.is_empty()
+            || patch.iter().any(|&(node, w)| node >= surface.n || !w.is_finite() || w < 0.0)
+            || (patch.iter().map(|&(_, w)| w).sum::<f64>() - 1.0).abs() > 8.0 * f64::EPSILON * patch.len() as f64
+        {
+            return Err("need a positive finite impact speed and nonnegative surface weights summing to one".into());
+        }
         let t = self.ins.time();
         self.ins.strikes.retain(|s| !s.done);
-        let (stick, contact) = self.available_striker();
+        let (stick, contact) = self.available_striker(kind);
         let c = &mut self.ins.contacts[contact];
-        c.a = fp.into_iter().map(|(k, w)| (self.target, k, w)).collect();
-        self.ins.strikes.push(Strike { time: t, striker: stick, contact, speed, clear: 2e-4, done: false });
+        if let Some(dimple) = kind.map_or(self.dimple.as_ref(), |k| self.kinds[k].2.as_ref()) {
+            c.series_compliance = dimple.missing(&self.ins.bodies[self.target], patch);
+        }
+        c.a = patch.iter().map(|&(k, w)| (self.target, k, w)).collect();
+        self.ins.strikes.push(Strike { time: t, striker: stick, contact, speed, clear: self.clearance_m, done: false });
         self.asleep = false;
         self.quiet_samples = 0;
         self.strokes += 1;
+        Ok(())
     }
 
-    fn available_striker(&mut self) -> (usize, usize) {
-        for &(stick, contact) in &self.strikers {
+    /// Swing a rod of this assembly onto everything in `touches` (see `Instrument::swing`), the
+    /// first of them at `speed` [m/s]. The usual striker keeps its own flight.
+    pub fn swing(&mut self, rod: &swung_rod::FreeRod, body: usize, pivot: f64, speed: f64, touches: &[swung_rod::Touch]) -> Result<(), String> {
+        self.ins.swing(rod, body, pivot, speed, self.clearance_m, touches)?;
+        self.asleep = false;
+        self.quiet_samples = 0;
+        self.strokes += 1;
+        Ok(())
+    }
+
+    fn available_striker(&mut self, kind: Option<usize>) -> (usize, usize) {
+        for &(stick, contact) in kind.map_or(&self.strikers, |k| &self.kinds[k].1) {
             if self.ins.strikes.iter().any(|s| !s.done && s.striker == stick) {
                 continue;
             }
@@ -391,19 +742,30 @@ impl Live {
             }
         }
 
+        self.add_slot(kind)
+    }
+
+    /// One more striker of this kind, waiting, with its contact.
+    pub(crate) fn add_slot(&mut self, kind: Option<usize>) -> (usize, usize) {
         // Only a non-radiating point mass and its contact are added. Surface indices and
         // microphone taps remain valid; re-preparing the instrument would erase its delay
         // buffers. The contact queue already grows its per-body marks when bodies are added.
         let (template_stick, template_contact) = self.strikers[0];
-        let mass = self.ins.bodies[template_stick].mass[0];
+        let mass = kind.map_or(self.ins.bodies[template_stick].mass[0], |k| self.kinds[k].0.mass);
         let stick = self.ins.add(Body::point("striker", mass));
         let template = &self.ins.contacts[template_contact];
-        let mut c = Contact::new(Vec::new(), vec![(stick, 0, 1.0)], template.gap, template.law);
+        let (law, entry) = kind.map_or((template.law, template.entry), |k| (self.kinds[k].0.contact, self.kinds[k].0.entry));
+        let mut c = Contact::new(Vec::new(), vec![(stick, 0, 1.0)], template.gap, law);
+        c.entry = entry;
+        c.series_compliance = if kind.is_none() { template.series_compliance } else { 0.0 };
         c.fixed_point_exit = template.fixed_point_exit;
         c.active = false;
         self.ins.contacts.push(c);
         let contact = self.ins.contacts.len() - 1;
-        self.strikers.push((stick, contact));
+        match kind {
+            None => self.strikers.push((stick, contact)),
+            Some(k) => self.kinds[k].1.push((stick, contact)),
+        }
         (stick, contact)
     }
 
@@ -415,20 +777,45 @@ impl Live {
     /// operators and last solved physical state. Does not advance playback.
     pub fn instrument(&self) -> &Instrument { &self.ins }
 
+    /// The force of this contact also pushes on the frame that carries the solved bodies ([`Instrument::push_frame`]).
+    pub fn push_frame(&mut self, contact: usize, at: [f64; 2], facing: f64) -> Result<(), String> {
+        self.ins.push_frame(0, contact, at, facing)
+    }
+
     /// Output-filter latency, separate from acoustic travel and device/FIFO latency.
-    pub fn filter_latency_frames(&self) -> usize { if self.oversample == 1 { 0 } else { DECIMATION_RADIUS_FRAMES } }
+    pub fn filter_latency_frames(&self) -> usize { self.heard.delay_frames() }
 
     /// Fill `out` with the next samples at 48 kHz: microphone pressure [Pa] times `gain`.
     /// While asleep nothing is stepped and the block is exact silence.
     pub fn render(&mut self, out: &mut [f32], gain: f64) {
-        if out.is_empty() { return; }
+        self.try_render(out, gain).expect("instrument contact step failed");
+    }
+
+    /// Sample the receiver pressure [Pa] at 48 kHz. Failures are returned
+    /// by the mechanical solver and retain its ordinary retry requirements.
+    pub fn read_pressure(&mut self, out: &mut [f32]) -> Result<(), crate::ContactSolveError> {
+        self.try_render(out, 1.0)
+    }
+
+    /// Pressures [Pa] at the receivers after the first, at the last frame read.
+    pub fn other_pressures(&self) -> impl Iterator<Item = f64> + '_ {
+        self.others.iter().map(|other| other.1)
+    }
+
+    /// Render pressure times the receiver sensitivity, propagating mechanical
+    /// refusals to the caller. A failed block may have advanced partway.
+    /// Discard its samples and the failed state, or restore a known checkpoint.
+    pub fn try_render(&mut self, out: &mut [f32], gain: f64) -> Result<(), crate::ContactSolveError> {
+        if out.is_empty() { return Ok(()); }
         if self.asleep {
             out.fill(0.0);
             self.kinetic = 0.0;
             self.force = 0.0;
-            return;
+            for other in &mut self.others { other.1 = 0.0; }
+            return Ok(());
         }
-        let mut buf = [0.0f64; 1];
+        let mut buf = [0.0f64; MAX_RECEIVERS];
+        let receivers = 1 + self.others.len();
         let mut force = 0.0f64;
         let mut remaining = out;
         while !remaining.is_empty() && !self.asleep {
@@ -438,20 +825,19 @@ impl Live {
             let mut peak = 0.0_f64;
             let mut contact_force = 0.0_f64;
             for o in block {
-                let mut sample = 0.0;
-                for sub in 0..self.oversample {
-                    self.ins.step(&mut buf);
-                    for &(_,contact) in &self.strikers {
+                // A solver slower than the output is stepped on the first of a step's frames only.
+                let steps = if self.phase == 0 { self.oversample } else { 0 };
+                for sub in 0..steps {
+                    self.ins.try_step(&mut buf[..receivers])?;
+                    for &(_, contact) in self.strikers.iter().chain(self.kinds.iter().flat_map(|k| &k.1)) {
                         contact_force = contact_force.max(self.ins.contacts[contact].force);
                     }
-                    if self.oversample == 1 { sample = buf[0]; }
-                    else {
-                        self.decimator.push(buf[0]);
-                        // Offline decimation samples n*factor; the causal image retains the
-                        // explicit DECIMATION_RADIUS_FRAMES output delay.
-                        if sub == 0 { sample = self.decimator.value(); }
-                    }
+                    self.heard.push(buf[0], sub == 0);
+                    for (other, &pressure) in self.others.iter_mut().zip(&buf[1..]) { other.0.push(pressure, sub == 0); }
                 }
+                let sample = self.heard.frame(self.phase);
+                for other in &mut self.others { other.1 = other.0.frame(self.phase); }
+                self.phase = (self.phase + 1) % self.frames_per_step;
                 *o = (sample * gain) as f32;
                 peak = peak.max(sample.abs());
             }
@@ -463,12 +849,14 @@ impl Live {
                 self.kinetic = self.kinetic_energy();
                 self.ke_peak = self.ke_peak.max(self.kinetic);
                 let pedal_moving = self.pedal.as_ref().is_some_and(|p| self.ins.time() < p.transition_end);
-                if !pedal_moving && self.kinetic <= 1e-7*self.ke_peak && self.sleep_peak < 3e-4 && self.sleep_force == 0.0 {
+                if self.suspend_when_quiet && !pedal_moving && self.kinetic <= 1e-7*self.ke_peak && self.sleep_peak < 3e-4 && self.sleep_force == 0.0 {
                     self.quiet_samples += SLEEP_FRAMES;
                     if self.quiet_samples as f64 >= QUIET_S*OUT_RATE {
                         self.asleep = true;
                         self.ke_peak = 0.0;
-                        self.decimator.clear();
+                        self.phase = 0;
+                        self.heard.clear();
+                        for other in &mut self.others { other.0.clear(); other.1 = 0.0; }
                     }
                 } else { self.quiet_samples = 0; }
                 self.sleep_frames = 0;
@@ -479,13 +867,14 @@ impl Live {
         if self.asleep { remaining.fill(0.0); self.kinetic = 0.0; }
         else if self.sleep_frames != 0 { self.kinetic = self.kinetic_energy(); }
         self.force = force;
+        Ok(())
     }
 
     fn kinetic_energy(&self) -> f64 {
         let k = self.ins.k();
         let mut ke = 0.0;
         for (index, b) in self.ins.bodies.iter().enumerate() {
-            if b.n < 2 && !self.pedal.as_ref().is_some_and(|p| p.rod == index) {
+            if b.n < 2 && !self.pedal.as_ref().is_some_and(|p| p.patch.iter().any(|t| t.0 == index)) {
                 continue;
             }
             for ((m, w), wp) in b.mass.iter().zip(&b.w).zip(&b.wp) {
@@ -498,7 +887,15 @@ impl Live {
 
     /// Node positions of the struck surface (x, y pairs, metres from its centre).
     pub fn surface_xy(&self) -> Vec<f32> {
-        self.ins.bodies[self.target].xy.iter().flat_map(|p| [p[0] as f32, p[1] as f32]).collect()
+        self.body_xy(self.target)
+    }
+
+    /// Node positions of any body, by its place among [`Instrument::bodies`] (x, y pairs, metres from its centre).
+    ///
+    /// # Panics
+    /// If there is no such body, as this and the two functions below index the list.
+    pub fn body_xy(&self, body: usize) -> Vec<f32> {
+        self.ins.bodies[body].xy.iter().flat_map(|p| [p[0] as f32, p[1] as f32]).collect()
     }
 
     /// Grid spacing of the struck surface [m].
@@ -508,14 +905,24 @@ impl Live {
 
     /// Transverse velocity of every node of the struck surface [m/s].
     pub fn surface_velocity(&self) -> Vec<f32> {
-        let b = &self.ins.bodies[self.target];
+        self.body_velocity(self.target)
+    }
+
+    /// Transverse velocity of every node of any body [m/s].
+    pub fn body_velocity(&self, body: usize) -> Vec<f32> {
+        let b = &self.ins.bodies[body];
         let ik = 1.0 / self.ins.k();
         b.w.iter().zip(&b.wp).map(|(a, c)| ((a - c) * ik) as f32).collect()
     }
 
     /// Transverse displacement of every node of the struck surface [m].
     pub fn surface_displacement(&self) -> Vec<f32> {
-        self.ins.bodies[self.target].w.iter().map(|&a| a as f32).collect()
+        self.body_displacement(self.target)
+    }
+
+    /// Transverse displacement of every node of any body [m].
+    pub fn body_displacement(&self, body: usize) -> Vec<f32> {
+        self.ins.bodies[body].w.iter().map(|&a| a as f32).collect()
     }
 }
 
@@ -524,12 +931,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn g1_push_pull_actuator_closes_momentum_and_mechanical_work() {
+        let mut ins = Instrument::new(4096.);
+        let a = ins.add(Body::point("carriage", 2.));
+        let b = ins.add(Body::point("counterweight", 4.));
+        let mut port = ForceActuator::attach(&mut ins, &[(a, 0, 1.), (b, 0, -1.)]).unwrap();
+        let dt = ins.k();
+        let mut work = 0.;
+        let mut previous = 0.;
+        let mut impulse = 0.;
+        port.schedule(&mut ins, 8., 4. * dt).unwrap();
+        for (n, force) in [0., 2., 4., 6., 3., 0., -3., -6.].into_iter().enumerate() {
+            if n == 2 { assert!(!port.schedule(&mut ins, 8., 4. * dt).unwrap()); }
+            if n == 3 { assert!(port.schedule(&mut ins, -6., 4. * dt).unwrap()); }
+            let now = port.displacement_m(&ins).unwrap();
+            ins.try_step(&mut []).unwrap();
+            let next = port.displacement_m(&ins).unwrap();
+            work += 0.5 * force * (next - previous);
+            previous = now;
+            impulse += dt * force;
+            let momentum = |b: &Body| b.mass[0] * (b.w[0] - b.wp[0]) / dt;
+            assert!((momentum(&ins.bodies[a]) - impulse).abs() < 1e-16);
+            assert!((momentum(&ins.bodies[b]) + impulse).abs() < 1e-16);
+            let kinetic = 0.5 * impulse * impulse * (1. / 2. + 1. / 4.);
+            assert!((work - kinetic).abs() < 1e-18);
+        }
+    }
+
+    #[test]
+    fn g0_failed_force_command_does_not_retarget_the_first_node() {
+        let mut ins = Instrument::new(48_000.);
+        let a = ins.add(Body::point("input", 1.));
+        let b = ins.add(Body::point("output", 1.));
+        assert!(ForceActuator::attach(&mut ins, &[(a, 0, 1.), (b, 1, 1.)]).is_err());
+        assert!(ForceActuator::attach(&mut ins, &[(a, 0, 1.), (a, 0, -1.)]).is_err());
+        assert!(ins.drives.is_empty());
+        let mut port = ForceActuator::attach(&mut ins, &[(a, 0, 1.), (b, 0, -2.)]).unwrap();
+        port.schedule(&mut ins, 1., 0.1).unwrap();
+        let held = ins.drives[0].knots.clone();
+        assert!(port.schedule(&mut ins, f64::MAX, 0.).is_err());
+        assert_eq!(ins.drives[0].knots, held);
+        ins.drives[1].body = a;
+        assert!(port.schedule(&mut ins, 0., 0.).is_err());
+        assert_eq!(ins.drives[0].knots, held);
+        assert!(port.displacement_m(&ins).is_err());
+    }
+
+    /// G0/G3. A clamped inspection cover driven by a point load or by an
+    /// independent probe. There is no preset, instrument label or target pitch.
+    #[test]
+    fn inspection_cover_has_independent_probe_and_bidirectional_actuator() {
+        let mut ins = Instrument::new(OUT_RATE);
+        let probe = ins.add(Body::point("drop probe", 0.005));
+        let spec = PlateSpec {
+            radius: 0.10, hole: 0.0, grid: 0.012, edge: Edge::Clamped,
+            thickness: &|_| 0.0005, rest_height: &|_| 0.0,
+            young: 2.2e9, poisson: 0.35, density: 1200.0, tension: 0.0,
+            bending: true, nonlinear: Nonlinear::None,
+            t60: [(0.0, 0.0); 2], // unused by plate_without_surface_loss
+            support: None, muffle: None,
+        };
+        let surface = ins.add(Body::plate_without_surface_loss("inspection cover", &spec).unwrap());
+        let centre = ins.bodies[surface].node_at(0.0, 0.0).unwrap();
+        ins.mics.push(Mic::new([0.0, 0.0, 0.15]));
+        let impact = SurfaceImpact {
+            surface, probe, radius_m: spec.radius, footprint_m: 0.0, clearance_m: 0.0001,
+            interface: ImpactInterface::Create(Law::Power { k: 3e6, alpha: 1.5, mu: 0.0 }),
+        };
+        assert!(Live::from_assembly(ins.clone(), impact, Some((surface, usize::MAX)), 0.0).is_err());
+        let mut idle = Live::from_assembly(ins, impact, Some((surface, centre)), 0.0).unwrap();
+        let mut up = idle.clone();
+        let mut down = idle.clone();
+        let mut struck = idle.clone();
+        let mut pressure = [0.0; 256];
+        idle.strike(0.0, 0.0, 0.0);
+        idle.strike(0.0, 0.0, -1.0);
+        idle.strike(f64::NAN, 0.0, 1.0);
+        idle.render(&mut pressure, 1.0);
+        assert_eq!(idle.strokes, 0);
+        assert_eq!(pressure, [0.0; 256]);
+
+        let mut opposite = [0.0; 256];
+        up.schedule_force(0.01, 0.001).unwrap();
+        down.schedule_force(-0.01, 0.001).unwrap();
+        up.render(&mut pressure, 1.0);
+        down.render(&mut opposite, 1.0);
+        assert!(pressure.iter().any(|&p| p != 0.0));
+        assert!(pressure.iter().zip(opposite).all(|(p, q)| p.is_finite() && *p == -q));
+        assert_eq!(up.strokes, 0);
+
+        assert!(struck.launch_probe(&[(centre, 0.8)], 0.5).is_err());
+        assert!(struck.launch_probe(&[(usize::MAX, 1.0)], 0.5).is_err());
+        assert!(struck.launch_probe(&[(centre, 1.0)], f64::MAX).is_err());
+        assert_eq!(struck.strokes, 0);
+        struck.launch_probe(&[(centre, 1.0)], 0.5).unwrap();
+        struck.render(&mut pressure, 1.0);
+        assert!(struck.force > 0.0 && struck.kinetic > 0.0);
+        assert!(pressure.iter().all(|p| p.is_finite()) && pressure.iter().any(|&p| p != 0.0));
+        assert_eq!(struck.target, 1);
+        assert_eq!(struck.strokes, 1);
+
+        // Free flight longer than the browser idle interval must still reach
+        // the structure. A dormant or minimum-speed probe fails this check.
+        idle.launch_probe(&[(centre, 1.0)], 0.00025).unwrap();
+        let mut flight = vec![0.0; 18_000];
+        idle.read_pressure(&mut flight).unwrap();
+        assert_eq!(idle.force, 0.0);
+        assert!(flight.iter().all(|&v| v == 0.0));
+        assert!(!idle.asleep());
+        idle.read_pressure(&mut flight[..2_048]).unwrap();
+        assert!(idle.force > 0.0 && flight[..2_048].iter().any(|&v| v != 0.0));
+    }
+
+    #[test]
     fn every_live_hihat_uses_the_same_area_scaled_rim_law_as_offline() {
         let coefficients = |law| {
             let Law::Power { k, alpha, mu } = law;
             (k, alpha, mu)
         };
-        assert_eq!(coefficients(kit::HIHAT_RIM_LAW), (2.0e9, 1.5, 0.08));
+        assert_eq!(coefficients(*kit::HIHAT_RIM_LAW), (2.0e9, 1.5, 0.08));
         for scale in [4.0, 7.0] {
             let offline = kit::hihat_scaled(0.002, 0.0, &[(0.0, 2.5)], scale).unwrap();
             let expected = (2.0e9 * scale * scale, 1.5, 0.08);
@@ -611,7 +1131,7 @@ mod tests {
         assert!(a.iter().all(|x| x.is_finite()));
         assert_eq!(a, b, "copies must retain force ramps across arbitrary output blocks");
         assert_ne!(a, unclosed, "a closure must affect the same ringing cymbals");
-        let rod = live.pedal.as_ref().unwrap().rod;
+        let rod = live.pedal.as_ref().unwrap().patch[0].0;
         assert_ne!(live.ins.bodies[rod].w, control.ins.bodies[rod].w);
     }
 
@@ -695,6 +1215,39 @@ mod tests {
         assert_eq!(a, b, "refusing late preparation must not erase a pending strike");
         assert!(a.iter().any(|sample| *sample != 0.0));
         assert!(live.prepare_hihat_pedal(0.0).is_err(), "rendering a strike does not permit preparation again");
+    }
+
+    #[test]
+    fn g0_render_refusal_reaches_the_receiver_and_preserves_a_clean_copy() {
+        let mut live = Live::new("hihat", 7.0).unwrap();
+        live.set_hihat_pedal(80.0, 0.005).unwrap();
+        let mut clean = live.clone();
+        live.ins.friction_solver_controls.max_newton_iterations = 0;
+        let mut output = [0.0; 2048];
+        let failure = live.try_render(&mut output, 0.005).unwrap_err();
+        assert!(failure.to_string().contains("joint contact"), "{failure}");
+        let step = live.ins.step_index;
+        assert_eq!(live.read_pressure(&mut output).unwrap_err(), failure);
+        assert_eq!(live.ins.step_index, step);
+        clean.try_render(&mut output, 0.005).unwrap();
+        assert!(output.iter().all(|p| p.is_finite()));
+    }
+
+    #[test]
+    fn initial_contact_refusal_returns_an_error_without_advancing_the_live_kit() {
+        let mut live = Live::new("hihat", 7.0).unwrap();
+        live.ins.friction_solver_controls.max_newton_iterations = 0;
+        let before = live.clone();
+        let error = live.prepare_hihat_pedal(80.0).unwrap_err();
+        assert!(error.contains("hi-hat initial load failed") && error.contains("joint contact"), "{error}");
+        assert_eq!(live.ins.step_index, before.ins.step_index);
+        for (body, original) in live.ins.bodies.iter().zip(&before.ins.bodies) {
+            assert_eq!(body.w, original.w);
+            assert_eq!(body.wp, original.wp);
+        }
+        let rod = live.pedal.as_ref().unwrap().drive;
+        assert_eq!(live.ins.drives[rod].knots, before.ins.drives[rod].knots);
+        assert_eq!(live.asleep(), before.asleep());
     }
 
     #[test]
@@ -785,6 +1338,21 @@ mod tests {
             live.render(&mut output, 1.0);
             assert!(output.iter().all(|sample| sample.is_finite()));
             assert!(output.iter().any(|sample| *sample != 0.0));
+        }
+        // A drag while it settles brings the pair to the same rest, sooner. On its cards, whose rims lose energy
+        // as they close: dry friction alone can hold the presets' pair in more than one tilt.
+        let setup = crate::kit_cards::Setup { sweeps: Some(crate::ContactSweeps { most: 6, tolerance: 1e-3 }), ..Default::default() };
+        let mut dragged = crate::kit_cards::playable("hihat", 7.0, &setup).unwrap();
+        let mut played = dragged.clone();
+        played.settling_drag = None;
+        for live in [&mut dragged, &mut played] { live.prepare_hihat_pedal(80.0).unwrap(); }
+        assert!(dragged.asleep() && dragged.ins.time() < played.ins.time(), "{} s against {} s", dragged.ins.time(), played.ins.time());
+        let pressed = |live: &Live| live.ins.contacts.iter().filter(|c| c.active).map(|c| c.force).sum::<f64>();
+        assert!((pressed(&dragged) / pressed(&played) - 1.0).abs() < 0.02, "{} N against {} N", pressed(&dragged), pressed(&played));
+        for (a, b) in dragged.ins.bodies.iter().zip(&played.ins.bodies) {
+            let far = b.w.iter().fold(0.0_f64, |m, w| m.max(w.abs()));
+            let apart = a.w.iter().zip(&b.w).fold(0.0_f64, |m, (x, y)| m.max((x - y).abs()));
+            assert!(apart <= 0.02 * far, "{} rests {apart:e} m off after a travel of {far:e} m", a.name);
         }
         let mut unfinished = Live::new("hihat", 7.0).unwrap();
         unfinished.set_hihat_pedal(80.0, 20.0).unwrap();

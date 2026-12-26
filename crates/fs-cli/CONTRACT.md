@@ -1,5 +1,1357 @@
 # CONTRACT: fs-cli
 
+## Durable Design-Ledger & Format-9 Package Provenance for `cooling-cht` and `kitchen-run` (`3gc12.28.3`)
+
+Both `frankensim [--json] cooling-cht <scene.json> [--ledger <ledger.db>]` and
+`frankensim [--json] kitchen-run <request.json> <out_dir> [--ledger <ledger.db>]`
+record durable provenance in `fs-ledger` and seal a format-9 `EvidencePackage`
+verified by `fs-checker` whenever `--ledger <ledger.db>` is supplied (omitting
+`--ledger` preserves the existing stdout and schema surface byte for byte):
+
+- **Refusal atomicity:** inputs are admitted and solved/screened completely
+  before the ledger file is opened or created; any refused or invalid request
+  commits zero ops and zero partial artifacts.
+- **Content-addressed input lineage (`EdgeRole::In`):** `cooling-cht` records
+  the scene JSON (`cht-scene-source`) plus every referenced external material
+  pack (`cht-material-pack`), gas source triple (`cht-gas-source-pack`), and
+  STL mesh (`cht-stl-geometry`); `kitchen-run` records the request JSON
+  (`kitchen-request-source`) plus the embedded equipment table
+  (`kitchen-equipment-spec`). `frankensim lineage <result_artifact> <ledger.db>`
+  walks causally from outputs back to inputs.
+- **Replay-audit determinism:** wall-clock durations are recorded solely as the
+  non-semantic `driver.consumed_wall_s` ledger metric and stripped alongside
+  host-specific paths (`vtk`) and thread counts (`threads`) from sealed
+  artifacts, receipts, and Five Explicits so two executions of identical inputs
+  pass `frankensim replay-audit L1.db L2.db` cleanly regardless of host speed.
+- **Honest evidence colors and no-claims:** `cooling-cht` seals `Estimated`
+  single-resolution claims (`L4 Validated` status applies only within the
+  declared Pires-Fonseca 2024 laminar flat-strip-fin domain `Re in [820, 2000]`
+  verified by `scripts/e2e/level_c_validation.sh`, which records real ledgers
+  and package Merkle roots alongside `cooling-cht-e2e-receipt.json`);
+  `kitchen-run` seals `Estimated` claims carrying the non-waivable
+  `PreOperationalDesignScreen/NoRegulatoryCertification` authority boundary and
+  preserves `frankensim.kitchen_run.v1` schema compatibility.
+- **Solver-free verification & export:** `frankensim package <run-id> <ledger.db>`
+  and `frankensim report <run-id> <ledger.db>` verify the sealed receipt,
+  producing op, input/output lineage edges, and format-9 Merkle root via
+  `fs_checker::check` without invoking any solver.
+
+## Precision and fidelity-ladder budgets (`3gc12.15.5`)
+
+Assembly runs lower through `lowering_registry_for(admitted.precision, policy)`
+so declared `(precision f64|f32|mixed)` and `:fidelity (ladder ...)` reach
+`fs-system` directly. The engineering report emits a `"speed-levers"` item
+stating the active `BlockPrecision` and per-part chosen fidelity rungs.
+
+During eight-term QoI budget evaluation (`assembly_run/budget.rs`), non-`F64`
+transient runs add a `"precision_f64_ref"` comparison run whose measured QoI
+discrepancy populates `UncertaintyKind::Roundoff` (combining with the existing
+double-precision sensitivity floor). Assemblies with a registered ladder depth
+greater than one add a `"next_fidelity_rung"` comparison run (at
+`FidelitySelectionPolicy::LadderIndex(1)`) whose measured discrepancy populates
+`UncertaintyKind::ModelForm` when no explicit `model-form` envelope is
+declared. Coverage is in `tests/assembly_run.rs`
+(`precision_and_fidelity_ladder_populate_roundoff_and_model_form_budgets`).
+No-claim: comparing adjacent declared rungs bounds the discrepancy to the next
+registered rung up, not absolute physical continuum error.
+
+## Assembly design and uncertainty studies (`3gc12.11.12`)
+
+`frankensim study <study.fsim> <ledger.db>` (plus `--resume`, `report`,
+`package`, and FrankenScript `study.run`) admits `(assembly-study "<name>" ...)`
+targeting any `.fsim` assembly through `study_assembly` (`driver =
+"assembly-study-v1"`, sharing `STUDY_RUN_RECEIPT_SCHEMA`). Design variables
+address named constant sources, primitive/spring/disk geometry dimensions,
+joint stiffness/damping, initial states, and discrete material-card packs;
+objectives and inequality constraints read declared probe QoIs (`final`, `max`,
+`min`, `beat-frequency`, `peak-to-peak`). Before any solver runs or a writable
+ledger is opened (for `study`, FrankenScript `study.run`, and `--resume`
+reconstruction from retained bytes), admission lowers assembly metadata via
+`resolve_admitted_probe_metadata` and enforces physical dimension compatibility
+on every objective target, constraint limit, and uncertainty requirement
+threshold (`cli-assembly-study-unit-mismatch` naming probe, statistic, expected
+and actual dimensions; `cli-assembly-study-probe-unknown` for undeclared
+probes): `final`, `max`, `min`, and `peak-to-peak` inherit the probe's
+dimensions, `beat-frequency` requires cyclic frequency `Hz` (refusing `rad/s`
+and dimensionless values), valid SI prefix rescalings (`mm`, `mm/s`, `mW`,
+`kW`, `mHz`) and dimensionless quantities on dimensionless probes are
+preserved, and resolved units survive receipts, JSON/HTML reports, and
+format-9 `EvidencePackage` claims.
+
+Fixed-step transient studies eligible to request terminal adjoints use
+`assembly-decision-v9` when the assembly contains a fluid cavity without
+chemistry, including coupled mechanical readings. Otherwise they use
+`assembly-decision-v8` if they vary an initial state or select a thermocouple,
+`temperature`, `displacement` or `angular-velocity` reading. This includes
+automatic solver selection and tangent uncertainty propagation. Other
+eligible studies retain `assembly-decision-v7`. Studies outside this group
+using `beat-frequency` or decimated or lagged fixed-step `final` readings
+use `assembly-decision-v6`.
+Old reports remain readable. A checkpoint with a different decision
+revision requires a fresh run for these studies.
+
+The beat-frequency estimate counts half cycles between zero crossings
+on the probe's own sample clock. A zero plateau counts once at its temporal
+midpoint when bracketed by opposite signs. A touch does not count.
+The estimate excludes unsampled solver steps. Microphones
+emit on complete decimation blocks. Event times and spectra do not define
+sampled waveforms. No aliasing or harmonic rejection is claimed.
+
+Admission also intersects study limits and capability grants with the base
+assembly's budget and operation grants before opening a ledger: effective wall
+and memory budgets are `min(study, model)`, `materialize_assembly` propagates
+these narrowed limits and ops instead of raw base assembly grants, and solver
+selection requires `fs-system` + model `assembly.<analysis>` plus `fs-adjoint` +
+model `assembly.adjoint` (for `:method adjoint`, `:method tangent`, or adjoint
+probing under `:method auto`), `fs-dfo` (for `:method dfo` or authorized
+`:method auto` fallback), and `fs-uq` (for uncertainty studies), refusing
+missing grants with `cli-assembly-study-capability`. Preflight validates checked
+replicate products, LHS `replicates in 2..=256` with exact divisibility and
+`>= 2` strata per replicate, QMC `replicates in 2..=256` with power-of-two
+points per replicate `>= 2` and `1..=10` parameters (refusing non-power-of-two
+combinations such as `samples=10, replicates=2` rather than rounding up past
+author ceilings), atomic tangent minimum evaluation requirements (`2 + 2 * n`
+plus one when the nominal point differs from the mean),
+and checked workspace/output memory estimates against the intersected memory
+ceiling (`cli-assembly-study-budget` / `cli-assembly-study-memory-budget`).
+
+For a transient `final` reading the trajectory ends at that probe's last
+sample, even when a different constraint samples through the horizon.
+The adjoint keeps the original run horizon when stepping to an observation.
+It uses the forward sampler's tolerance and refuses a missed tick. Full-rate
+probes retain a shortened last step at the horizon. The solver requires one
+to 200,000 accepted steps and uses up to 128 simultaneous checkpoints.
+For a part with separate mechanical and thermal states, each reading or
+initial condition must resolve to a unique matching coordinate. A lagged
+thermocouple starts at the initial temperature and applies gain
+`1 - exp(-Δt/τ)` to the difference between the accepted end temperature
+and the previous reading at every step, before output decimation.
+Its adjoint includes the initial reading. The time constant and step
+schedule stay fixed. Adaptive trajectory adjoints remain unsupported.
+
+The motion coordinate must match the forward reader's translational or
+rotational port, including when an initial velocity is zero. A closed
+ideal-gas cavity exposes volume and temperature in SI. The state map
+uses `V/V₀` internally so centered perturbations scale with cavity size.
+At the last sample the pressure derivative uses `dp = (p/T) dT - (p/V) dV` and total
+internal energy uses `dU = m (cp(T) - R) dT`. These derivatives hold
+mass and composition fixed. Changing the initial gas temperature at
+prescribed pressure also changes the loaded mass, so that design input
+is refused by the adjoint. The reverse sweep uses centered differences
+for state transitions. G1/G3 compare the force-balanced piston derivatives
+against the pressure law, insulated work, a change of scale and forward
+perturbations.
+
+Gradients come from `System::trajectory_adjoint_to` (transient, using
+boundary-backed constant sources via `with_boundary_backed_sources`) or
+`System::step_sensitivity_adjoint` + exact conductance pullback (stationary),
+and BOTH the objective and EVERY inequality constraint (with signed `at-most`
+`+dq/dx` and `at-least` `-dq/dx` derivatives) MUST independently pass
+`fs_adjoint::verify::verify_gradient` against the unmodified forward evaluator
+before any projected augmented-Lagrangian step runs (recording per-probe
+`probe_gradient_verifications` with role, sign, informative directions, and
+axis scaling). Convergence label `kkt-converged` requires all four KKT
+conditions on the true Lagrangian `grad J(x) + sum_i lambda_i grad g_i(x)`
+together — projected stationarity, primal feasibility, dual sign (`lambda >= 0`),
+and complementarity (`|lambda_i g_i(x)| <= kkt_tol`) — bound to the reported
+accepted incumbent (`best_design`); if the terminal iterate satisfies KKT at a
+different point from `best_design`, the stop label narrows to
+`terminal-kkt-nonincumbent` and `incumbent_kkt` / `terminal_kkt` remain bound
+strictly to their respective design and multiplier states. Rejected line-search
+trials are never promoted to `best_design` (`rejected_trials_count`,
+`last_rejected_trial`). Under `:method auto`, missing `PortTangent`,
+non-smooth probes, discrete card swaps, unbacked geometry parameters, failed
+objective or constraint verification, or omitted `fs-adjoint`/`assembly.adjoint`
+record their refusal reason and route to authorized `fs-dfo` `NelderMeadState`
+(refusing if `fs-dfo` is not granted); `:method adjoint` refuses instead. Every
+forward evaluation, adjoint solve, gradient verification perturbation, retry,
+failed trial, and resumed step is charged explicitly against `max_evals`,
+per-invocation `--budget`, and effective wall time (`exit::BUDGET` on
+`budget-exhausted`, never synthesizing zero observations on cancellation or
+failure). Completed design studies run `assembly_run`'s eight-term QoI
+uncertainty budget at the accepted incumbent (`optimum_budget_target:
+"accepted-incumbent"`).
+
+Each writable physical input has one study variable. Assignment aliases such
+as `velocity_x` and `velocity-x` resolve to the same slot. Assembly names
+remain literal. Duplicate writers refuse before ledger creation. Transient
+and modal probe units come from declarations. Reading a retained lowering
+checks its artifact, canonical body hash and admitted assembly without
+constructing a new system. The wall budget includes study setup, including
+card discovery. Design and uncertainty studies share one wall deadline
+across forward solves, adjoint lowering and reverse sweeps. A deadline
+requests cancellation at the next kernel checkpoint. Expiry during a design
+eligibility check ends the search without charging a solve or triggering
+fallback. A solver result returned after the deadline consumes an attempt
+and contributes no observation or incumbent. Completion requires
+the cumulative charge to fit the grant on both write and replay. Cached
+tangent studies must match the mean to their retained sample and trace hash.
+A completed search can reuse a retained winner on resume.
+`incumbent_rebuilt` identifies an extra forward solve to reconstruct its
+artifacts. The solver charges its elapsed time separately from the count of
+design trials.
+
+For transient voxel CHT, admission queries the selected material properties
+and grid shape without solving the flow. A prescribed alloy conductivity
+displaces the bulk conductivity in lowering and uncertainty propagation.
+This changes the lowering hash for assemblies with that override. Earlier
+receipts remain readable. A partial assembly needing reconstruction from
+the old hash requires a fresh run. The memory
+estimate includes 4 KiB per voxel and is checked again on trial grids. This
+is a workspace estimate, not a measured peak. The 32,768-cell owner limit
+still applies. The remaining wall grant drives a shared cancellation gate
+through flow initialization, stepping and verification solves. Cancellation
+is cooperative at solver polls. Resumed assemblies reconstruct the system
+inside the first stage that needs it, after the original grant is restored.
+
+New assembly studies share the `run` artifact kinds for assembly source and
+material and interface packs. The same bytes can be inputs to both operations
+in one ledger. Earlier study-only inputs keep their original artifact kinds
+when read or resumed. No existing ledger is relabeled. Auxiliary solve times
+are operation metrics keyed by `wall_s_metric`. Their values stay outside
+the content hashes of selected-point budgets, reports and packages.
+
+In revision `assembly-decision-v4`, `feasible` requires all nominal study
+constraints to hold at their declared inclusive limits. KKT convergence
+uses the optimizer's numerical tolerance separately. A converged adjoint
+point with a small positive residual still has `feasible: false` and a
+negative nominal margin for that constraint. Derivative-free
+search minimizes the largest constraint violation (zero for a feasible
+point), then the objective, keeping the earliest exact tie.
+Non-finite objective or constraint arithmetic cannot produce a winner.
+If the feasibility flags in an older checkpoint disagree with the limits,
+start a fresh run. Uncertainty studies outside the v6 and v7 cases retain revision v3.
+
+Card-only and mixed designs evaluate the declared card indices first.
+Remaining combinations follow declaration order, last variable varying
+fastest. The solver decodes one combination at a time. A nonzero starting
+index selects revision v5 unless v6 applies, to avoid reusing a result computed in the old
+order. A checkpoint that started on the wrong cards requires a fresh run.
+
+Design reports identify the objective
+sense and target, variable order and SI dimensions, selected cards and
+constraint relations. For a discrete winner, `pack_hash` identifies the
+retained file bytes and `card_hash` identifies the material used by the
+solver. HTML displays both identities. Replay checks the selected design
+against its checkpoint and the selected material against that option's
+pack. A positive nominal margin means clearance in probe
+units. Each supported constraint (final, min, max) gets its own requirement
+at the selected point, alongside the base requirements. Its `budget_id`
+links to the terms and missing bounds in `optimum_qoi_budget`. Other
+statistics and unfinished assessments are marked `unassessed`. The final
+line of a study package claim is the retained JSON report. The Estimated
+dispersion is the model standard deviation for UQ when available, and the
+package's unquantified sentinel otherwise. Design packages also use that
+sentinel. Energy defects in joules stay separate. An older report remains
+readable but cannot satisfy a fresh study request.
+
+Uncertainty studies (`(kind uncertainty)`) propagate continuous variable boxes
+and admitted `fs-matdb` card uncertainties (`:propagate-cards true`) via `fs-uq`
+`LhsExecution`, `QmcExecution`, `AnytimeProbabilityState::advance_interruptible`
+(`GaussianMixtureCs` anytime-valid stopping over completed draws only, with
+`None` when zero draws complete), or verified-adjoint `tangent` propagation
+(`uq_semantics_version: 2`, `schema: "frankensim.cli.assembly-study-uq-report.v2"`,
+keeping legacy pre-v2 receipts identifiable via `report`/`package` without
+shadowing v2 reruns). Tangent propagation expands about exact distribution
+means (midpoints of continuous uniform boxes and nominal material-card values,
+invariant to moving `:initial`), propagates supported mixed continuous+card
+uncertainties (exact Box `thermal_conductivity` pullback on stationary
+`heat_rate`, verified by `fs_adjoint::verify::verify_gradient`) or explicitly
+refuses unsupported card mixes rather than dropping coordinates, separates
+`nominal_value`/`nominal_compliant` from linearized-uniform
+`compliance_prob` (both `at-most` and `at-least`) and linearized-uniform
+`q05`/`q50`/`q95`, distinguishes `variance`/model spread `std_dev` from
+sampling `estimator_se`/`standard_error` (`null` with reason for deterministic
+tangent or `< 2` replicates/draws) and `anytime_cs.half_width`, and returns
+`null` with an explicit reason for unsupported small-sample empirical tails
+(`n < 20`).
+
+A tangent study reuses its mean evaluation for the nominal decision only
+when all initial SI values equal the computed midpoints. Any difference
+requires one additional evaluation, even a single floating-point step.
+
+The tangent law uses a scaled positive-part integral for up to ten active
+uniform inputs, then bounded Fourier inversion. The analytic controls in
+`engine.rs` check absolute CDF and scaled quantile errors below 1e-9. The
+inversion can return unavailable when the integration work limit is reached.
+These checks apply only to the linearized distribution. They do not bound
+error from nonlinear response or establish physical coverage.
+
+Exact paid-prefix resumption (`3gc12.17.5`): `frankensim study --resume
+study-<hash> <ledger.db>` reconstructs the admitted study strictly from
+ledger-retained source, assembly, and card-pack artifacts (source-free) and
+verifies `admitted.study_id == receipt.study_id == checkpoint.study_id`, receipt
+counters, solver/method identity, and `trace_hash` before consuming any budget.
+Design studies persist `"assembly-study-checkpoint-v2"` (`cur_pt`, multipliers,
+`rho`, `outer_updates`, `prev_outer_kkt`, IEEE-754 bit-exact `prev_x_bits`/
+`prev_grad_bits`/`cached_al_grad_bits`/`cached_lag_grad_bits`, discrete cursor,
+and deterministic lifetime-budgeted `dfo_combo_idx` + `dfo_combo_entries`
+replayed with zero live evaluations and bit-exact coordinate checks), so split
+runs match uninterrupted runs bit-for-bit on objective, accepted trace,
+`evaluations_used`, `evaluations_remaining`, `stop_reason`, and next step
+without charging an extra evaluation (and re-materializing the optimum 8-term
+verdict table at `best_design` without adding a design evaluation). Resumable UQ
+methods (`lhs`, `qmc`, `anytime-pass-prob`) persist
+`"assembly-study-uq-checkpoint-v1"` (`study-uq-checkpoint`) carrying exact
+IEEE-754 `sample_bits` plus BLAKE3-checksummed native `LhsExecution::checkpoint`
+/ `QmcExecution::checkpoint` bytes bound to `study_id`, plan, and replicate
+partition, preserving exact sample indices and mid-replicate splits without
+restarting sampling. First-order `tangent` UQ is atomic and explicitly refused
+on `--resume` (`cli-assembly-study-resume-unsupported`). Legacy
+`"assembly-study-checkpoint-v1"` design receipts and pre-checkpoint UQ receipts
+remain readable via `report` and `package` while explicitly refusing `--resume`
+with `cli-assembly-study-resume-version`. Tampered source, assembly, card packs,
+dimensions, cursors, or native checksums refuse (`cli-assembly-study-resume-identity`,
+`cli-assembly-study-resume-corrupt`, or `cli-assembly-study-resume`). Completed
+verified receipts return idempotently with zero extra evaluations; elapsed time
+remains an operational metric (`study.consumed_wall_s`) outside content-addressed
+receipt bytes. Worked files live in `examples/studies/` (`forced_oscillator_adjoint`,
+`srm1453_slab_adjoint`, `hairspring_rate_study`, `srm1453_slab_uq`,
+`gas_cavity_modal_tuning`, `gas_piston_temperature_uq`, `heatsink_fin_spacing_study`). Coverage is
+in `tests/assembly_study.rs` and `study_assembly::engine::budget_and_limits_tests`.
+No-claim: all UQ outputs preserve the `Estimated` authority ceiling across CLI,
+JSON, HTML, `EvidencePackage`, and replay; optimum design estimates remain
+Estimated unless all eight optimum QoI budget terms are bounded; STL heatsink
+and clarinet tone-hole worked studies remain deferred until those assemblies
+lower through `fs-system`.
+
+## `--version` / `--version --json` binary pinning identity (WI-FS-086)
+
+`frankensim --version --json` (or `--json --version`, and `-V --json`) prints one
+deterministic JSON object line (`schema: "frankensim.cli.version.v1"`) on stdout,
+writes nothing to stderr, and exits 0. Plain `frankensim --version` prints the
+deterministic single-line text form on stdout with empty stderr and exit 0. Extra
+arguments with `--version` are rejected as `cli-usage` (exit 2).
+
+Fields in the JSON object:
+- `schema`: `"frankensim.cli.version.v1"`
+- `package`, `version`: Cargo package name and version (`"fs-cli"`, `CARGO_PKG_VERSION`)
+- `commit`: 40- or 64-char lowercase hex git OID observed at build time, or `"unknown"`
+  when build-time git provenance is unavailable
+- `dirty`: `true` iff `git status --porcelain` was non-empty at build time, `false` if
+  clean, or `null` when git provenance is unavailable (never fabricated as `false`)
+- `source_provenance`: `"git"` (read from workspace `.git`), `"env"` (validated pair
+  `FRANKENSIM_BUILD_COMMIT` + `FRANKENSIM_BUILD_DIRTY` forwarded into remote builds where
+  `.git/` is excluded, e.g. RCH via `RCH_ENV_ALLOWLIST`), or `"unavailable"`
+- `toolchain`: exact `rustc --version` captured at build time; `toolchain_channel`:
+  pinned channel from `rust-toolchain.toml` or `null`
+- `target`, `profile`, `opt_level`: Cargo target triple, build profile, and optimization level
+- `features`: sorted, deduplicated list of enabled `fs-cli` capability features (excluding
+  the `default` alias); `--no-default-features` yields `[]`
+- `build_hash`: 64-char lowercase hex `fs_blake3::hash_domain("org.frankensim.fs-cli.version-build-hash.v1", preimage)`
+  over the `u32_le`-length-framed fields above excluding `source_provenance` (so the same
+  tree built from `.git` or forwarded env variables produces the same `build_hash`, with no
+  timestamps, hostnames, or paths).
+
+Build-time provenance rules:
+- Setting only one of `FRANKENSIM_BUILD_COMMIT` / `FRANKENSIM_BUILD_DIRTY`, or passing a
+  non-hex OID or non-boolean dirty flag, fails compilation in `build.rs`.
+- On local `.git` builds, `build.rs` removes inherited `GIT_DIR`/`GIT_WORK_TREE`/
+  `GIT_INDEX_FILE`, resolves `--git-common-dir` for linked worktrees, watches ref parent
+  directories and `packed-refs`, and forces a dirty-probe recheck so unstaged edits or
+  untracked files cannot serve a stale cached `dirty` flag (env-pinned builds remain cached
+  via `rerun-if-env-changed`).
+- Remote RCH builds whose transfer excludes `.git/` and do not forward
+  `FRANKENSIM_BUILD_COMMIT` and `FRANKENSIM_BUILD_DIRTY` honestly report
+  `commit: "unknown"`, `dirty: null`, `source_provenance: "unavailable"`. In
+  `tests/version_json.rs`, setting `FRANKENSIM_VERSION_REQUIRE_PROVENANCE=1` (forwarded via
+  `RCH_ENV_ALLOWLIST` by `version_json.sh --run`) fails if provenance is unavailable;
+  without that variable, unassisted `.git`-less test runs still assert consistent
+  `unknown`/`null`/`unavailable` reporting and fail closed if provenance is fabricated or
+  unverifiable.
+
+Tests: `crates/fs-cli/tests/version_json.rs` (unit tests with injected build inputs,
+independent BLAKE3 oracle vectors, binary subprocess determinism, empty stderr, and
+source-provenance enforcement) and `franken_plumbing/scripts/e2e/version_json.sh`.
+
+No claim: `build_hash` hashes the declared build metadata, not the ELF/Mach-O executable
+bytes on disk; binary byte hashes and lockfile enforcement live in downstream pinning
+consumers.
+
+## `acnet` verb: FS-K3 `line` and `remote_return` elements (FE B-W1-LINE-01)
+
+`frankensim [--json] acnet <request.json> [--materials <card.fsmcdpk>]...`
+solves a linear phasor network with fs-acnet (B-W0-ACNET-01). Packs pass
+through the same `CardPackSet` admission as `solve --materials`: canonical
+decoding, read caps, and conflicts refused. Two element kinds come from
+FS-K3.
+
+Ideal connections, closed switches and ideal sources report their
+`currents_into_terminals` whenever KCL fixes them (B-W1-ACNET-02 slice 1).
+One on a loop of ideal connections has `indeterminate: "ideal_loop"`, and
+one on a loop through an ideal source has
+`indeterminate: "parallel_ideal_sources"`.
+
+- `line`: one straight bundle segment. It has `from` and `to` (one node per
+  conductor, in conductor order), `length_m` and `raceway`, plus:
+  - `arrangement`:
+    - `explicit`: each conductor states its `position_m`;
+    - `flat`, `triplexed` or `cradled`: built from `pitch_m`, or from
+      `insulation_thickness_m` when every conductor has the same radius.
+      `cradled` also needs `raceway_inner_diameter_m`.
+  - `conductors`: each has a `radius_m`, an optional `stranding`
+    (`area_eff_m2`, `gmr_factor`), and a `material` with:
+    - `card`: the 64-hex content hash of a card supplied with
+      `--materials`;
+    - `state`: the complete material state in the shared `[{name, value,
+      kind}]` grammar.
+
+  Each conductor's resistivity is resolved with
+  `fs_material::conductor::resolve_conductor_state`, which admits exactly
+  one claim. Nothing is defaulted. The `k x k` impedance and the coupled
+  `Series` stamp are fs-acnet's `segment_impedance`.
+- `remote_return`: a declared return outside the bundle. It gives `a`, `b`
+  and `resistance_ohm`, and a required `geometry` with `path_length_m` and
+  `distance_from_bundle_m`. It is stamped as fs-acnet's
+  `remote_return_bound`: its resistance with zero mutual coupling. The
+  geometry is echoed, not used.
+- A request with a `line` states `tolerances.bundle_current_imbalance` for
+  the GMD validity check, which has no default.
+
+The report always carries three arrays, empty when unused.
+- `lines[]`. Each entry has:
+  - per conductor: position, card, state, resolved resistivity, `r_dc_ohm`,
+    `r_ac_ohm`, `x_self_ohm`, the internal-inductance model and the
+    stranding;
+  - the `z_ohm` matrix;
+  - the labels: `proximity: not_modelled`, `ac_resistance: skin_only`,
+    `inter_segment_coupling: not_stamped`;
+  - `bundle_current_imbalance`;
+  - `gmd_validity`: `closes`, `no_current` or `indeterminate`, or
+    `leaves_bundle` with
+    `loop_inductance_checks:
+    unsupported_configuration(remote_return_inductive_coupling)`;
+  - a `no_claim`.
+- `remote_returns[]`, each labelled
+  `remote_return_inductance: bound_resistive_only`.
+- `cards_used[]`: each card's hash, pack root and identity, and the
+  conductors that share it.
+
+Refusals:
+- `acnet.unsupported_configuration` (exit 4):
+  - `magnetic_raceway` (B-W2-LINE-MAG);
+  - `metallic_raceway` (a tubular raceway conductor);
+  - `random_in_conduit` (FS-K24);
+  - `remote_return_geometry`;
+  - fs-acnet's geometry refusals, such as `cradled_does_not_fit`.
+- `acnet.line_material_out_of_domain` (exit 4): a state outside the card's
+  span.
+- `acnet.line_material` (exit 4): any other card refusal.
+- `acnet.line_method_out_of_range` (exit 4): a skin argument outside the
+  Bessel ratio's tested range.
+- `acnet.line_card_not_supplied`, `acnet.line_input`, `acnet.materials` and
+  `acnet.input` (exit 3).
+
+Tests:
+- `tests/acnet_cli.rs`, on a synthetic card:
+  - the resolved resistivity;
+  - bitwise parity with `segment_impedance`;
+  - the loop drop against `2 R_dc (1 + rv^4/192)`;
+  - each arrangement;
+  - a fault that leaves the bundle through a remote bound;
+  - every refusal.
+- xtask `matdb_pack_cli`'s `line_card_points`: App. B.3 at every
+  resistivity knot of the composed copper and aluminum cards, plus a
+  refusal just outside each end of each card's span.
+
+No claim: proximity effect, coupling between segments, magnetic or metallic
+raceways and lay are not modelled. No result is a code, listing or table
+finding.
+
+## `acnet` verb: Thevenin and fault studies, `subtransient_source` (FE B-W1-ACNET-02 slice 4)
+
+A request may add `thevenin[]` and `faults[]`. The network is factored once
+(`fs_acnet::factor`). The steady state, every Thevenin study and every fault
+come from that factor, so a request without studies gets the receipt it got
+before, plus three empty arrays.
+
+- `subtransient_source {id, pos, neg, x_d_pp_pu, base_kva, base_v}`: a
+  machine's X''d on its own basis (FE L-1: FE does not compute impedance).
+  - The verb converts it to `z = j x_d_pp_pu base_v^2 / (1000 base_kva)` ohms
+    (no resistance) and fs-acnet stamps a plain Thevenin source.
+  - Its E'' is the voltage across it in the network without any
+    subtransient source: the no-load prefault voltage. No subtransient
+    source carries prefault current, and the prefault state is unchanged.
+  - Every number must be positive and finite.
+  - The receipt's `subtransient_sources[]` echoes the basis and gives
+    `z_ohm`, `e_pp {v, label: "as_declared(v_pre)"}` and a `no_claim`.
+    Its E'' stays the no-load one. A running motor whose E'' comes from a
+    loaded prefault is a `zip_load` declared in `fault_preparation.motors`
+    (B-W1-ACNET-13 slice 5, below); X/R and decrement are not modelled.
+- `thevenin [{id, terminals}]`: at most 16 terminals, the reference allowed.
+  Each entry of `thevenin[]` gives:
+  - `terminals`;
+  - `v_open`, the steady state there;
+  - `z_ohm`, as `k` rows of `k` (row `i`, column `j` is the voltage at `i`
+    per ampere into `j`); a held terminal has a zero row and column.
+- `faults [{id, branches [{id, from, to, z_ohm?}]}]`: each fault is solved
+  by `FactoredNetwork::fault`.
+  - A branch whose `z_ohm` is omitted is bolted. An explicit `[0, 0]` of
+    either sign is the same branch, bit for bit: one path for one fault.
+  - Each entry of `faults[]` carries:
+    - `method: "compensation_incidence"` and
+      `fault_model: "as_declared(fixed_linear)"`;
+    - `columns` and `branch_law_max_abs_v`;
+    - `terminals[]`: `current_into_fault`, `magnitude_a`, `indeterminate`;
+    - `branches[]`: `from`, `to`, `z_ohm` and currents. A bolted loop's
+      members have `indeterminate: "bolted_loop"`; a branch across one node
+      group has `indeterminate: "fault_across_ideal_connection"`;
+    - `diagnoses[]`: `{code: "redundant_constraint", kind: "loop" |
+      "fault_across_ideal_connection", branch, terminals}`;
+    - the post-fault `node_voltages`, `elements` (the return-path split),
+      `residuals`, `evidence`, `domain` (model
+      `linear-phasor-fault-compensation-v1`, predicates with
+      `fault.fixed_linear_as_declared`) and fs-acnet's `no_claim`.
+
+Refusals:
+- A refusal from a study names it, as `thevenin[i] "id": ...` or
+  `faults[i] "id": ...`, and refuses the whole run (exit 4):
+  - `acnet.unknown_terminal`, `acnet.unknown_node`,
+    `acnet.duplicate_element` and `acnet.too_large`;
+  - `acnet.inconsistent_ideal_source`, for a bolted branch between
+    different held voltages;
+  - `acnet.numerical_rank_loss`, for a fault matrix that is singular
+    after canonicalization, exactly or to working precision. Its message
+    is fs-acnet's `RankLoss`: the condition estimate and its method, the
+    terminals of the near-null vector, and the lossless-resonance hint
+    when it holds (FE B-W1-ACNET-13 slice 1; structured fields are the
+    verb slice's).
+- A network that cannot be solved without its subtransient sources is
+  refused with that solve's code, under `subtransient_source prefault solve
+  (E'' = V_pre)`.
+- `acnet.input` (exit 3): empty `terminals` or `branches`, duplicate study
+  ids, a malformed `z_ohm`, a non-positive basis, or an unknown field.
+
+Tests (`tests/acnet_cli.rs`):
+- App. B.1 at all eight corners through the verb, each motor group a
+  `subtransient_source`:
+  - the pairwise three-phase fault (with its `loop` diagnosis) and phase a
+    to ground, against the closed form to 1e-12 and B.1's printed values
+    to 1 A;
+  - the fault against `|V_open / Z_aa|` of the same receipt;
+  - fs-acnet called directly with the receipt's E'', bitwise except for
+    the sign of zero, which receipts write as `0.0`.
+- The basis conversion, E'' against the no-load prefault voltage, and no
+  prefault current.
+- Omitted, `[0, 0]` and `[-0.0, ±0]` fault impedances give byte-identical
+  receipts, and 1 mohm does not.
+- A nonreciprocal Thevenin matrix, row by row, against fs-acnet.
+- A bolted branch across two jumpered nodes: the
+  `fault_across_ideal_connection` diagnosis, no column, and the steady
+  state's voltages byte for byte.
+- Every refusal above.
+
+No claim: every fault is one linear solve of the stated network, with fixed
+EMFs and impedances. No time regime, decrement, arcing, equipment duty or
+code finding is claimed.
+
+## `acnet` verb: ZIP loads and the nonlinear steady state (FE B-W1-ACNET-04A slice 4)
+
+A request may add `zip_load` elements and a top-level `nonlinear` block.
+The block selects `fs_acnet::solve_nonlinear`: the fixed point with Anderson
+acceleration, then Newton with an Armijo line search on the load's law.
+
+- `zip_load {id, a, b, v_ref_v, s_ref_va [re, im], zip_p [z, i, p], zip_q
+  [z, i, p], v_min_v}`: fs-acnet's `ZipLoad`. Every field is required,
+  `v_min_v` included, with no per-unit default (FE L-2, L-17). fs-acnet
+  checks the values (`acnet.bad_zip_load`).
+- `nonlinear {voltage_tol_v, power_tol_va, fixed_point_max_iterations,
+  anderson_depth, newton_max_iterations}`: all five are required, and the
+  counts are JSON integers. fs-acnet checks the values
+  (`acnet.bad_nonlinear_controls`).
+  - A `zip_load` without the block is refused, and nothing is defaulted.
+  - The block without ZIP loads is allowed. That is O0: the node voltages,
+    element results and residuals are those of the linear request, byte for
+    byte.
+- With the block, the receipt adds `nonlinear {stage, fixed_point_iterations,
+  newton_iterations, controls, achieved_voltage_update_v,
+  achieved_power_mismatch_va, equilibrium_found: true, branch_id:
+  "undetermined", dynamic_stability: "not_assessed"}` after the (empty)
+  study arrays. Its `evidence.estimator` names the stage that converged,
+  `domain` is fs-acnet's (model `nonlinear-phasor-zip-v1`), and its
+  `no_claim` is the nonlinear one.
+- v1 stays additive: the `nonlinear` object and the typed diagnostic fields
+  appear only for a request with the block. A request without it keeps its
+  v1 receipt and diagnostics byte for byte (pinned by test). Three texts
+  change, none of them in a receipt:
+  - the help, which is also the message of the usage diagnostic (exit 2);
+  - the unknown-kind message, which now lists `zip_load`;
+  - the unknown-request-field message, which now lists `nonlinear`.
+
+Refusals:
+- `acnet.non_convergence` (exit 4): Newton met its tolerances at no
+  iterate. The JSON diagnostic adds `non_convergence {stage, cause
+  (iteration_cap | line_search_stall | singular_jacobian),
+  fixed_point_iterations, newton_iterations, worst_node, mismatch_va}`. It
+  is a numerical failure, never voltage collapse.
+- `acnet.constant_power_below_minimum_voltage` (exit 4): the accepted
+  point puts a load below its `v_min_v`. The JSON diagnostic adds
+  `constant_power_below_minimum_voltage {element, voltage_v, v_min_v}`.
+- Those typed fields are left out only if a value cannot be written as a
+  JSON number; the message carries every value. Text mode carries the
+  message alone.
+- `acnet.unsupported` (exit 4): the block with `thevenin` or a
+  `subtransient_source`, and with `faults` unless the request has the
+  `fault_preparation` block (B-W1-ACNET-13 slice 5, below). Each study
+  refused gets its own reason in the message.
+- `acnet.input` (exit 3): a `zip_load` without the block, a missing or
+  unknown field, shares that are not three numbers, or a count that is not
+  a non-negative JSON integer.
+
+Tests (`tests/acnet_cli.rs`):
+- App. B.10 at 0.95 `P_max` (120 V behind 0.3 + j0.1 ohm, a constant-power
+  ZIP load at PF 0.9 lagging) reaches the quartic's upper root to `1e-9` V
+  by three routes: the fixed point (Anderson depth 3); a fixed point capped
+  at 3 iterations, then Newton; and Newton from the linear start.
+  - Each run's bus voltage and iteration counts are bitwise fs-acnet's own.
+  - The load absorbs `S` to `1e-9` relative.
+  - The receipt carries the stage's estimator, the model, the echoed
+    controls, the achieved values within tolerance, and the labels.
+  - The built binary writes the same bytes.
+- O0 through the block, against the linear receipt byte for byte.
+- The `v_min_v` 80 V refusal at the upper root (the typed voltage equals
+  fs-acnet's), and the 1.05 `P_max` `line_search_stall` naming `bus`, each
+  with its typed fields; text mode without them.
+- Every refusal above, and the help text.
+- Linear v1 bytes: BLAKE3 of the stdout and stderr of seven linear runs,
+  pinned from the verb before this slice (main 0a8fc2d41c):
+  - receipts: the lost neutral, ideal constraints, a three-phase
+    switchboard with subtransient motors, a Thevenin study and two faults,
+    and a `line` loop;
+  - refusal diagnostics in JSON and text.
+
+  An eighth, the `acnet.floating_island` refusal, was retired by FE
+  B-W1-ACNET-13 slice 1, since that request now solves.
+
+  Each `angle_deg` is the platform's `atan2`, the receipt's one libm value.
+  It is checked against the `v` it follows and masked before hashing.
+
+No claim: an equilibrium that meets the stated tolerances on the stated
+network, with no branch identification, dynamic stability or evidence that
+a real load follows a ZIP law.
+
+## `acnet` verb: the load family traced from no load (FE B-W1-ACNET-04B slice 3)
+
+A request with the `nonlinear` block may add a top-level `continuation`
+block. It selects `fs_acnet::trace_load_family` alone: every ZIP load is
+scaled from no load (current sources are held at their stated phasor) by
+pseudo-arclength continuation, and `solve_nonlinear` is not called, so
+nothing falls back to it.
+
+- `continuation {initial_step, min_step, max_step, max_steps,
+  nose_load_factor_tol}`: all five are required, `max_steps` is a JSON
+  integer, and fs-acnet checks the values (`acnet.bad_nonlinear_controls`).
+  The corrector uses the `nonlinear` block's tolerances and
+  `newton_max_iterations`; its fixed-point fields are still required and
+  checked, and otherwise unused.
+- Both outcomes exit 0, and `continuation.outcome` names which one a
+  receipt holds:
+  - `reached`: the stated network on the upper-voltage branch. The
+    receipt is the nonlinear receipt with `nonlinear.stage`
+    `continuation`, `fixed_point_iterations` 0, `newton_iterations` the
+    landing's corrector iterations and `branch_id`
+    `upper_voltage_continuation`. The estimator is
+    `fs-acnet/pseudo-arclength-continuation-real-dense-lu-v1`, and the
+    receipt adds `continuation {outcome, family {label, scaled_zip_loads,
+    held_current_sources}, trace {accepted_steps, rejected_steps,
+    corrector_iterations, bisections, v_scale_v}, controls}` and the
+    reached `no_claim`.
+  - `fold_indicated`: the family's nose lies before the stated level. This
+    is a computed finding, not a refusal. The receipt has no steady state
+    at its top level: no `node_voltages`, `elements`, `lines`, study
+    arrays or `nonlinear`. Its only fields after `convention` are
+    `continuation {outcome, nose_load_factor, nose_voltage_v,
+    critical_node, achieved_voltage_update_v, achieved_power_mismatch_va,
+    dynamic_stability: "not_assessed", family, trace, controls,
+    nonlinear_controls, nose_network}` and the fold `no_claim` (and an
+    `unbalance` array of `no_steady_state` entries when the request has
+    that block, ACNET-06 slice 4). `nose_network` holds the nose member's solve fields (node voltages,
+    elements through domain, and the line fields), with each ZIP load
+    drawing `nose_load_factor` times its law. It is not the stated
+    network.
+- A network without ZIP loads is allowed (O0): `reached`, label
+  `loads_scaled_from_no_load{}`, with the solve part byte for byte the
+  linear receipt's.
+- Additive: every new field appears only with the block. A request with
+  the `nonlinear` block alone keeps its receipt and diagnostics byte for
+  byte (pinned by test). Two texts change, neither of them in a receipt:
+  the help (also the usage diagnostic's message), and the
+  unknown-request-field message, which now lists `continuation`.
+
+Refusals:
+- `acnet.input` (exit 3): the block without the `nonlinear` block (named in
+  the message), a missing or unknown field, or a `max_steps` that is not a
+  non-negative JSON integer.
+- `acnet.bad_nonlinear_controls` (exit 4): fs-acnet's control checks, each
+  naming the field.
+- `acnet.unsupported` (exit 4): `thevenin`, `faults` or a
+  `subtransient_source` (refused with the `nonlinear` block; `faults` needs
+  `fault_preparation`, which refuses `continuation`), a
+  `current_limited_source` (fs-acnet's: the family scales ZIP loads alone),
+  and a node group that only ZIP loads connect: it has no state at load
+  factor 0.
+- `acnet.non_convergence` (exit 4): a trace that fails without a fold, with
+  `non_convergence.stage` `continuation` and `cause` `step_below_minimum`,
+  `iteration_cap` or `singular_jacobian`; `newton_iterations` counts every
+  corrector iteration.
+- `acnet.constant_power_below_minimum_voltage` (exit 4): the first checked
+  point that puts a load below its `v_min_v`.
+
+Tests (`tests/acnet_cli.rs`):
+- App. B.10 at 0.95 `P_max` reaches the upper root to `1e-9` V. Its bus
+  voltage, iteration counts, achieved values and trace counts are bitwise
+  fs-acnet's `trace_load_family` with the same controls, and the receipt
+  carries the labels, the family, the controls echo and the reached
+  `no_claim`.
+- At 1.05 `P_max` the receipt is `fold_indicated` with no top-level steady
+  state: the nose load factor within `1e-6` relative of `1/1.05` and its
+  voltage within `1e-3` V of B.10's closed-form nose. Every typed number
+  and the nose member's bus voltage are bitwise fs-acnet's. The nose
+  member's load draws `nose_load_factor * 1.05 P_max` to `1e-9` relative.
+- The built binary writes the same bytes for both outcomes and for a
+  refusal.
+- O0 on the lost-neutral network, against the linear receipt byte for
+  byte, and a current source held and named in the label.
+- Every refusal above. The `step_below_minimum` typed fields are fs-acnet's
+  number for number.
+- Bytes of requests with the `nonlinear` block alone: BLAKE3 of B.10
+  receipts at both stages and of both typed diagnostics, pinned from the
+  verb before this slice (main 351d8363a8). Each request is written with
+  literal numbers, so no platform trigonometry enters it.
+- Claim words: every receipt, diagnostic and help text the suite writes
+  (each `fs_cli::run` call) holds none of L-5's claim words (`verified`,
+  `compliant`, `certified`, `guaranteed`, `safe`, `complete`) and no
+  `unverified`, as a whole token compared case-insensitively. The binary
+  runs repeat requests that the library has already run.
+
+No claim: `reached` is an equilibrium on the branch the trace followed,
+with its dynamic stability not assessed. `fold_indicated` claims neither a
+dynamic collapse nor that no other admissible operating state serves the
+stated load.
+
+## `acnet` verb: X/R, the single R-L peak and voltage unbalance (FE B-W1-ACNET-06 slice 4)
+
+Two optional top-level blocks. Each receipt array appears only when the
+request has its block, so a request without either keeps its receipt and
+diagnostics byte for byte (the linear and nonlinear pins above still
+hold). Two texts change, neither of them in a receipt: the help (also the
+usage diagnostic's message), and the unknown-request-field message, which
+now lists `xr` and `unbalance`.
+
+- `xr [{id, at}]`, with `at` `[p]` (p to the reference) or `[p, q]` (p to
+  q): fs-acnet's `peak_equivalent_xr`, which carries `x_over_r`'s result.
+  The array follows the study arrays. Each entry is `{id, at, z_ohm,
+  i_sym_a, complex_thevenin, separate_rx, peak_equivalent_xr {label,
+  reason, complex_thevenin, separate_rx}, domains {complex_thevenin,
+  separate_rx, peak_equivalent_xr}}`:
+  - `z_ohm` is the driving-point impedance, and `i_sym_a` is
+    `|V_open| / |Z|` of a bolted fault there, or `null` where that is not
+    finite;
+  - `complex_thevenin {x_over_r}`, and `separate_rx {r_sep_ohm, x_sep_ohm,
+    x_over_r, shorted_in_r_network, shorted_in_x_network}` with both lists
+    sorted;
+  - `label` is `exact(single_rl)` with `reason` `null`, or
+    `estimate(single_rl_equivalent)` with `reason {kind:
+    shunt_admittance | current_source | prefault_current, element}` or
+    `{kind: several_ratios, first, second}`;
+  - each of the two factors is `{x_over_r, factor, peak_a}`, with `peak_a`
+    = `factor` √2 `i_sym_a`. The peak is always computed; there is no
+    opt-in.
+- A value that does not exist is exit 0, written in its place:
+  - `{"not_computed":"zero_resistance"}` for the complex ratio;
+  - `{"not_computed":"separate_rx_undefined","part":"resistance"|"reactance","cause":"shorted_at_driving_point"|"not_separable"|"refused"|"ratio_overflow","element":<id>|null,"error":<code>|null}`
+    for the separate reduction, where `error` is the refusal's code when
+    `cause` is `refused`;
+  - `{"not_computed":"ratio_not_computed"|"non_finite_ratio"|"negative_ratio"|"no_finite_current"}`
+    for a factor.
+- Each `xr` entry factors the stated network again (each subtransient
+  source carrying its E''), and the separate reduction factors its two
+  reduced networks. The one-factor rule of the Thevenin and fault studies
+  does not cover `xr`.
+- `unbalance [{id, lines [a, b, c], rotation: abc | acb}]`: fs-acnet's
+  `voltage_unbalance` of the three line nodes' voltages in the receipt's
+  top-level steady state (linear, nonlinear, or continuation `reached`).
+  The array follows the study arrays, `xr`, `nonlinear` and
+  `continuation`, whichever the receipt has. Each entry is `{id, lines,
+  rotation, line_to_line_v, magnitudes_v, average_v, max_deviation_ratio,
+  negative_sequence_ratio, sequences {zero, positive, negative},
+  definitions}`, all from the line-to-line set; no line-to-neutral
+  sequences are written (W1's consumer, S2.motor_unbalance, reads
+  line-to-line).
+  - On `fold_indicated` each entry is `{id, lines, rotation,
+    "not_computed":"no_steady_state", definitions}`; nothing is read from
+    `nose_network`.
+  - A set without a ratio is exit 0, with `not_computed` `zero_average` or
+    `no_positive_sequence`. fs-acnet's other two `SequenceError` causes are
+    written the same way, as `non_finite` and `non_finite_result`.
+
+Refusals:
+- `acnet.unsupported` (exit 4): `xr` with the `nonlinear` block, and so
+  with `continuation`. X/R is of the linear network, fs-acnet refuses a
+  ZIP load there, and the verb does not linearize a nonlinear steady
+  state.
+- An fs-acnet refusal in an `xr` entry names it, as `xr[i] "id": ...`, and
+  refuses the whole run (exit 4), for example `acnet.unknown_terminal`.
+- `acnet.input` (exit 3): an `at` of other than one or two nodes; `lines`
+  of other than three nodes, with an undeclared node, or naming one twice;
+  a missing or unknown `rotation`; duplicate ids; an unknown field; a block
+  that is not an array.
+
+Tests (`tests/acnet_cli.rs`). Each network is written once as an
+fs-acnet `NetworkSpec`, and its request is written from it:
+- Seven networks through `xr`, each entry equal to fs-acnet's
+  `peak_equivalent_xr`, number for number:
+  - App. B.16: `estimate`, `several_ratios` z1/z2, factors 1.014579196 (to
+    1e-9) and 1.077364446547285;
+  - one R-L model at X/R 4: `exact`, `I_sym` 277 / (0.17 √17) and
+    `peak_a` 825.690790295628 A to 1e-14, both factors κ(4);
+  - two sources 30° apart, between p and q: `exact`, `I_sym`
+    2 sin 15° / (1.5 √17) to 1e-14;
+  - a network whose reductions short `["a_reactor"]` and
+    `["c_load","m_load"]`;
+  - one network for each other reason: `shunt_admittance`,
+    `current_source` and `prefault_current`.
+  The B.16 receipt from the built binary is the same bytes.
+- `not_computed`: a lossless path, a capacitive path, a bolted driving
+  point (`i_sym_a` and `element` null), a resistor across an ideal source
+  (`refused`, `acnet.inconsistent_ideal_source`), and a two-conductor
+  branch without resistance (`not_separable`).
+- `unbalance`:
+  - the 480/470/460 V set at 2.1277 % and 2.4576 % (to 5e-5 percentage
+    points), `acb` the reciprocal ratio to 1e-12, equal to fs-acnet's on
+    the linear solve and the binary's bytes;
+  - three lines at one potential give `zero_average`;
+  - App. B.10 at 0.95 `P_max` through `nonlinear` and through
+    `continuation` (`reached`), each equal to fs-acnet's on that steady
+    state;
+  - at 1.05 `P_max`, the fold gives `no_steady_state` for both entries.
+- Every refusal above, and the help text.
+- BLAKE3 of two receipts, pinned from the verb at this slice: B.16's `xr`,
+  and the 480/470/460 V `unbalance` read both ways.
+- Claim words, as above, for every new receipt and diagnostic.
+
+No claim: `peak_a` is the first peak of a single R-L branch at the worst
+closing angle from zero prefault current. An `estimate` label says the
+network is not one R-L model. No multimode peak (B-W1-ACNET-14),
+decrement, equipment duty or code finding is claimed. The unbalance
+figures are of the stated steady state's line-to-line voltages.
+
+## `acnet` verb: coupled units, three-phase banks and centre-tapped units (FE B-W1-ACNET-03 slice 4)
+
+Three element kinds, each read field for field into fs-acnet's own type
+(`src/acnet_command/coupled.rs`). The verb parses shapes only: fs-acnet
+checks every value, and nothing is defaulted. A request without these
+kinds keeps its receipt and diagnostics byte for byte (the pins above
+still hold). Two texts change, neither of them in a receipt: the help
+(also the usage diagnostic's message), and the unknown-kind message, which
+now lists the three kinds.
+
+- `coupled_unit {id, s_rated_va, windings [{id, pos, neg, v_rated_v,
+  tap}], leakage [{windings [a, b], r_pct, x_pct, base {s_va, taps [a, b],
+  reference_temperature_c}}], magnetizing? {winding, g_pct, b_pct}}`: one
+  `CoupledUnit`, a single core.
+- `three_phase_bank {id, s_rated_va, high, low, clock, core, r_pct, x_pct,
+  base, magnetizing? {side: high | low, g_pct, b_pct}}`:
+  - each side is `{lines [3], connection, v_line_v, tap}`, where
+    `connection` `wye` takes a `neutral` and `delta` takes none;
+  - `core` is `single_phase`, `three_limb`, `five_limb` or `shell`;
+  - `ThreePhaseBank::elements` builds three cores, `{id}.a`, `{id}.b` and
+    `{id}.c`, and the network holds those.
+- `centre_tapped_unit {id, s_rated_va, high [2], v_high_v, high_tap, low
+  [X1, X2, X3], v_half_v, low_tap, r_pct, x_pct, base, halves?,
+  magnetizing?}`:
+  - `halves` is either `{declared {h_x1x2, h_x2x3, x1x2_x2x3: {r_pct,
+    x_pct, base}}}` or `{factors {x1x2, x2x3: {k_r, k_x}}}`;
+  - `CentreTappedUnit::element` builds one coupled unit with windings `H`,
+    `X1X2` and `X2X3`.
+
+A network section of a receipt (top level, or `continuation.nose_network`)
+whose network holds a coupled unit adds three fields after `domain` and
+the line fields. The domain's predicates already name
+`coupled_unit.r_at_stated_reference_temperature` (fs-acnet slice 3).
+- `coupled_units [{id, leakage_passive, pairs}]`: one entry per core, in
+  network order.
+  - `pairs` comes from `CoupledUnit::stamped_pairs`: `{windings [a, b],
+    z_pu, r_pct, x_pct, base {s_va, taps, reference_temperature_c}}`, with
+    `z_pu` on the unit's rating beside the declared values and test base.
+  - `leakage_passive` is `CoupledUnit::passivity(..).passive()`.
+- `banks [{id, cores, notes}]`: each bank's core ids and fs-acnet's model
+  notes for its core type.
+- `gauge_islands [{gauge, nodes, link, voltages: "relative_to_gauge"}]`:
+  node sets with no path to the reference or an ideal source, `link`
+  `windings` (windings link them to the energized network) or `isolated`
+  (nothing does; FE B-W1-ACNET-13 slice 1). Their voltages are solved
+  relative to the gauge node. A receipt without a coupled unit whose
+  network has an isolated island adds `gauge_islands` alone, after the
+  line fields. That request was refused as `acnet.floating_island`
+  before, a code no longer issued. A receipt with no island and no
+  coupled unit keeps its bytes.
+
+Refusals:
+- A bank's or a centre-tapped unit's builder refuses the whole request
+  while it is read (exit 4), with fs-acnet's code:
+  - `acnet.missing_input` adds `element` and `input` to the diagnostic:
+    `half_winding_impedance` for a centre-tapped unit without `halves`,
+    and `zero_sequence_magnetizing` for a three-limb wye-wye bank;
+  - `acnet.bad_coupled_unit`, for example for a clock number whose parity
+    the two connections cannot give, or a factor that is not positive;
+  - `acnet.non_finite` and `acnet.empty_name`.
+  A `coupled_unit`'s own description is checked where it is stamped, as
+  for every element.
+- `acnet.island_common_mode` (exit 4): a study against the reference or
+  across a gauge island's boundary, named as `faults[i] "id": ...` (or
+  `thevenin[i]`), for example a line-to-ground fault on an ungrounded
+  secondary.
+- `acnet.bad_fault_preparation` and `acnet.outside_compensation_domain`
+  are fs-acnet's fault-preparation refusals (FE B-W1-ACNET-13 slice 2),
+  and `acnet.bad_current_limited_source` and
+  `acnet.current_limited_source_angle_undefined` its current-limited
+  source's (slice 3). Requests reach them through the
+  `fault_preparation` block and the `current_limited_source` kind (slice
+  5, below); `acnet.outside_compensation_domain` is not a refusal there,
+  but the route the receipt records.
+  `acnet.factored_values_mismatch` is fs-acnet's refusal of a factor
+  presented with changed values (slice 4); the verb factors each request
+  itself and never holds a factor across requests, so none reaches it.
+- `acnet.input` (exit 3):
+  - a `connection` other than `wye` or `delta`, a `wye` side without a
+    `neutral`, or a `delta` side with one;
+  - a `clock` that is not a non-negative integer, or an unknown `core`;
+  - `halves` holding both or neither of `declared` and `factors`;
+  - `high`, `low`, `lines`, `taps` or a pair's `windings` with the wrong
+    count;
+  - an unknown field.
+
+Tests (`tests/acnet_cli.rs`). Each network is written as an fs-acnet
+`NetworkSpec`, and its request is written from it:
+- App. B.1 through a Dyn1 `three_phase_bank` (single-phase cores,
+  grounded neutral), at `b1_cases`' five cases without the motor group:
+  - the three-phase and line-to-ground fault currents are each the closed
+    form to 1e-9 and B.1's printed value to 1 A;
+  - they equal fs-acnet's `fault` on the bank's own cores, bit for bit;
+  - the same network sent as the three cores' `coupled_unit` elements
+    gives the same receipt bytes, except the `banks` entry;
+  - `coupled_units` equals fs-acnet's `stamped_pairs` and `passivity`
+    (each core %X 5.75 on a third of the bank's test base). The domain
+    predicate is named, and `gauge_islands` is empty.
+- An ungrounded wye secondary: `gauge_islands` names `X1` with `X1`, `X2`,
+  `X3` and `n`; `X1` is 0 V; every line-to-line voltage is 480 V to 1e-9.
+- Three-limb (delta high), five-limb and shell banks: `notes` equal
+  fs-acnet's for that core.
+- App. B.2b through a `centre_tapped_unit` with FE's factors and corner as
+  inputs:
+  - 1.0/0.90 at nameplate: L1-N 11,574 A and L1-L2 5,208 A;
+  - the -10 % %Z, 1.05 pu corner: L1-N 13,503 A and L1-L2 6,076 A;
+  - the point-to-point estimate there: L1-N 10,127 A.
+  Each is its closed form to 1e-12, the appendix to 0.5 A, and fs-acnet's
+  bit for bit. L2-N equals L1-N for equal halves. The 1.0/0.90 leakage
+  set is not passive and the 1.5/1.2 set is.
+- Every field the verb reads reaches fs-acnet unchanged. Three cases:
+  - unequal per-half factors, with resistance and magnetizing;
+  - declared halves on their own test bases and reference temperatures;
+  - a resistive bank magnetized on its high side.
+  Each receipt's node voltages, fault terminal currents and
+  `coupled_units` entries equal fs-acnet's bit for bit. The bank's receipt
+  is also that of its three cores sent as `coupled_unit` elements, each
+  with its `magnetizing`.
+- Fifteen refusals, each with its code and text, and the help text.
+- Claim words, as above, for every new receipt and diagnostic.
+
+No claim:
+- A bank is three independent cores, the model of a bank of single-phase
+  units. A three-limb, five-limb or shell bank carries fs-acnet's model
+  note for its core.
+- The factors form makes the half-to-half pair consistent with the
+  nameplate. That is a property of the model, not evidence of a real
+  unit's half-winding impedances.
+- `leakage_passive` is of the stated leakage set.
+- No equipment duty or code finding is claimed.
+
+## `acnet` verb: fault-model preparation and the current-limited source (FE B-W1-ACNET-13 slice 5)
+
+A request may add `current_limited_source` elements and a top-level
+`fault_preparation` block (`src/acnet_command/prepare.rs`).
+
+- `current_limited_source {id, pos, neg, s_va [re, im], i_limit_a}`:
+  fs-acnet's `CurrentLimitedSource`, constant-PQ with proportional
+  limiting: it delivers `s_va` out of `pos` with `|I| <= i_limit_a`. It is
+  not an inverter response envelope (B-W2-INV-ENV), and its current is
+  never the current available to operate a protective device.
+  - It needs the `nonlinear` block (`acnet.input` without it), and
+    fs-acnet checks its values (`acnet.bad_current_limited_source`).
+  - A nonlinear steady state whose network holds one has its own
+    `no_claim`, which states that domain. A request with ZIP loads alone
+    keeps its `no_claim`.
+- `fault_preparation {regime, prefault, loads, motors, controls}`: every
+  field is required, and nothing is defaulted.
+  - `regime`: `first_cycle`, `interrupting`, `time_delayed` or `steady`.
+  - `prefault`: `solved` (the declared network's steady state, under the
+    `nonlinear` controls when it holds a ZIP load or current-limited
+    source) or `no_load` (every ZIP load and current-limited source
+    removed).
+  - `loads [{element, representation}]`: each ZIP load that is not a
+    motor, as `constant_impedance_at_prefault`, `omitted` or `kept`.
+  - `motors [{element, z_subtransient_ohm}]`: each motor, the element
+    being the `zip_load` that is its running load.
+  - `controls [{element, state, justification}]`: each current-limited
+    source's limit, `solved` or `frozen`.
+  fs-acnet prepares the declared network (`prepare_fault`). An undeclared
+  load or limit is `acnet.missing_input` (input `fault_representation`),
+  and a frozen limit is `acnet.bad_fault_preparation`. Both are named
+  under `fault_preparation: ...`.
+- Every `faults[]` entry is computed on the prepared network. The verb asks
+  fs-acnet for that network's factor (`PreparedFault::factor`):
+  - When the prepared network is linear (every load constant-impedance or
+    omitted, every motor its E'' behind z''), each fault comes from that
+    one factor by one-shot compensation, in the studies section's entry
+    format. `fault_preparation.route` is `{kind: "one_shot_compensation"}`.
+  - When it keeps a ZIP load or a current-limited source, fs-acnet refuses
+    that factor (`OutsideCompensationDomain`). Each fault is then solved
+    with its branches inserted (`PreparedFault::solve_fault`) under the
+    `nonlinear` controls. `route` is `{kind: "nonlinear_fault_solve",
+    compensation_refused {code: "acnet.outside_compensation_domain",
+    elements}}`.
+  - Such an entry is `{id, method, regime, branches, limits, nonlinear,
+    node_voltages, elements, residuals, evidence, domain, no_claim}`.
+    `method` and `no_claim` are fs-acnet's `NONLINEAR_FAULT_METHOD` and
+    `NONLINEAR_FAULT_NO_CLAIM`. Each branch is `{id, from, to, z_ohm,
+    currents_into_terminals, indeterminate, power_absorbed}`, and each
+    limit `{element, voltage, current, unlimited_a, limit_a, active}`.
+    `nonlinear` holds the faulted solve's stage and iteration counts.
+- The top-level steady state stays the declared network's, as without the
+  block (linear, or nonlinear under the block), and so do its `unbalance`
+  entries.
+- The receipt adds `fault_preparation {regime, prefault,
+  prefault_node_voltages, elements, route, no_claim}` after the
+  `nonlinear` object, if there is one. Each element is `{element,
+  representation, ..., justification}`, with the values of fs-acnet's
+  `FaultRepresentation`:
+  - a constant-impedance load: `v_pre`, and `z_ohm` (null when the load
+    draws nothing there);
+  - a motor: `v_pre`, `i_pre`, `emf` and `z_ohm`;
+  - a current-limited source: `v_pre`, `i_pre`,
+    `limit_active_at_prefault`, `state` and `declared_justification`.
+- The verb factors each request itself. No factor outlives a request, so
+  slice 4's `acnet.factored_values_mismatch` is never reached.
+- A request without the block or the kind keeps its receipt and
+  diagnostics byte for byte (the BLAKE3 pins hold). Texts that change, none
+  of them in such a receipt:
+  - the help;
+  - the unknown-kind and unknown-request-field messages, which now list
+    `current_limited_source` and `fault_preparation`;
+  - the `nonlinear` block's study refusals (below).
+
+Refusals:
+- `acnet.input` (exit 3):
+  - the block without `faults`;
+  - a missing or unknown field;
+  - a `regime`, `prefault`, `representation` or `state` outside its names;
+  - a `current_limited_source` without the `nonlinear` block.
+- `acnet.unsupported` (exit 4):
+  - the block with `thevenin`, a `subtransient_source`, `xr` or
+    `continuation`: the verb computes only the faults of a prepared
+    network;
+  - `faults` with the `nonlinear` block but without this block;
+  - `thevenin` or a `subtransient_source` with the `nonlinear` block.
+- fs-acnet's preparation and solve refusals keep their codes. The solve
+  refusals are named as `faults[i] "id": ...`:
+  - `acnet.missing_input` and `acnet.bad_fault_preparation`;
+  - `acnet.non_convergence` and
+    `acnet.constant_power_below_minimum_voltage`, each with its typed
+    diagnostic fields;
+  - `acnet.current_limited_source_angle_undefined`: a bolted fault at a
+    limited source's terminals.
+
+Tests (`tests/acnet_cli.rs`):
+- B.1's 1,500 kVA motor group, declared in `motors` as running ZIP loads
+  (500 kVA at PF 0.85 per phase, test input):
+  - Under `no_load`, the three-phase and line-to-ground faults are the
+    `subtransient_source` receipt's, bitwise. They are also B.1's closed
+    form (52,450 A) to `1e-12`.
+  - Under `solved`, the faults and each motor's E'' are fs-acnet's
+    (`prepare_fault`, `factor`, `fault`), bitwise, and the fault current
+    moves (51,192 A).
+- The bead's R04 case, on fs-acnet's slice-3 network: B.1's phase a with a
+  100 + j20 kVA source limited to 400 A, its limit inactive at the
+  prefault point. A 0.002 ohm fault at the bus:
+  - goes the nonlinear route, with compensation refused naming `g`;
+  - activates the limit, with the unlimited current above 3 times the
+    limit;
+  - gives the bus voltage of the closed form to `1e-9`, and of fs-acnet
+    (`prepare_fault`, `solve_fault`) bitwise, with the branch and limited
+    currents;
+  - writes the same bytes from the built binary.
+  The steady state without faults carries the limited source's
+  `no_claim`.
+- Ten refusals carry their codes and needles, and the help names the kind
+  and the block. Every text passes the claim-word scan.
+
+## Read-Only Mesh & Tabular Artifact Exporters (bead `frankensim-vm286`)
+
+Exposes finished `fs-io` mesh (`export_glb`, `export_3mf`, `export_vtk`) and
+tabular (`export_tabular_csv`, `export_arrow_ipc_stream`) exporters through
+read-only CLI verbs with zero change to `import` or `solve` ledger transactions
+and no new exit codes:
+
+- `frankensim [--json] mesh export <promoted-mesh-hash> <ledger.db> --format glb|3mf|vtk --out <path>`:
+  opens `<ledger.db>` via `open_export_ledger` (refusing missing ledgers with
+  `exit::INPUT` before touching SQLite), verifies artifact kind
+  `geometry-mesh-ply` (`exit::REFUSED` on unknown hash or wrong kind), decodes
+  `Soup` via `fs_io::ply::read_ply`, exports via `fs_io::{export_glb, export_3mf,
+  export_vtk}`, and writes `<path>` via `write_retained` (idempotent on identical
+  bytes, `exit::REFUSED` `cli-export-output-conflict` on differing existing file).
+  GLB receipts record `precision="f32-preview"` and note that lossless canonical
+  f64 PLY remains in the ledger.
+- `frankensim [--json] table export <solution-hash> <ledger.db> --format csv|arrow --out <path>`:
+  opens `<ledger.db>` read-only, verifies artifact kind
+  `solve-conduction-solution` (`frankensim.cli.solve-conduction-solution.v1`),
+  builds a `TabularDataset` (`node_index`, `temperature`), exports via
+  `fs_io::tabular_export::{export_tabular_csv, export_arrow_ipc_stream}`, and
+  writes `<path>` via `write_retained`. CSV formats `Float64` at fixed
+  `{:.10e}` precision (~1e-10 rel) and its v2 receipt binds the exported bytes.
+  `--format arrow` writes the private FrankenSim `ARROW1` layout with bit-exact
+  little-endian IEEE-754 `f64` values. Apache Arrow IPC and Feather
+  interoperability are staged.
+
+## Ledger Lineage, Replay Audit, and Package Standards Coverage (bead `frankensim-dhqf7`)
+
+Exposes finished `fs-ledger` lineage/replay-audit queries and `fs-package`
+standards coverage through the real `frankensim` binary using the existing
+process exit-code table (no new exit codes):
+
+- `frankensim [--json] lineage <artifact-hash> <ledger.db> [--depth <N>]`
+  walks the causal DAG backward via `Ledger::explain` (default `--depth 64`,
+  bounded `1..=512`). Opens `<ledger.db>` through `open_export_ledger` and
+  refuses a missing file with `exit::INPUT` before touching SQLite (never
+  creates a database file). Unknown artifacts and corrupt lineage refuse with
+  `exit::REFUSED`; invalid hex hashes or depth bounds refuse with `exit::USAGE`.
+- `frankensim [--json] replay-audit <a.db> <b.db> [--branch-a <b1>] [--branch-b <b2>]`
+  audits two existing ledgers via `Ledger::replay_verdict` (defaulting both
+  branches to `MAIN_BRANCH` / `"main"`, accepting numeric branch ids or names).
+  Refuses either missing ledger with `exit::INPUT` before opening SQLite (never
+  creates a file). When `<a.db>` and `<b.db>` resolve to the same file on two
+  distinct branches, also attaches `Ledger::branch_diff`. Exits `exit::SUCCESS`
+  when `is_replay_clean()` (reporting any `fast_divergences`) and `exit::REFUSED`
+  with the full structured `ReplayVerdict` on deterministic or structural mismatch.
+- `frankensim [--json] package <run-id> [<ledger.db>] [--coverage <standard>]`
+  accepts `asme-vv-10`, `asme-vv-20`, `asme-vv-40`, and `faa-easa-cba`
+  (matching `Standard::label()`). Without `--coverage`, output is unchanged.
+  With `--coverage`, evaluates `verified_package_coverage` (or honest deny-all
+  `package_coverage` when `verify()` declines), validates `decision_hash`, and
+  emits per-concept rows (`covered`, `mapped-but-absent`, `no-claim`) without
+  minting coverage from static crosswalk tables. Calling `--coverage` on a
+  `study-*` pointer refuses explicitly by name (`cli-package-study-coverage-unsupported`,
+  `exit::REFUSED`).
+
+## Assembly CLI verbs & FrankenScript `assembly.run` (bead `frankensim-rc-1109-root-3gc12.11.7`, Stage 3)
+
+Stage 3 completes bead `frankensim-rc-1109-root-3gc12.11.7` by exposing the
+six-stage durable assembly pipeline (`admit -> lower -> plan -> run -> probe ->
+report`) through the real `frankensim` binary and FrankenScript with no new
+process exit codes (all outcomes and structured refusals use the existing
+`exit::{SUCCESS=0, USAGE=2, INPUT=3, REFUSED=4, UNAVAILABLE=5, BUDGET=6,
+CANCELLED=130}` table):
+
+- `frankensim [--json] run <assembly.fsim|assembly.json> <ledger.db> [--materials <pack>]... [--interfaces <pack>]... [--analysis transient|stationary|modal|harmonic]`
+  dispatches when the file's canonical root form is `(assembly …)` (leaving
+  cooling `run <project>` and `run <program.fs>` on their existing paths
+  unchanged). Passing `--analysis` to a cooling `(project …)` file or a
+  FrankenScript `*.fs` program refuses with `exit::USAGE`.
+- An assembly file's interfaces and sources reach fs-system's owner keys
+  (its CONTRACT's owner bullets) by these spellings, each refused by name
+  otherwise:
+  - `(interface "<n>" :kind temperature-source :a "<body>" :b "<cell>")`
+    reads the cell `:b` for the one bushing joining `:a`; it takes no other
+    keyword.
+  - `:memory (displacement-<k>-<axis> <value> ...)` on a `mechanical-contact`
+    declares the state key `displacement_<k>_<axis>`, `<k>` a branch's number
+    or `eq` (the equilibrium spring) and `<axis>` one of `x`, `y`, `z` (m) or
+    `rx`, `ry`, `rz` (rad), each key once.
+  - `:normal-force <force>`, `:heat-partition-a <fraction>`,
+    `:heat-partition-effusivity 1`, `:initial-slip <velocity>`, and
+    `:query-at (<axis> <value> ...)` on a `mechanical-contact` populate
+    `normal_force`, `heat_partition_a`, `heat_partition_effusivity` (fs-system's
+    opt-in effusivity heat partition between two thermal bodies),
+    `initial_slip`, and extra card validity coordinates (each refused by name
+    on other interface kinds or on duplicate `:query-at` keys).
+  - `:kind hertz-contact` lowers to fs-system's card-less `HertzContact`
+    (Sphere or Box primitives; both parts' `young_modulus` and
+    `poisson_ratio`; a card is refused). `:maximum-force <force>` and
+    `:maximum-penetration <length>` (the contact's ceilings), `:gap <length>`,
+    `:initial-closure <length>`, and `:restitution <number>` with
+    `:approach-speed <velocity>` (Hunt-Crossley loss) populate the same-named
+    state keys; each is refused by name on other kinds, except `:gap`, which
+    stays the shear film's own. The kernel's common-flow junction hands each
+    member port minus its body's velocity, so along the parts' common axis the
+    closure grows at `v_b - v_a`: the axis runs from end `b` to end `a`, and a
+    ball as `:a` above its anvil as `:b` strikes it moving at negative velocity.
+  - `(table (<time> <value>) (<time> <value>) ...)` in a source's `:history`
+    parses to `TimeHistory::PiecewiseLinear` (at least two `(time value)` knots
+    with SI time and uniform value dimensions, refused by name otherwise).
+  - `(source "<n>" :interface "<interface>" :port "<port>" :history ...)`
+    holds a port of an interface declared earlier in the file, such as a
+    relaxation bushing's `drive_x`. A source names one of `:part` and
+    `:interface`.
+  - `:max-work-units <n>` on a part caps its owner's work in a step
+    (default 1000000), such as a relaxation network's dense preparation.
+- `frankensim [--json] run --resume <run-id> <ledger.db>` resumes an
+  interrupted assembly run from its last sealed stage checkpoint through
+  `resume_assembly`.
+- `frankensim [--json] explain <run-id> [<ledger.db>]` projects retained
+  `LoweringReceipt`, `ExecutionPlan` (`plan_hash`), `CausalizationAudit`,
+  `WindowLedger`, `probe_series`, and (when `(requirement ...)` clauses are
+  declared) eight-term `qoi_budget` verdicts and extra-run accounting from
+  `explain_assembly_run` without replaying physics. Omitting `<ledger.db>`
+  refuses with `exit::INPUT` (`cli-export-ledger-required`), matching `report`,
+  `package`, and `compare`.
+- FrankenScript adds `"assembly.run"` to `EXECUTABLE_VERBS`:
+  `(assembly.run "<path>" [:materials (…)] [:interfaces (…)] [:analysis "transient"|"stationary"|"modal"|"harmonic"] [:hash "<64-hex canonical assembly source_hash>"])`.
+  Binding verifies path readability, canonical `:hash` pin
+  (`frankenscript-assembly-hash`), `(seed …)` equality, and `(budget …)`
+  coverage before execution, then executes through `run_assembly_path` so a
+  program and direct `frankensim run` yield the identical `run` id and
+  `plan_hash`.
+
+No-claim boundary: `.11.8` Stage 1 adds eight-term QoI uncertainty budgets and
+tri-state verdicts (`pass`/`fail`/`indeterminate`) for declared assembly
+requirements; unmeasured terms stay explicit `NO-DATA` (never zero) and runs
+retain Estimate-only authority without external validation. Stage 2a adds
+declared `(envelope geometry|boundary-conditions|measurement|model-form ...)`
+clauses (box axes only for geometry, refusing other primitive shapes by name,
+and populating `DraftPartDecl.uncertainty`; at most 4 inputs / 16 corners per
+swept category, disclosing that per-category sweeps omit `O(eps^2)`
+cross-category terms; positive `:half-width` + non-empty `:source` on
+`model-form`), and fixes third-body (`ShearFilm` / TIM) material-card auditing and
+corner remapping (`frankensim-0h46c`) plus `Surface2D` claim perturbation. Stage 2b-1 adds `dim() == 0` stationary solves reporting the port solver's own residual norm (`StepDiagnostic.residual_l2`), lowers `(Solid, [Thermal], (one-d-field 1))` to `Conductance` along box `x` (`G = k*(ly*lz)/lx`) with `Observed::HeatRate` (refusing `cells != 1`, non-box geometry, and non-stationary analyses by name), adds part-level `:query-at` sharing the `:fluid-at` pair parser (refusing `:query-at` with `:query-temp`), evaluates stationary `heat_rate` (`W`) probes, and tracks `examples/assemblies/srm1453_slab.fsim` + `examples/assemblies/packs/eps-nist-srm1453-2013.fsmcdpk` (verified to `<= 1e-12` relative). Stage 2b-2 enables stationary eight-term QoI budgets (`W` probe dims, stationary port-residual + `8*eps*|Q|` roundoff, exact 1-D steady-conductance negligible discretization, tightened solver, and parameter/geometry/BC corner sweeps), adds strictly domain-gated `(envelope model-form :probe "..." :covered-by-source "<citation>")` (proving stationary analysis, `(one-d-field 1)` conductance on `eps-nist-srm1453-2013`, single-board thickness `lx` in `[12.86, 13.88] mm` per SP 260-175 Table 2, face `dT = 20 K` matching `mean-temperature`, `mean-temperature`/`bulk-density` in bounds, and all three certificate flags = `1`, refusing any miss by name), and checks the support of the full tolerance envelope. On the isolated stationary conductance the joint width charges conductivity first, then geometry scaled by the conductivity factor, then the boundary response scaled by both preceding factors. The independent face temperatures in `srm1453_slab.fsim` span 19.9 to 20.1 K difference. The model-form term is therefore missing and the physical verdict is indeterminate. With fixed faces and only ambient temperature varying, the 3.35, 2.95 and 3.20 W controls respectively pass, fail and straddle the interval. Stage 3 adds optional `:analysis` scoping on `(requirement ...)`, derives built-in `stationary.state.*` and `harmonic.transfer_magnitude` units from component `state_dimensions()` / `PortSpec::input_dimensions()` (refusing requirements on untyped `"SI"` probes by name), extends eight-term QoI budgets to `modal`, `harmonic`, `dim > 0` `stationary`, and owner-group `roundoff` (`mass * specific_heat_capacity`, `inertia_{x,y,z}`), and populates verdict tables on every gallery run (`shear_film_pair`, `fo_modal`, `fo_harmonic`, `fo_stationary`). The CLI lineage/replay-audit verbs landed separately (`frankensim-dhqf7`,
+ed1876af96; see the section above).
+
+Stage 4 (`frankensim-rc-1109-root-3gc12.11.8`) extends geometry tolerance
+corners to `cylinder` (`radius`, `height`) via `fs_fsim::GEOM_AXES`, extends
+boundary-condition corners to `environment.ambient-pressure` and
+`environment.ambient-temp`, permits `model-form` and `measurement` envelopes
+on built-in analysis probes (`modal.*`, `harmonic.transfer_magnitude`,
+`stationary.state.*`), adds `"rad"` unit support and `torsional_stiffness`
+roundoff conversion for rotational spring probes, and adds verified Wilkinson
+eigenpair roundoff bounds (`modal_wilkinson_roundoff`, returning `NO-DATA` on
+repeated/defective eigenvalues or `dim > 64`). Every gallery assembly under
+`examples/assemblies/` carries a declared-limit requirement and eight-term
+verdict table asserted in `scripts/e2e/assemblies.sh`, and `assembly_run`
+proves a gas-piston modal frequency requirement with all eight terms populated
+(determinate `pass`/`fail`) plus `NO-DATA` when card uncertainty is unstated.
+
+## Durable assembly pipeline (`admit -> lower -> plan -> run -> probe -> report`, bead `frankensim-rc-1109-root-3gc12.11.7`, Stage 2)
+
+Transient gas-cavity field probes additionally expose `pressure` [Pa], `volume`
+[m^3], and `internal-energy` [J] from the shared lowering observer, alongside
+temperature [K]. Pressure is absolute and energy is `mass * specific_internal_energy`
+in the original material caloric datum; no fixed-heat-capacity approximation
+or sign constraint is imposed. A scalar rotational body exposes `angular-velocity`
+[rad/s] along its joint axis, separate from a 3-D body's named vector components.
+All quantities require their exact SI dimensions and a matching lowered owner.
+Their accepted samples survive the retained run trace and cancellation/resume,
+so the probe stage needs no thermodynamic reconstruction. Integration tests
+check the gas law, volume-displacement relation, independent external-work
+balance, and the torsional oscillator's angular-speed recurrence.
+
+Transient `reaction` probes name a Hertz contact or rope with `:interface`.
+The optional `reactions_n` trace stores the scalar `reaction_n` output by
+probe name, independently of same-named parts. The initial sample is zero.
+Subsequent samples use the most recent accepted step. The probe stage
+applies the declared sample rate and reports N. A missing or misaligned
+series refuses. A sampled maximum gives no bound on the continuous peak.
+
+Assembly driver version 2 advances transient runs to their declared horizon
+using the accepted kernel clock. The last requested step is capped to the
+remaining duration; owner or scheduled-event shortenings cannot prematurely
+complete a run. The 200,000 accepted-step limit is a named refusal, including
+an early refusal when the fixed-step plan already exceeds it, never a
+successful truncated trajectory. Nonadvancing or nonfinite clocks refuse.
+The assembly wire format admits fixed and adaptive stepping. Adaptive plans
+use the kernel's transactional coarse-step/two-half-step comparison and keep
+the refined state and its two audited ledger steps. Version 2 gives these
+runs a new identity and refuses old driver checkpoints rather than accepting
+their potentially truncated results.
+
+`crates/fs-cli/src/assembly_run.rs` (with `assembly_run/codec.rs` and
+`assembly_run/report.rs`) implements the six-stage generic assembly pipeline
+(`AssemblyStage::{Admit, Lower, Plan, Run, Probe, Report}`) on top of the shared
+`stage_driver` runner (`DurableStageSession`, `discover_and_attest_resume`),
+with a distinct checkpoint envelope type id (`b"fscliasm"`), distinct run
+identity domain (`org.frankensim.fs-cli.assembly-run-identity.v1`), and
+`explain_assembly_run` read-only ledger projection:
+
+- `admit` parses canonical s-expression `(assembly ...)` or isomorphic `fs-ir`
+  JSON, enforces the Five Explicits (`units`, `seed`, `versions`, `budget`,
+  `capability`), resolves admitted `CardPackSet` packs into `fs_system::CardStore`,
+  and validates structurally through `fs_scenario::assembly::draft::DraftAssembly::admit`.
+- `lower` runs `LoweringRegistry::with_kernel_defaults().lower(...)`, verifies
+  `LoweringReceipt::verify_completeness()`, and retains the canonical lowering
+  receipt artifact and `lowering.*` ledger metrics.
+- `plan` seals and retains the static `ExecutionPlan` (`plan_hash`),
+  `CausalizationAudit`, and `plan.*` ledger metrics.
+- `run` executes the unchanged lowered `System` through `System::step`
+  (`Transient`, retaining `fs_system::ledger::LedgerExport` + energy metrics +
+  real entity trace) or `System::run_analysis` (`Modal`, `Harmonic`,
+  `Stationary`). Under S2-B, default lowered lumped assemblies satisfy
+  `StageResidual`, so `Stationary` converges through `System::solve_stationary`
+  and retains the residual norm and equilibrium state coordinates in the trace,
+  probe series, report QoIs, and format-9 evidence package; components without
+  `StageResidual` continue to refuse durably with `cli-assembly-analysis-capability`.
+- `probe` evaluates declared probes (`Thermocouple`, `Timing`, `FieldQuantity`)
+  and analysis outputs strictly from retained kernel outputs; any probe whose
+  observable was not lowered refuses explicitly (`cli-assembly-probe-unsupported`)
+  without fabricating values.
+  A transient `Thermocouple` or `FieldQuantity` series is read at its declared
+  `:sample-rate` on the time plan's step `dt`: `1/dt` keeps every accepted
+  step (source knots and the capped final step included); `1/(m dt)` for a
+  whole `m` keeps the samples at `t0 + k m dt`, the horizon's only when it
+  falls on them, so a `final` statistic reads the last of them; a faster rate,
+  a period between whole steps, or a sample time the run did not step on
+  refuses (`cli-assembly-probe-rate`). `Timing` crossings use every step.
+  A body whose `Motion` node's port `p` is rotational (a gear, a revolute
+  child) records its turn, not a position: `angle` (dims 0) reads it in rad,
+  and `position` and `velocity` refuse on it, naming `angle`, as fs-runtime's
+  probes do.
+- `report` projects the retained receipts into `EngineeringReport` (HTML + JSON)
+  and a format-9 `EvidencePackage` verified by `fs_checker::check`.
+- `explain_assembly_run` projects the retained lowering receipt, execution plan,
+  causalization audit, and window energy ledger without replaying physics.
+
+No-claim boundary: Stage 2 + S2-B expose library entry points (`run_assembly`,
+`resume_assembly`, `explain_assembly_run`) with Estimate-only probe authority
+and `StageResidual`-backed stationary equilibria on default lumped assemblies;
+CLI verb dispatch (`frankensim run <assembly.fsim>`, `frankensim explain`),
+FrankenScript `assembly.run` (Stage 3), and generalized 8-term QoI budgets
+(`.11.8`) remain subsequent packages.
+
+## Reusable durable stage driver (bead `frankensim-rc-1109-root-3gc12.11.7`, Stage 1)
+
+`crates/fs-cli/src/stage_driver.rs` factors the durable multi-stage orchestration
+loop out of `crates/fs-cli/src/solve.rs` into crate-internal traits
+(`StageDescriptor`, `StagePipeline`, `ResumeAttestor`) and a shared runner
+(`DurableStageSession`, `discover_and_attest_resume`). The shared loop owns
+content-derived run identity framing, capability-token derivation and `fs-session`
+`Governor` metering (including 50% / 90% wall-budget warnings, honest
+`BudgetExceeded` terminal stops, and `resume-restore` consumption continuity),
+cancellation gates and pre-publication checkpoints, gap / declaration-gap /
+capability checks with durable error-op refusal recording, atomic per-stage
+ledger persistence with sealed `LegacySnapshotV1Adapter` checkpoints and exact
+artifact-edge seals, terminal receipt persistence, and controlled visible-op
+resume discovery with ambiguity and incompatible-driver refusals.
+
+No public `fs-cli` symbol, signature, wire schema, or thermal driver version
+(`SOLVE_DRIVER_VERSION = 137`) changes. Thermal `solve` / `resume_solve`
+implements `StagePipeline` and `ResumeAttestor`, reproducing the heatsink
+example's `run` id, `report_content_hash`, exported report HTML/JSON bytes, and
+evidence package Merkle root bit for bit (`tests/stage_driver.rs`). A synthetic
+three-stage non-thermal implementor (`stage_driver::tests`) proves fresh execution,
+kill/resume at every stage boundary, budget stops, durable refusals, and
+competing-checkpoint refusal independently of cooling physics.
+
+No-claim boundary: Stage 1 factors the durable stage driver only; assembly
+lowering/execution stages (`admit -> lower -> plan -> run -> probe -> report`)
+and CLI/FrankenScript assembly verbs remain subsequent stages of `.11.7`.
+
 ## Live scalar dissipation on system graphs
 
 The scalar `damper`, `rotary_damper` and non-material `resistor` may declare
@@ -75,7 +1427,25 @@ remain within the table support. Thermal storage stays backward Euler and does
 not infer density, phase change, experimental authority or a higher time order
 from BDF2 momentum. Executable CLI regressions heat a sealed solid/package/fluid
 assembly through a capacity breakpoint, verify its independently integrated
-energy, and reject malformed, competing and out-of-domain laws.
+energy, and reject malformed, competing and out-of-domain laws. Frozen-flow
+and unsteady transient records report the same energy-balance fields
+(`stored_energy_change_j`, `source_energy_j`, `boundary_outflow_j`,
+`closure_j`), so one check reads either march.
+
+## Transient radiation-off comparison — driver 138
+
+A transient conduction project that declares ambient or enclosure radiation
+now retains `model_form_sensitivity.radiation` in its conduction and QoI
+receipts, as steady projects already did. The radiation-off side is the same
+declared transient with radiation removed, solved as its own coarse/fine
+trajectory pair outside the nominal's step cap; a radiation-only body keeps a
+unique endpoint because its capacity stores the heat. A base-fidelity nominal
+supplies the radiation-on value from its own published final field; a ladder
+nominal is re-solved at base fidelity. Steady perturbation re-solves (input
+propagation) stay excluded from transient runs. The comparison is a final-time
+paired-model difference, not a bound on model-form error, and it does not
+enter the uncertainty budget. A refused off-model solve is published as
+`no-data` with its reason. Driver 138 invalidates earlier cached runs.
 
 ## Native coating heat storage and trajectory adjoints — drivers 135, 137
 
@@ -819,7 +2189,7 @@ budget-exceeded/stage-gap terminals.
 ## Public types and semantics
 
 `run` and `run_os` share the same parser and dispatcher as the `frankensim`
-binary, including `system`, `cooling-cht`, `electrothermal`, `cooling-network`,
+binary, including `system`, `acnet`, `cooling-cht`, `electrothermal`, `cooling-network`,
 `cooling-network-uq`, and `cooling-component-design`.
 
 ### Devices described as data (`system <scene.json>`)
@@ -1163,10 +2533,13 @@ stood behind the sentence.) An element whose owner has no codec is still
 refused by its name, with exit 4 and no file. No example has one now, so no
 test here shows it: the kernel's refusal by a node's name is tested in
 fs-system (a thermal timeline and a port-Hamiltonian owner with no codec).
-Each of the 47 kind names is the kind of an element of some example:
+Each of the 64 kind names is the kind of an element of some example:
 `hydraulic_accumulator.json`, `rlc_loop.json` and `torsion_pendulum.json` use
-the four that had none (`accumulator` and `flow_source`, `capacitor`,
-`torsion_spring`). A unit test of `src/system_command.rs`,
+the four that had none when this test came (`accumulator` and `flow_source`,
+`capacitor`, `torsion_spring`), and `battery_discharge.json`,
+`transformer_coupled_loops.json` and `motor_drive_buck.json` the three added
+later with none (`battery`, `kirchhoff_circuit`, `motor_drive`); the tests
+of those three kinds named in the README run the example files. A unit test of `src/system_command.rs`,
 `every_kind_is_the_kind_of_an_element_of_some_example_scene`, reads the
 directory and fails, naming the kinds, when a name of the table is the kind
 of no element. So each kind is saved and resumed by a test here, in the form
@@ -1785,17 +3158,31 @@ is reported as zero, so the scene's entropy totals are a lower bound; every
 cell is born at the start; the owner's implicit conduction graphs, radiation,
 contact geometry and expansion are not offered.
 
-`frankensim [--json] system <scene.json>` reads a `frankensim.system.v0` scene
-(at most 1 MiB, 2,000 elements, 1e7 planned steps and twice that many
-kernel steps if the kernel shortens them, 1e5 samples; unknown fields
-refused), lowers it to an `fs_system::SystemBuilder` with the elements of
-`fs_system::elements`, steps the sealed system for `duration_s` with steps of
-at most `step_s`, and reports final states, optional samples every
-`sample_every_s`, the per-element ledger, boundaries, sinks and the window
-totals. Text mode prints the first-law identity
-`stored = boundary in - sink heat - numerical loss + connection defect +
-residual`. JSON mode emits `frankensim.system.result.v0`; refusals are
-`frankensim.system.diagnostic.v0` on stderr. Exit 3 for an unreadable or
+`frankensim [--json] system <scene.json> [--validate]` reads a
+`frankensim.system.v1` (preferred) or `frankensim.system.v0` (deprecated,
+compatibility-only; frozen to v0 SI fields and path packs) scene (at most
+1 MiB, 2,000 elements, 1e7 planned steps and twice that many kernel steps if
+the kernel shortens them, 1e5 samples; unknown fields and unknown schema
+versions refused). `frankensim.system.v1` adds explicit `card_catalog`
+(`packs` and sealed `fs-matdb-store` `stores`) with `matdb` / `card_hash`
+material references, `fs_qty`-checked unit-bearing quantities (refusing
+missing units and wrong dimensions with named diagnostics), explicit element
+IDs echoed in top-level `element_ids` and per-element `id`/`name` (refusing
+duplicate IDs at validation), `--validate` dry-run admission
+(`frankensim.system.validation.v1`), and `frankensim.system.result.v1` output
+carrying `scene_schema`, `scene_digest`, `element_ids`, and `card_references`
+(see `crates/fs-cli/SYSTEM_SCENE_V1.md` for the full v1 schema, `v0 -> v1`
+change table, and deprecation policy; `frankensim run` also routes both v0
+and v1 scenes through `system_ledger`). For `frankensim.system.v0`, lowering
+to `fs_system::SystemBuilder` with the elements of `fs_system::elements`,
+stepping the sealed system for `duration_s` with steps of at most `step_s`,
+and reporting final states, optional samples every `sample_every_s`, the
+per-element ledger, boundaries, sinks and the window totals remain unchanged.
+Text mode prints the first-law identity `stored = boundary in - sink heat -
+numerical loss + connection defect + residual`. JSON mode emits
+`frankensim.system.result.v1` (for v1) or `frankensim.system.result.v0` (for
+v0); refusals are `frankensim.system.diagnostic.v0` on stderr (including
+`"field"` for named v1 validation diagnostics). Exit 3 for an unreadable or
 malformed scene, 4 for a description the kernel refuses (unconnected port,
 wrong roles) or a step it refuses, 2 for usage. A `join` has exactly one mass
 or heat-capacity port (the node) and the ports that meet it; `route` is the
@@ -2086,6 +3473,108 @@ another entry of its energy, its structure, its dissipation or its input
 matrix. Not covered: nonlinear storage, switching or
 contact or exactness when inputs come from other elements (they are the
 kernel's step means). The hydraulic regression is described above.
+
+`battery` lowers to fs-system's `EquivalentCircuitBattery` (feature `phs`):
+the OCV/SOC curve of `fs_phs::circuit::battery` (`soc_voltage` knots, soc
+from 0 to 1) with `series_resistance_ohm`, one
+`polarization_resistance_ohm`/`polarization_capacitance_f` pair and a
+`bus_capacitance_f`. The start is `soc`, `polarization_v` (default 0) and
+`bus_v`, mapped by the owner's `state` to its three charges. The owner admits
+the curve, the constants and the start, and its refusals are reported under
+the element's name. `terminal` receives the current into the bus (positive
+charges the battery) and returns the step's mean bus voltage;
+`heat_series` and `heat_polarization` take a temperature and return minus
+that resistance's heat rate. Controls: `energy_tolerance_j` is required;
+`solve` (`relative`, `absolute`, `max_iterations`) and
+`backtracking_halvings` are optional, with fs-system's test values 1e-13,
+1e-12, 40 and 10 as defaults. Every report gives the controls the run used,
+authored or defaulted, beside the owner's three charges in its order
+(`remaining_charge_c`, `polarization_charge_c`, `bus_charge_c`, one table that
+also names the adaptive accounts), `soc`, `polarization_v`, `bus_v` and the
+last step's `current_a`, `terminal_v`, `heat_series_w` and
+`heat_polarization_w` (null before a step). Adaptive runs name the three
+charges, at order at most 2. fs-system re-exports `BatteryParameters` and `SolveBudget` from
+`battery`. Not exposed: the owner's resistance laws (the resistances are
+constant), so no temperature-dependent resistance; the owner claims no
+temperature-dependent OCV, entropic heat, ageing or protection events.
+Tested in `tests/system_command/battery.rs`: a flat curve discharging into a
+`resistor_branch` holds its stationary polarization and bus voltages and
+charges, moves its chemical charge by `i t`, and heats its two bodies and the
+load's body by `R i^2 t / C` (1e-9 relative), with the default controls
+reported exactly; an adaptive run at order 2 with its three charge accounts,
+order 3 and a missing account refused; authored controls reported exactly;
+refusals of a curve short of soc 1, a start soc of 1.5, a missing
+`energy_tolerance_j`, an unknown field and a fractional
+`backtracking_halvings`.
+
+`kirchhoff_circuit` lowers to fs-system's `KirchhoffCircuit` (feature `phs`):
+a netlist of `fs_phs::circuit` with `node_count` (node 0 is ground),
+`branches` (`nodes` and exactly one of `resistance_ohm`, `inductance_h`,
+`capacitance_f`, `voltage_port`, `current_port`), `mutual` couplings between
+inductor branches, ideal `transformers` (v1 = `ratio` v2) and the required
+`energy_tolerance_j`. The start is each inductor's `flux_wb` and each
+capacitor's `charge_c` (default 0), mapped by the owner's `state`. The owner
+admits the graph and its refusals are reported under the element's name.
+Ports are the owner's: `source<p>` for external port `p` (a voltage port
+receives the voltage and returns the step's mean current into the circuit, a
+current port the reverse) and `heat<b>` per resistor branch `b`. Reports the
+state by name, `flux<b>_wb` for every inductor then `charge<b>_c` for every
+capacitor in branch order (the owner's order; one list that also names the
+adaptive accounts), then each port's `source<p>.current_a` or
+`source<p>.voltage_v`, `heat<b>_w` (null before a step) and
+`energy_tolerance_j`. Adaptive runs are of order at most 2. fs-system
+re-exports `Branch`, `CircuitGraph`, `MutualInductance` and `TransformerLink`
+from `circuit`. Not exposed: the owner's resistance laws and operating-point
+iteration (the resistances are constant). Tested in
+`tests/system_command/circuit.rs` against the midpoint rule's recurrences
+from the authored values (1e-9 relative): a charged capacitor heats its two
+resistors in proportion; a netlist with its capacitor first reports its state
+by name, its source's mean current and both bodies' heat from an authored
+flux; two coupled inductors behind a transformer give both fluxes, the
+source current and each loop's heat; an adaptive run at order 2 meets the
+exact solutions to 1e-6, with order 3 and a missing account refused; nulls
+before a step and refusals of a branch with two elements, a port driving two
+sources, a `charge_c` on an inductor, a node out of range, a floating node,
+a mutual coupling on a resistor, a missing `energy_tolerance_j` and an
+unknown field.
+
+`motor_drive` lowers to fs-system's `CommutatedBatteryMotorDrive` (feature
+`phs`): a `battery` (the battery kind's curve and constants) behind
+`lead_resistance_ohm`, a two-leg `converter` (one `switch` for all four or
+four in the owner's order: input high, input low, output high, output low)
+and a DC `motor` whose rotor and stator both turn. `output_capacitance_f`
+selects the owner's eleven-state lane (switches that store charge), its
+absence the nine-state lane. One `program` of gate `intervals` is every
+step: `step_s` must be its period within the owner's 64 rounding units and
+`duration_s` a whole number of steps, or admission refuses the scene; an
+interval within 1e-5 of the step (the summed time's rounding at the end, or
+a caller's ceiling at a period's end) is the step; `--until` needs
+`--whole-steps`, as the owner refuses a cut step; adaptive runs are refused.
+The `start` (the battery's three,
+`converter_current_a`, `converter_bus_v`, `node_v` in the eleven-state lane
+only, `motor_current_a`, `shaft_rad_s`) is mapped by the owners' `state`
+constructors. `rotor` and `stator` receive a torque and return the shaft's
+mean speed; ten heat ports return minus their heat rates. Controls:
+`energy_tolerance_j` is required; `solve`, `backtracking_halvings`,
+`interval_tolerance` and `cycle` are optional, with fs-system's test values
+as defaults, and every report gives the controls used and `period_s`,
+beside the owner's state by name, `soc`, the battery's voltages, both
+currents, the shaft speeds and `relative_rad_s`, the bus voltages in the
+nine-state lane only (in the other a bus shares its charge with a switch's
+capacitor) and `<heat port>_w` (null before a step). fs-system re-exports
+from `commutated_drive` the types the CLI names. Not exposed: the gate lane,
+charge-curve storage, auxiliary loads, scheduled programs, resistance and
+switch laws. Tested in `tests/system_command/motor_drive.rs`: a synchronous
+buck in the eleven-state lane over 140 periods of 5 ms (whose summed time
+misses the last by more than 64 rounding units) keeps the free shafts' total
+momentum to 1e-12 and closes the ledger, defaults reported exactly; both
+lanes hold the DC operating point of the resistive network with both high
+switches on at its closed form (1e-9 relative, with the eleven-state lane's
+bus and node electrode charges and all ten heat rates);
+nulls before a step, authored controls reported exactly, and refusals of a
+step that is not the period, a fractional step count, five switches, three
+gate commands, a start soc of 1.5, `node_v` without switch storage and an
+adaptive run.
 
 A `rigid_network` is the first scene element that is a physics owner behind
 the Component contract and not a lumped law: it lowers to
@@ -3381,9 +4870,16 @@ Request schema `frankensim.discovery.v1` requires these fields:
   at least one property or model is required.
 
 `discover_paths` accepts an actual `LawRegistry` for embedders. The binary
-currently has no registered constitutive graph factories, so associated model
-requirements retain `UnknownLaw` implementation gaps; merely loading model
-data never enables a law. Model membership, source selection, card and node
+registers all 16 native version-1 standard constitutive factories of
+`fs_material::graph::register_standard_laws`: `neo-hookean-log`,
+`mooney-rivlin-decoupled`, `gent-decoupled`, `ogden-decoupled`,
+`hgo-dispersed`, `isotropic-linear-elastic`, `prony-viscoelastic-1d`,
+`fourier-thermal-conduction`, `sensible-heat-capacity`, `vft-viscosity`,
+`stribeck-friction`, `thermal-contact-conductance`,
+`linear-ohmic-resistivity`, `langevin-magnetization`, `ideal-gas-eos`, and
+`enthalpy-phase-change`. A model requirement of any other law or version
+retains its `UnknownLaw` implementation gap; merely loading model data never
+enables a law. Model membership, source selection, card and node
 domains, and factory admission use the existing store implementation. A
 successful report does not initialize state or bind a connected solver graph.
 
@@ -3532,6 +5028,12 @@ as a `Study`, and binds every clause statically before anything runs:
   enforced by the study driver. Study run ids chain through receipts that
   embed wall time, so parity with `frankensim study` is every receipt field
   except `consumed_wall_s`, `predecessor` and the run id.
+- `(ascent.optimize "study.fsim" [:budget <n>] [:hash "<blake3 of the file>"])`
+  binds the same retained thermal, elasticity (including the `sdf3-study`
+  feature), or assembly design producer as `study.run`. Assembly uncertainty
+  refuses as `frankenscript-optimization`; generic objective/lever/method
+  graphs remain unsupported and receive the file-backed syntax in the fix.
+  The numerical method and physical model come from the admitted study file.
 - Any other verb or `let` binding refuses as `frankenscript-not-executable`
   ("not executable: verb X has no stage binding"); argument errors refuse as
   `frankenscript-argument`. Admission findings render as `admission-<check>`
@@ -3545,6 +5047,57 @@ error). The result record carries the study name, the program hash
 each bound project's path and hash, and every executed step's own result
 record. `examples/heatsink-fan/heatsink-fan.fs` (Journey A) and
 `examples/marquee/bracket-2d.fs` (Journey B) are the tracked programs.
+
+Cooling run identities, physical artifacts and package roots match the direct
+command sequence. Program stage claims occupy ledger operations before the
+producer runs. Import-verification receipts retain the actual ledger-local
+import operation, so their hashes and the report hashes that reference them
+can differ. This provenance remains recorded alongside the numerical results.
+
+`plan <program.fs|program.fs.json>` uses the identical admission, argument,
+snapshot, pin, feature, and budget checks as execution, returns the ordered
+`stages` and `catalog_only_operators`, and never opens a ledger. Both paths
+refuse a later unsupported operator before any earlier stage publishes.
+
+All executable stages consume retained inputs: import holds its decoded
+project and raw geometry; solve/run hold their decoded project and admitted
+card packs; assembly holds source bytes and card packs; studies hold their
+prepared numerical models and assets. Repeated source paths reuse the first
+snapshot in their producer cache while checking every clause's pin and
+allowance. Assets referenced by different study models may be captured
+separately during binding. Assembly study
+preparation parses the exact source read for its raw-file pin. Distinct
+snapshots and producer-owned input copies share one program allowance of
+`min(memory / 4, 256 MiB)`. Program source and lowered text are charged too.
+The largest full stage memory allowance is reserved alongside all retained
+inputs. This intentionally conservative reservation may count active-stage
+inputs twice; it is not a measured peak-RSS bound or an atomic filesystem
+snapshot. `frankenscript-program-memory` refuses insufficient aggregate room.
+
+`run <program> <ledger> [--steps N] [--resume program-<hash>]` supports
+continuation at committed program stage boundaries. `--steps` limits new
+stages in this invocation, including zero; completed stages do not consume
+the limit. `run_id` binds the canonical lowered program, exact retained input
+identities, build metadata, and a streaming digest of the running executable.
+Every stage claims its ordinal with the existing ledger's exclusive output
+producer seal before execution, then atomically records its output and
+cumulative wall charge. Resume validates the entire committed prefix before
+new effects, retains completed outputs exactly, and never charges them again.
+Changed identities, corrupt or noncontiguous checkpoints, and unfinished
+claims refuse as `frankenscript-continuation`. An unfinished claim cannot be
+automatically replayed because its child producer may already have published
+effects; this is not recovery from arbitrary mid-stage crashes. A stopped
+child study may be resumed by its existing study run ID, but the program does
+not automatically adopt that separate continuation.
+
+Aggregate measured producer wall time survives continuation. Exhaustion
+returns `exit::BUDGET` and `frankenscript-program-wall` at a stage boundary;
+each producer still owns its internal numerical stop checks. Binding,
+checkpoint I/O, and idle time between invocations are not producer wall time.
+Result records include `consumed_wall_s`, `input_bytes`,
+`peak_workspace_bytes` (the conservative reserved stage allowance),
+`steps_executed`, and `steps_reused`. Text summaries display the same retained
+JSON stage results that machine-readable summaries embed.
 
 ### Solve orchestration
 
@@ -4010,11 +5563,19 @@ Stage checkpoints use the fs-exec **legacy v1** snapshot envelope
 deliberately: the v2 envelope's expectation token is in-process-only and its
 post-restart authorized resume path is explicitly unfinished (fs-exec
 CONTRACT), while the v1 `LegacySnapshotExpectationV1` is reconstructible from
-durable fields alone. The sealed driver state (run, project hash, consumption
-totals, completed stages) is retained as a `solve-stage-state` artifact; its
-ledger content hash and `open_expected` admission prove only bounded codec
-integrity. Public `SolveDriverState`/`CompletedStage` construction and a valid
-legacy envelope grant no resume authority.
+durable fields alone. Sealed `solve-stage-state`/`assembly-stage-state`
+checkpoints zero consumption fields and terminal run receipts omit them so
+identical `solve` and `run` executions produce bit-identical hashes under
+`Ledger::replay_verdict`; cumulative wall/core consumption lives atomically in
+`metrics` (`driver.consumed_core_s`, `driver.consumed_wall_s` at
+`t = ordinal * 2 + 1` per stage and `t = 101` on terminal). The same
+metric-backed invariant (`study.consumed_wall_s` at `t = 1`, omitted from
+`ops.budget` and `study-run-receipt`, with idempotent same-ledger rerun
+re-attestation) holds across every study driver (`study_thermal`,
+`study_uncertainty` including `design`, and `study_elasticity` including all
+2-D continuation modes and all four `sdf3` drivers). The
+checkpoint hash and `open_expected` prove only bounded codec integrity; public
+`SolveDriverState`/`CompletedStage` construction grants no resume authority.
 
 Before opening a governor or publishing progress, resume collects every
 retained driver state of the run (bounded checkpoint decode plus shape
@@ -5013,10 +6574,19 @@ the diagnostic identity the binding layer already defines.
   the unique longest fully re-attested retained prefix; a malformed candidate
   cannot lend authority to its decoded fields, and equally long valid
   competitors refuse as ambiguous.
-- The slice-1 single-core driver records finite nonnegative consumption with
-  `consumed_core_s == consumed_wall_s` in every checkpoint. A non-finite or
-  backward fresh clock refuses before a checkpoint or lineage seal is
-  published.
+- The single-core `solve` and `run` stage driver records finite nonnegative
+  cumulative consumption with `consumed_core_s == consumed_wall_s` atomically in
+  ledger `metrics` (`driver.consumed_core_s`, `driver.consumed_wall_s` at
+  `t = ordinal * 2 + 1` per stage op and `t = 101` on the terminal op) while
+  keeping sealed stage checkpoints (`consumed_core_s = 0.0`,
+  `consumed_wall_s = 0.0`) and terminal run receipts free of wall-clock fields.
+  Identical `solve`, `run`, `study_thermal`, `study_uncertainty` (including
+  `design`), and `study_elasticity` (2-D and all four `sdf3` drivers)
+  executions therefore reproduce bit-identical checkpoint, receipt, and
+  `study-<hash>` identities under `Ledger::replay_verdict`, and same-ledger
+  reruns of completed runs re-attest and return the retained receipt without
+  writing duplicate ops. A non-finite or backward fresh clock refuses before a
+  checkpoint or lineage seal is published.
 - A pre-cancelled solve publishes nothing; cancellation between stages leaves
   the completed prefix durable and resumable with bit-identical stage
   evidence relative to an uninterrupted run. Cancellation during fresh or
@@ -5024,9 +6594,13 @@ the diagnostic identity the binding layer already defines.
   refusal operation, stage receipt, checkpoint, seal, progress line, or
   terminal-success publication. A zero-stage prefix recommends a fresh retry;
   `--resume` guidance is emitted only after at least one durable stage exists.
-- Budget continuity survives resume: recorded consumption is re-charged
-  before any new stage runs, and a resume that would already be exhausted
-  refuses rather than resetting the meter.
+- Budget continuity survives resume: recorded consumption metrics are
+  re-attested monotonically across the completed prefix (missing or regressing
+  driver consumption metrics on deterministic checkpoints refuse with
+  `cli-solve-resume-identity`; legacy v1 checkpoints with positive sealed
+  consumption remain readable) and re-charged before any new stage runs, so a
+  resume that would already be exhausted refuses with `cli-solve-resume-budget`
+  rather than resetting the meter.
 - Import accepts exactly one source for every exact project geometry row and
   no extras; declaration order, not insertion order, determines retained rows.
 - Raw bytes must reproduce the project row's FNV source hook and exact
@@ -5139,27 +6713,43 @@ No unsafe code.
 
 ## Feature flags
 
+- `cooling-design` (on by default) runs `cooling-network resistance-design
+  <model.json> <design.json>`: bounded branch-resistance and optional fan-speed
+  sizing against a declared mean or hotspot temperature limit with fs-ascent's
+  projected augmented-Lagrangian optimizer. Its `authority` is
+  `nominal-estimate`; status `feasible-incumbent` is an independently replayed
+  nominally feasible design over every declared case, not optimizer
+  convergence; `locally-converged` means the optimizer stopped converged at
+  that selected point. Neither status claims a global optimum.
+  `--no-default-features` builds refuse the verb by name
+  (`cooling-design-feature`). `examples/cooling-network/RESISTANCE_DESIGN.md`
+  runs it on tracked inputs.
 - `sdf3-study` enables the numerical 3-D compliance and stress-constrained
   study producers described above.
-- `thermal-verification` enables an explicitly requested
+- `thermal-verification` (on by default) computes an explicitly requested
   `temperature-volume-mean-bound` report on native conduction solves. Declare
   exactly one report without an output `:region`; the selected volume is the
   existing `temperature-max` requirement region. The separate mean output
   does not replace or certify that maximum-temperature requirement.
+  `examples/verified-mean` runs one end to end on the tracked AA6061 card.
 
 The mean producer bounds the nominal linear PDE on the final published
 polyhedral mesh domain using the existing equilibrated primal and dual flux
 verifier. It retains the original field, source, boundary data, material cards
-and exact pinned property receipts. A global constant representation is
-admitted only from an explicitly unconstrained scalar constant source claim;
-finite material validity spans and flat sampled curves remain refused.
-Matching finite-resistance contacts preserve the original paired faces,
-independent temperature traces and source query receipts. Their
+and exact pinned property receipts. Constant scalar conductivity is admitted
+from an explicitly unconstrained source claim, or from a finite
+`ConstantWithinValidity` temperature domain when the retained whole-continuum
+slab comparison places the entire continuum temperature range inside that
+domain (`docs/FINITE_MATERIAL_MEAN_BOUNDS.md`); flat sampled curves remain
+refused. Matching finite-resistance contacts preserve the original paired
+faces, independent temperature traces and source query receipts. Their
 resistance-weighted temperature jumps enter the existing broken-H1 continuum
 majorant; the selected region is bounded in the complete contacted assembly.
-Contact resistance must likewise come from an explicitly unconstrained scalar
-constant claim. Finite validity spans, sampled/state laws, caller-supplied maps
-and nonmatching contacts require their own source-validity admission.
+Contact resistance must likewise be a constant scalar claim whose source
+domain is unconstrained or established by the same whole-continuum
+comparison, which then carries the contacts' finite-resistance jumps.
+Sampled/state laws, caller-supplied maps and nonmatching contacts require
+their own source-validity admission.
 Transient, nonlinear, radiation and natural/forced-convection feedback models
 require their own bounds and are refused by this producer.
 Cell and iteration allowances bound work, and cancellation is cooperative;
@@ -5170,7 +6760,8 @@ interval as a distinct QoI, while all unknown physical uncertainty stays
 unknown. The standalone package retains the exact interval and source
 receipt address as an Estimated statement: its existing structural checker
 does not independently authenticate or reverify the continuum producer.
-Builds without the feature explicitly refuse this output request.
+Builds without the feature (`--no-default-features`) refuse this output
+request by name (`cli-solve-mean-bound-feature`).
 
 Native steady mixed convection is available without a feature flag. Separate
 `natural-convection` and `airflow-convection` targets exchange heat through the
@@ -5835,8 +7426,9 @@ Runtime dependencies remain Franken-only.
 
 `tests/cli.rs` covers the grammar and all v0 verbs, the FrankenScript
 executor (the tracked Journey A program reproduces the `.fsim` verbs' run id,
-report content hash and package root exactly; unit-error, unbound-verb, seed,
-hash-pin and capability falsifiers refuse without opening the ledger; the
+physical artifacts and package root exactly, and checks report equality after
+verifying the ledger-local import lineage difference; unit-error, unbound-verb,
+seed, hash-pin and capability falsifiers refuse without opening the ledger; the
 JSON twin admits to the same identity; a `study.run` program on the reduced
 marquee fixture matches the `study` verb's receipt modulo wall time), stable exit classes,
 strict validation success, structural findings with fixes, noncanonical input
@@ -5920,11 +7512,12 @@ publication.
 
 ## No-claim boundaries
 
-- FrankenScript executor v0 binds only the cooling project pipeline and the
-  canonical study driver (`EXECUTABLE_VERBS`); the fs-ir catalog's physics
-  operators (`flux.*`, `ascent.*`, …) admit but do not execute. Each stage
-  driver re-reads its file exactly as the CLI verbs do; `:hash` pins are
-  checked once, before execution.
+- FrankenScript binds the cooling pipeline, canonical study driver,
+  `assembly.run`, and file-backed `ascent.optimize` (`EXECUTABLE_VERBS`).
+  General optimization graphs and `flux.*` remain catalog-only. Its snapshots,
+  aggregate reservation/metering, and committed-boundary continuation have
+  the limits documented above; no OS resource isolation or mid-stage recovery
+  is claimed.
 - `validate` proves only canonical structural and dimensional admissibility.
   It does not prove referenced artifacts or material cards exist, a requested
   capability is installed, the project is solvable, or any physical model is
@@ -6989,3 +8582,226 @@ schema still authors scalar normal flux; native world-vector derivatives are
 available through the conduction owner without adding a second project schema.
 Pinned Rust syntax and scoped diff checks passed; compilation and native CLI
 regressions were not run in this session.
+
+## Ledger-backed `frankensim run`, `report`, `package`, and `compare` for `frankensim.system.v0` scenes
+
+`frankensim [--json] run <scene.json> <ledger.db>` detects regular `.json` files
+(at most 1 MiB) whose top-level `"schema"` is `"frankensim.system.v0"` and routes
+them through `system_ledger`:
+
+- Admission runs via `SystemScene::from_bytes` before opening or creating
+  `<ledger.db>`; invalid scenes refuse without creating a ledger, and CLI
+  `--materials`/`--interfaces` flags refuse with `exit::USAGE` (scenes declare
+  packs in their own `materials` object).
+- The sealed `fs_system::System` runs deterministically under `Cx` to its
+  horizon and projects content-addressed artifacts into `fs_ledger::Ledger`
+  inside one atomic transaction with `FiveExplicits`: `system-scene-source`
+  (input), `system-result-json`, `system-report-html`, `system-report-json`,
+  `system-package` (format-9 `EvidencePackage` carrying `Claim::estimated` only,
+  round-tripped and verified by `fs_checker::check` before sealing), and a
+  sealed `system-run-receipt` (`frankensim.cli.system-run-receipt.v1`) bound by
+  `seal_artifact_output`. Run IDs take the form `system-<receipt-hash>`.
+- `<run>.report.html`, `<run>.report.json`, and `<run>.fspkg` are exported next
+  to `<ledger.db>` via `write_retained` (idempotent on identical bytes; refuses
+  without overwriting differing files).
+- `frankensim [--json] report system-<hash> <ledger.db>`,
+  `frankensim [--json] package system-<hash> <ledger.db>`, and
+  `frankensim [--json] compare system-<left> system-<right> <ledger.db>` verify
+  the sealed receipt, lineage edges, and package Merkle root from the ledger
+  without replaying physics.
+- No claim: every claim in `system-package` retains `Estimated` authority and
+  carries the scene's own `no_claim` scope; structural checker verification
+  confirms package integrity only, not physical validation. End-to-end tests
+  live in `tests/system_ledger.rs`.
+
+## Adaptive assembly transients
+
+A time plan may replace :dt with all of :dt-initial, :dt-min, :dt-max,
+:relative-tol and :order. The three step bounds have time dimensions; the
+relative tolerance is in (0, 1), and the declared method order is 1..=32.
+The same plan is admitted from s-expressions and their canonical JSON form.
+
+The generic assembly runner binds every lowered component to an explicit
+state metric before starting. It covers scalar storage, both coordinates of
+lumped Motion, vector state, closed/native gas volume, temperature, mass and
+composition, GasContents and its carried masses, sampled-controller memory
+and held output, and source-work increments. Stateless elements and exact
+signal clocks add no physical coordinate. A state type without a complete
+mapping refuses by component name; it is never silently dropped from the
+norm. Uniform-step acoustic microphone decimation still requires fixed
+stepping.
+
+Each coordinate contributes its coarse/refined difference divided by the
+maximum magnitude of its initial, coarse and refined values, then by the
+authored relative tolerance. An all-zero coordinate contributes zero; an
+empty or nonfinite norm refuses. Source accounts compare the interval's
+energy increments so a large historical total cannot hide current error.
+No unit-dependent absolute floor is invented. Relative-only control can
+require very small steps near a zero crossing. The kernel applies the
+Richardson divisor once; the authored order must actually hold for the
+selected components, sampled inputs and nonsmooth events. The result is a
+local estimate, not a certified global trajectory or QoI error bound.
+
+The full comparison interval respects the authored maximum and the next
+declared output time or final horizon. A shorter output/horizon remainder
+may be below the normal minimum; an inaccurate interval still refuses when
+it cannot be resolved. Kernel source/controller events continue to shorten
+trials through the ordinary component driver. Rejected and cancelled trials
+restore state, source accounts, clock, warm starts and ledger. The run's
+200,000-step guard counts the two retained kernel steps per accepted
+adaptive interval. The Run operation records assembly.adaptive.intervals,
+assembly.adaptive.attempts, assembly.adaptive.trial_steps and
+assembly.adaptive.max_error_norm metrics; discarded trial work contributes
+only to work counters, never the physical ledger.
+
+Thermocouple and field probes read retained values at their own absolute
+sample ticks. Distinct rates need not be integer multiples; floating-point
+coincidences such as the 20 Hz and 30 Hz ticks at 0.3 s share a retained
+endpoint. Probe values are not interpolated. An off-grid final horizon
+remains in the run trace without becoming an extra regular probe sample.
+Timing probes continue to observe crossings on the accepted trace.
+
+A QoI step-halving comparison bisects every actual retained nominal
+interval, retaining its midpoint and endpoint, even when adaptivity already
+selected a step smaller than half the authored initial step. It also
+applies the half-initial-step cap. The comparison retains the same requested
+probe ticks and remains an Estimated discretization term. Unrepresentable
+midpoints or exhausted refinement budgets produce a named unknown term.
+
+Focused regressions in tests/assembly_run.rs exercise exact heated-body
+trajectories, source events, nonmultiple horizons, mixed output rates,
+analytic oscillator convergence and the refinement comparison. The helper
+unit tests cover unit rescaling, zero/nonfinite coordinates and genuine
+refinement of a nonuniform grid.
+
+## Schema introspection (`--help-schema`) and preflight refusal seam (`0vyf4.16`)
+
+`frankensim [--json] --help-schema [<module>]` exposes the single-source-of-truth
+`fs_session::ActionableSchema` introspection surface (`preflight_cli`):
+
+- Without `<module>`, prints the sorted list of built-in schema modules
+  (`governor`, `preflight`, `step-driver`) on stdout (`exit::SUCCESS`).
+- With `<module>`, emits parameter names, types, units, inclusive bounds,
+  defaults, and one copy-pasteable minimal example derived directly from code
+  constants (`RULE_1_1_MAX_HOST_BYTES`, `RULE_1_1_MAX_THREADS`,
+  `RULE_1_1_MAX_WALL_S`, `MAX_LEDGER_SCOPE_BYTES`,
+  `DEFAULT_MAX_OVERFLOW_RETRIES`) on stdout (`exit::SUCCESS`, empty stderr).
+- Unknown `<module>` values exit with `exit::USAGE`, empty stdout, and a
+  deterministic `ActionableRefusal` on stderr suggesting the closest valid
+  module name via pure-Rust Damerau–Levenshtein distance.
+- `preflight_cli::render_actionable_refusal` and
+  `preflight_cli::run_preflight_check` format structured preflight admissions
+  and `RULE 1.1` / address-space refusals (`exit::BUDGET`) matching `--json`
+  single-line discipline without introducing any new frozen interchange schema
+  per `docs/SCHEMA_POLICY.md`.
+- No claim: `--help-schema` and `run_preflight_check` surface code-owned
+  parameter metadata and host admission estimates; they do not enforce OS
+  kernel cgroups or establish physical validity.
+
+## GoodhartGuard Anti-Goodhart Escalation on Assembly Design Studies (bead frankensim-extreal-program-f85xj.6.14.3)
+
+- `study_assembly::goodhart` (`#![forbid(unsafe_code)]`) wires `fs_opt::GoodhartGuard`
+  onto every assembly design study outcome (`DesignRunOutcome::goodhart`), emitting
+  a deterministic `"goodhart_guard"` object in both the study receipt and JSON
+  report, an escaped `Goodhart Guard (Anti-Goodhart Escalation)` section in the
+  HTML report, and `goodhart=<status>` in the format-9 `EvidencePackage` claim.
+- `rung-k+1` checks constraint feasibility, conservative 8-term requirement
+  verdicts, and the anti-Goodhart dominance rule (`discretization + model-form`
+  half-width exceeding claimed objective improvement vetoes and demotes evidence
+  with `escalation_required = true`).
+- `delta-perturbation` executes bounded deterministic box-clamped `±delta`
+  (`1e-3` span) robustness probes via `LiveStudyEvaluator` without inflating
+  optimizer `evals_used` or exceeding declared evaluation/wall budgets.
+- Unregistered `cross-representation` and `estimator-independence` steps remain
+  honestly `not-performed`, keeping single-representation design optima at most
+  `provisional` (never falsely `cleared`).
+
+## Lossless `.fsim` Input & `--emit-fsim` Lowering on `cooling-cht` and `kitchen-run`
+
+- `workflow_fsim_lowering` is exported publicly on `fs-cli` and wired directly
+  into both `frankensim cooling-cht <scene.json|scene.fsim> [--emit-fsim <out.fsim>]`
+  and `frankensim kitchen-run <request.json|request.fsim> <out_dir> [--emit-fsim <out.fsim>]`.
+- Lowered `.fsim` inputs are lifted through `lift_fsim_to_json` with fail-closed
+  schema verification (`cooling-cht-fsim-schema` / `kitchen-run-fsim-schema`) and
+  BLAKE3 payload digest verification (`lifting-digest-mismatch`).
+- `--emit-fsim` writes canonical lowered `.fsim` S-expression IR via
+  `report::write_retained` (idempotent on identical bytes, refuses differing conflicts).
+
+## Wasserstein DRO-CVaR Risk Aggregation on Assembly Uncertainty Studies
+
+- `study_assembly::dro_cvar` (`#![deny(unsafe_code)]`) is wired directly into
+  `persist_uq_study` for empirical assembly uncertainty campaigns (`lhs`, `qmc`,
+  `anytime-pass-prob`) with `2 <= samples_completed <= MAX_DRO_CVAR_SAMPLES` (256),
+  computing Rockafellar–Uryasev empirical CVaR (`fs-robust::empirical_cvar`),
+  Mohajerin Esfahani–Kuhn 1-Wasserstein DRO worst-case CVaR (`fs-uq::tail_risk`),
+  discrete Wasserstein primal-dual expectation (`fs-dfo::dro`), and anytime-valid
+  `fs-eproc::BettingEProcess` requirement-failure shift monitoring with zero extra
+  physics evaluations and zero authority laundering (`headline_color = Estimated`).
+- `(uncertainty ...)` accepts an optional `:dro-radius <r>` (`r >= 0`, default `0.0`
+  exact empirical limit; negative or non-finite values fail closed at admission).
+- Single-point `tangent` linearization and runs outside `2..=256` finite samples
+  emit `"dro_cvar": null` honestly without synthesizing samples.
+
+## Host Preflight CLI Subcommand & Latin Hypercube DOE Design Sweeps (`f85xj.6.14.2`)
+
+- `frankensim [--json] preflight [--memory-bytes <N> | --memory-mib <N>] [--threads <N>] [--wall-s <N>]`
+  wires `preflight_cli::run_preflight_check` onto live `HostPreflight::from_host()`,
+  returning `exit::SUCCESS` with an admission receipt or `exit::BUDGET` with an
+  actionable refusal when OS limits or RULE 1.1 caps (16 GiB RAM, 8 threads,
+  3600 s wall) are exceeded.
+- Assembly design studies admit `(optimizer :method doe :max-iters <N>)` (requiring
+  `(allow "fs-uq")`), executing a deterministic space-filling Latin Hypercube sweep
+  via `fs_uq::LhsPlan` (`solver_used = "fs-uq-lhs-doe"`) across continuous and
+  discrete design variables with exact `--budget` / `--resume` split parity,
+  feasible-first `"doe_ranking"` in JSON/receipt/HTML, 8-term `optimum_qoi_budget`,
+  and `fs_opt::GoodhartGuard` escalation on the winning DOE candidate.
+
+## Live LDFI Cut-Sets, Card-Aware HDD Shrinking, and Study Galois Prune Telemetry
+
+- `frankensim [--json] run --ldfi-cutsets` executes `assembly_run::ldfi_hdd::analyze_assembly_run_ldfi_cutsets`
+  over the retained QoI uncertainty budget, tightest requirement margin, and
+  `fs-ledger::explain_why_provenance`, emitting `"ldfi_cutsets"` in JSON mode and
+  both `ldfi_cutsets_status=ready_max_k_3` and `ldfi_cutsets=<json>` in text mode.
+- `frankensim [--json] run --shrink-counterexample` builds `PackCatalog` from the
+  caller's declared `--materials`/`--interfaces` packs and emits `hdd_shrink` in
+  both text and JSON stderr diagnostics.
+- `frankensim [--json] study --multifidelity-prune` loads the retained `study-iterations`
+  candidates from `fs-ledger` (fail-closed when no fitted multi-rung campaign is
+  attached) and emits `"galois_multifidelity_prune"` in both text and JSON output.
+
+## Operating-Envelope Multi-Scenario Robustness on Assembly Design Studies (`f85xj.6.14.2`, `f85xj.6.14.3`)
+
+- Design studies (`(kind design)`) accept one or more `(scenario "<name>" (set :target (...) :value <qty>) ...)`
+  clauses defining operating-envelope cases over targets disjoint from declared design
+  variables (validated for target existence and SI dimensions at admission before any
+  solve executes; incompatible with `:method adjoint` and `(kind uncertainty)`).
+- Every candidate design is evaluated across all declared scenarios (charging
+  `scenarios.len()` solves against `max-evals` with exact `--budget` / `--resume` split
+  parity); objective and constraints aggregate by worst-case minimax across scenarios,
+  recording `"worst_scenario"` and `"scenario_results"` on `best_design` / `doe_ranking`,
+  routing `:method auto` to authorized `fs-dfo`, and auditing `optimum_qoi_budget` and
+  `GoodhartGuard` at the binding worst-case scenario.
+
+## Native Assembly Run Comparison (`frankensim [--json] compare`)
+
+- `frankensim [--json] compare <left-run> <right-run> <ledger.db>` detects completed
+  `(assembly ...)` runs retained via `assembly_run::explain_assembly_run` and projects
+  their retained `assembly-probe-series` (`.final` and `.peak` QoIs), `assembly-qoi-budget`
+  requirement verdicts/margins, 8-term uncertainty terms (keeping `no-data` as `null`),
+  and 6-stage receipt hashes into the exact canonical `compare` JSON/text schema
+  (`verification = "retained-assembly-receipts"`) without replaying physics.
+- Comparing two assemblies with zero common probe QoIs, or mixing an assembly run with
+  a non-assembly run, fails closed with `cli-compare-project-mismatch`.
+
+## Live Multi-Rung Galois Campaign Calibration & Equivariant Symmetry Quotienting (`study`)
+
+- `frankensim [--json] study <study.fsim> <ledger.db> --multifidelity-prune [--coarse-study <study-hash>]`
+  pairs retained coarse and fine study iterates when `--coarse-study` provides `>= 6`
+  matching coordinates, fits a live `fs-plan::fidelity_campaign::FittedCampaign` +
+  certified `delta_rung` via `calibrate_rung_discrepancy_campaign`, and executes
+  `run_galois_multifidelity_prune` (failing closed with `pruning_enabled = false` when
+  no paired coarse campaign is available).
+- `frankensim [--json] study <study.fsim> <ledger.db> --symmetry-quotient <k-fold>`
+  (`k >= 2`) runs `solve_symmetric_array_quotient` over the retained iterate response
+  vector and emits structured `"symmetry_quotient"` telemetry (`admitted`,
+  `refused_asymmetric`, or `refused_dimension`).

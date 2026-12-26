@@ -5,8 +5,10 @@
 //! Callers provide independent linear-system verification before selecting a
 //! named Krylov method.
 
-use crate::{LinearOp, OperatorApplyError, SolveReport, StallDiagnosis, dot, norm2};
+use crate::op::parallel::{dot, norm2};
+use crate::{LinearOp, OperatorApplyError, SolveReport, StallDiagnosis};
 use fs_exec::Cx;
+use fs_math::eft::{fused_axpy, fused_mul_add};
 use fs_sparse::precond::Precond;
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -95,18 +97,14 @@ impl<'a> RunControl<'a> {
         if self.progress.get() != SolverRunProgress::Complete {
             return false;
         }
-        if self
-            .cancelled
-            .as_ref()
-            .is_some_and(|cancelled| {
-                // A predicate panic must retain its caller-owned unwind even
-                // when the poll occurs inside a controlled operator callback.
-                self.polling.set(true);
-                let requested = cancelled.borrow_mut()();
-                self.polling.set(false);
-                requested
-            })
-        {
+        if self.cancelled.as_ref().is_some_and(|cancelled| {
+            // A predicate panic must retain its caller-owned unwind even
+            // when the poll occurs inside a controlled operator callback.
+            self.polling.set(true);
+            let requested = cancelled.borrow_mut()();
+            self.polling.set(false);
+            requested
+        }) {
             self.progress.set(SolverRunProgress::Paused);
             return false;
         }
@@ -828,9 +826,8 @@ impl FgmresState {
                     }
                     let coefficient = dot(vector, &w);
                     h[row * m + column] = coefficient;
-                    for (value, basis_value) in w.iter_mut().zip(vector) {
-                        *value = coefficient.mul_add(-basis_value, *value);
-                    }
+                    // Fuse each subtraction without changing the order of projections.
+                    fused_axpy(-coefficient, vector, &mut w);
                 }
                 if !control.poll() {
                     break;
@@ -840,8 +837,8 @@ impl FgmresState {
                 for row in 0..column {
                     let upper = h[row * m + column];
                     let lower = h[(row + 1) * m + column];
-                    h[row * m + column] = cs[row].mul_add(upper, sn[row] * lower);
-                    h[(row + 1) * m + column] = (-sn[row]).mul_add(upper, cs[row] * lower);
+                    h[row * m + column] = fused_mul_add(cs[row], upper, sn[row] * lower);
+                    h[(row + 1) * m + column] = fused_mul_add(-sn[row], upper, cs[row] * lower);
                 }
                 let diagonal = h[column * m + column];
                 // det::hypot, not `f64::hypot`: this denominator sets `cs`/`sn`
@@ -882,7 +879,7 @@ impl FgmresState {
                 }
                 let mut value = g[row];
                 for column in (row + 1)..columns {
-                    value = h[row * m + column].mul_add(-coefficients[column], value);
+                    value = fused_mul_add(h[row * m + column], -coefficients[column], value);
                 }
                 let diagonal = h[row * m + row];
                 if !diagonal.is_finite() || diagonal == 0.0 {
@@ -895,9 +892,7 @@ impl FgmresState {
                 break;
             }
             for (coefficient, vector) in coefficients.iter().zip(&preconditioned_basis) {
-                for (value, direction) in self.x.iter_mut().zip(vector) {
-                    *value = coefficient.mul_add(*direction, *value);
-                }
+                fused_axpy(*coefficient, vector, &mut self.x);
             }
             applied.fill(f64::NAN);
             if !control.invoke_operator(operator_role, operator, &self.x, &mut applied) {
@@ -958,6 +953,31 @@ pub trait NonlinearProblem {
         output: &mut [f64],
     ) {
         output.copy_from_slice(residual);
+    }
+}
+
+impl<P: NonlinearProblem + ?Sized> NonlinearProblem for &P {
+    fn dimension(&self) -> usize {
+        (**self).dimension()
+    }
+
+    fn residual(&self, x: &[f64], residual: &mut [f64]) {
+        (**self).residual(x, residual);
+    }
+
+    fn jacobian_apply(&self, x: &[f64], direction: &[f64], output: &mut [f64]) {
+        (**self).jacobian_apply(x, direction, output);
+    }
+
+    fn preconditioner_apply(
+        &self,
+        x: &[f64],
+        outer_iteration: usize,
+        inner_iteration: usize,
+        residual: &[f64],
+        output: &mut [f64],
+    ) {
+        (**self).preconditioner_apply(x, outer_iteration, inner_iteration, residual, output);
     }
 }
 
@@ -1459,7 +1479,14 @@ impl NewtonKrylovState {
             self.config.forcing_maximum
         } else {
             let ratio = residual_before / self.previous_residual_norm.max(f64::MIN_POSITIVE);
-            (self.config.forcing_gamma * fs_math::det::pow(ratio, self.config.forcing_exponent))
+            let ew =
+                self.config.forcing_gamma * fs_math::det::pow(ratio, self.config.forcing_exponent);
+            // Eisenstat & Walker (1996) §2.1 / Kelley (1995) §6.2 oversolving guard:
+            // once ||F(x_k)|| is near the nonlinear stopping target, driving the linear
+            // residual far below 0.5 * target / ||F(x_k)|| cannot speed convergence and
+            // causes finite-difference Jv operators to stall at their linearity floor.
+            let oversolve_floor = 0.5 * self.target() / residual_before.max(f64::MIN_POSITIVE);
+            ew.max(oversolve_floor)
                 .clamp(self.config.forcing_minimum, self.config.forcing_maximum)
         };
         let rhs: Vec<f64> = self.residual.iter().map(|value| -*value).collect();
@@ -1740,7 +1767,7 @@ fn stepped(state: &[f64], direction: &[f64], length: f64) -> Vec<f64> {
     state
         .iter()
         .zip(direction)
-        .map(|(value, step)| length.mul_add(*step, *value))
+        .map(|(value, step)| fused_mul_add(length, *step, *value))
         .collect()
 }
 
@@ -1896,4 +1923,45 @@ fn validate_newton_config(config: NewtonKrylovConfig) -> Result<(), NewtonError>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod oversolve_tests {
+    use super::*;
+    use crate::finite_difference::FallibleFiniteDifference;
+    use std::convert::Infallible;
+
+    #[test]
+    fn finite_difference_newton_does_not_oversolve_below_fd_floor_near_target() {
+        // Large-datum affine+mild-quadratic residual: one-sided FD with h=1e-5 on datum=1e8
+        // has a ~2e-7 linearity floor in J_fd v. Without the Eisenstat-Walker oversolving
+        // guard, a fast prior drop clamps forcing to 1e-10 right above absolute_tolerance and
+        // inner FGMRES hits BudgetExhausted instead of taking one final loose step.
+        let datum = 1.0e8_f64;
+        let problem = FallibleFiniteDifference::new(2, 1.0e-5, move |x: &[f64]| {
+            let h0 = datum + 100.0 * x[0];
+            let h1 = datum + 100.0 * x[1];
+            let r0 = ((h0 - datum) / 100.0 - 0.35) + 0.02 * (x[0] - 0.35) * (x[0] - 0.35)
+                - 0.1 * (x[1] - 0.12);
+            let r1 = ((h1 - datum) / 100.0 - 0.12)
+                + 0.03 * (x[1] - 0.12) * (x[1] - 0.12)
+                + 0.05 * (x[0] - 0.35);
+            Ok::<_, Infallible>(vec![r0, r1])
+        })
+        .unwrap();
+        let config = NewtonKrylovConfig {
+            absolute_tolerance: 1.0e-10,
+            relative_tolerance: 0.0,
+            ..NewtonKrylovConfig::default()
+        };
+        let mut state = NewtonKrylovState::new(&problem, vec![0.0, 0.0], config).unwrap();
+        let report = state.run(&problem, 20);
+        assert!(
+            report.converged,
+            "FD Newton stalled instead of taking final inexact step: {report:?}"
+        );
+        assert!(report.residual_norm <= 1.0e-10);
+        assert!((state.x[0] - 0.35).abs() < 1.0e-9);
+        assert!((state.x[1] - 0.12).abs() < 1.0e-9);
+    }
 }

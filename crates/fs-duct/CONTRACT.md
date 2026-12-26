@@ -1,5 +1,108 @@
 # fs-duct — Contract
 
+## Reservoir feed and commanded pressure (`live_duct`)
+
+`MatchedRestriction` connects a duct inlet to a restriction of effective
+area A and a matched continuation. A positive pressure command D draws
+flow Q out of the duct. For density ρ and wave speed c, the steady loss is
+R Q |Q| with R = ρ/(2 A²), the mean flow is U = sign(D) √(|D|/R), and
+Z = ρ c/A. The inlet midpoint pressure p and outward flow satisfy
+p + D + s = R Q |Q| + Z (Q − U). The caller can supply an additional
+pressure s in Pa once per substep from U in m³/s. The restriction
+dissipates R |Q|³ on either flow direction. Commands and external sources
+can supply work. This quasi-steady model assumes a prescribed effective
+area and does not predict choking, discharge coefficients or turbulence.
+
+`BranchedDuct::from_profile` takes nodal areas in m², one gas and a
+termination. It uses the underlying grid's eight-cell minimum, last-area
+extension and 1 mm² area floor. The axial Courant number must be below
+one on the actual grid. `MatchedRestriction::interval` samples a pressure
+ramp on a half-open interval and returns outward *far-end* flow averaged
+over the declared substeps. Discard state after a failed step or partial
+interval. G1/G3 check the implicit equation and dissipation on a pneumatic
+pulse and the reversal of draw and propagated flow under injection.
+
+`SupplyLine` connects a straight viscothermal pipe and optional blind
+pocket to a common junction. Its opposite end uses the unflanged
+radiation impedance. Read the pressure perturbation in Pa, then supply
+the simultaneous interval-mean demands in m³/s. Positive flow leaves
+the junction. The input sum uses slice order. An optional passive
+shunt of admittance Y in m³/(s Pa) sees the same midpoint pressure p
+as the demands. For Q = Σq + Yp and p = p_free − ZQ the total draw is
+(Σq + Yp_free)/(1 + YZ). No lagged shunt current is stored. A nonfinite
+draw or invalid Y is refused before advancing. Discard the line after
+an internal nonfinite solution. The main line has 8–512 cells and
+Courant number below 0.9.
+
+Both checked line constructors also test the lossless axial time step
+on the actual cell volumes and edge inertances, including the two pocket
+cells when present. For compliance C, incidence B and inertance L, they
+require positive tridiagonal pivots of 4 C/Δt − Δt B L⁻¹ Bᵀ. This catches
+short pockets and local pressure modes at abrupt changes of area. G3
+checks refusal and time refinement of a 40:1 constriction and a 4 mm
+blind pocket. This screen covers the axial chain only. Radiation, wall
+dynamics, lateral branches and external feedback need separate checks.
+
+`StagedValve` samples a two-stage opening and a linear closure in
+seconds. Reversals retain the current nominal pressure. External
+supply fluctuations in Pa are gated by the commanded fraction and
+do not change the next command. This describes a prescribed regulator
+trajectory. It does not predict moving valve inertia or a flow curve.
+G1 checks the shunt equation and dissipation as a compressor and tool
+exchange roles. G3 checks repeated commands, reversal and isolation.
+
+## Moving walls on a vented pressure line (`live_duct`)
+
+`BranchedDuct::elastic_midpoint` uses each cell's own midpoint pressure for
+work on its walls. In a side port the barrel and covered fraction of the
+end plate share that pressure with the inlet and nonlinear outlet. In a
+blind pocket both rings move, and the far cell also drives the end plate.
+Their swept volumes enter the gas equation together, including the scaling
+of the pocket's thermal memory. Axial transport remains staggered. The pocket
+requires a Courant number below one on its two axial cells.
+
+G0 checks swept volume and pressure work on a pulse for three valve openings
+and the simultaneous wall and branch flows at the junction. This local check
+does not establish stability of every network or include axial shell waves,
+plate radiation or valve mechanics. The original split `elastic` path remains
+available for existing descriptions.
+
+## Radial flow below a moving disk (`live_duct`)
+
+`BranchedDuct::set_vent_covers` adds an optional low-frequency series
+inertance to the existing side cells. Examples include a pneumatic relief
+valve, a muffler bypass and a lift damper in a ventilation duct. The fixed
+port radius b, annular land width and disk radius are in metres. The
+input F is exposed curtain area divided by πb², capped at 1. A parallel
+disk giving that area would stand h = Fb/2 above the rim.
+
+Use the length correction L from Dalmont & Nederveen (2001), Eq. 48,
+reproduced in [Lefebvre, Eq. 1.3.35](https://www.researchgate.net/publication/50279126_Computational_acoustic_methods_for_the_design_of_woodwind_instruments).
+The exterior mass coefficient is ρ[L(h) − L(b/2)]/(πb²). Subtracting
+the equal-area value is a modelling choice because F carries no height
+information above that point. The fully open boundary is unchanged.
+Below the existing closure threshold the branch seals and discards its
+outlet motion. The underlying formula assumes a rigid parallel disk.
+Short ports, tilted soft covers, asymmetric gaps and the thin viscous
+layer in a narrow gap lack experimental qualification here.
+
+G1 `g1_valve_pulse_load_and_momentum` checks the fully open pulse against
+the uncovered port, a tabulated added length, momentum on narrowing,
+flow on widening and the sealed limit. Only the mass exchange is passive
+by this argument. It supplies no bound for the complete excited duct.
+
+## Physical resistance source rows on `DgContinuous`
+
+`DgContinuous::resistance_source_rows` exports the exact row-major physical
+positive-square dissipation rows `W` (`W^T W = -sym(L)`) covering boundary
+characteristic absorption, uniform and spatial viscothermal wall memory,
+compliant-wall viscous and Maxwell relaxation loss, molecular gas thermal and
+reservoir relaxation, and porous diffusive loss. Coupled PHS consumers pass
+these rows directly to `fs_phs::ResistanceWitness::try_from_source_rows` so
+rank-deficient diffusion arms retain their exact zero nullspace without
+eigensolving `-sym(L)`. Verified in
+`crates/fs-duct/src/dg/continuous/tests.rs`.
+
 ## Thermoviscous propagation through actual annular passages
 
 `fluid::annular::AnnularSection` retains the original concentric inner/outer
@@ -750,6 +853,12 @@ continuity; G0/G3 cover identical-gas bits, closed-hole isolation, pressure
 scaling, invalid media, a warm field feeding a complete hole cluster, and the
 mutual law across a gradient (gas-independent `t_m`, continuity in the
 gradient, supersaturated chords and inexact fractions still refusing).
+`GasFieldDuct::uniform(duct, gas)` binds a coherent material snapshot to
+the same uniform propagation path. This permits dry-air controls with either
+hole law below. It carries no axial station data or species provenance.
+A G3 test compares input impedance and outlet flow against a constant
+source field with both laws enabled and rejects inconsistent density.
+
 `GasFieldDuct::with_open_hole_interaction(OpenHoleInteraction::new(eps))` is an
 opt-in law and off unless declared. The open holes and the bell radiate into
 one exterior and are coupled through the monopole mutual radiation impedance of
@@ -1138,6 +1247,14 @@ fit and cannot call this L3 owner; no default consumer is migrated here.
 - `input_impedance` / `impedance_sweep` / `impedance_peaks` —
   `Z_in = p/U` at the inlet with per-solve diagnostics (minimum shear
   number, mouth `ka`).
+- `Duct::from_area_sections` converts inlet-first area and length pairs
+  (m², m) to circular cylinders. `impedance_resonance_peaks` scans a
+  half-open frequency grid in Hz and queries the chosen load in rad/s.
+  It estimates strict interior peaks by fitting three log magnitudes.
+  A zero flank leaves the peak at the sampled centre. Resolution limits
+  what the scan can find. It makes no claim about linewidth or hidden
+  peaks. G0 covers invalid input and early termination. G1 compares
+  the first three peaks of a viscothermal pipe to its ideal quarter waves.
 - `resonance::refine_response_resonance` — frequency, original complex
   response and half-power bandwidth of one caller-isolated finite magnitude
   peak. The callback evaluates the original duct, prepared multimodal or driven
@@ -2791,6 +2908,225 @@ unit-column solutions, opaque network admittance and G5 repeats. No previous
 tolerance, assert, golden or line-ladder baseline is weakened. Native proof,
 wasm compilation, causality and reed rerender remain pending centrally.
 
+
+## Lossless one-way Burgers diagnostic
+
+`burgers::march_lossless` accepts one sampled period of inlet gauge pressure,
+a coherent uniform gas, and axial stations in a continuous chain of rigid
+cylinders or cones. The result carries the pressure in retarded time and the
+linear delay for each station. It reports the first crossing of reconstructed
+characteristics when that crossing lies inside the duct.
+
+The radius-weighted pressure `q = r(x) p / r(0)` follows inviscid Burgers
+with velocity `-β q/(ρ c³)` and distance `s = ∫ r(0)/r(x) dx`. A separate
+axial step is unnecessary for these exact cylinder and cone exposures.
+The solver inverts the periodic piecewise-linear inlet before the first
+crossing, then minimizes the integrated inlet plus the Hopf–Lax quadratic
+over the possible characteristic feet. The output is a point-sampled
+waveform. At an exact tie it takes the left foot.
+
+The native diagnostic controls cover Fubini harmonics under sample-rate
+refinement, sinusoidal shock distance, the post-shock branch and pressure
+jump, and pressure scaling through a cone. The matched pre-reflection DG
+control also inverts the full isentropic simple-wave travel time to measure
+the model difference introduced by the Burgers expansion. This model
+excludes backward waves, wall loss, tone holes and abrupt area jumps.
+
+### Bessel viscothermal path
+
+`burgers::march_bessel` shares the lossless geometry and station admission.
+It takes a power-of-two periodic sample count and a maximum axial step in
+metres. Steps stop at segment joins and requested stations. Its returned
+pressure uses the same retarded-time convention as the lossless trace.
+
+Each axial step places the quadratic nonlinearity between two equal
+Zwikker–Kosten half steps. The half-step law uses the original Bessel
+wavenumber at the midpoint radius. It removes the reference delay from the
+positive-frequency phase and keeps the Bessel attenuation. Equal-radius,
+equal-width consecutive steps reuse the same coefficient table.
+
+The nonlinear step integrates the Galerkin derivative of the quadratic flux
+using RK4 and the analytic cone exposure. Twice-length FFT padding keeps the
+quadratic aliases outside the retained band. The radius-weighted mean is
+conserved. The Nyquist cosine is split between the positive and negative
+spectra so dispersion can change its phase before sampling. A nonlinear
+spectral CFL bound and a total sample-step cap refuse unsupported work.
+
+The axial ladder runs the Bessel path on a taper. The complex linear limit
+uses the outgoing termination of the original Bessel transfer matrix.
+The classical Cole–Hopf and Fay controls replace the linear generator with
+quadratic diffusion while exercising the same split kernel. The Fay control
+propagates the exact periodic family. The fixed sinusoidal comparison reports
+the far-field model discrepancy separately.
+
+## Isentropic nonlinear duct DG
+
+`DgDuct<GasState>::nonlinear_isentropic` starts a quiescent, bidirectional
+Euler state on the existing axial elements and LGL rule. The isentropic law
+uses the bound uniform gas as its reference. Each step admits two held
+characteristic, rigid-end or right-end radiation conditions. Incoming pressure
+is gauge pressure for the incoming simple wave. Returned node samples give
+gauge pressure and axial particle velocity in SI units.
+
+The volume flux uses the entropy-conservative pressure-to-enthalpy divided
+difference and a paired pressure-area source. Element faces use a common
+local Lax–Friedrichs flux. The optional elementwise highest-mode indicator
+blends a subcell flux using the same faces. The isentropic mechanical entropy
+is relative to the reference gas. The time stage inverts its discrete
+gradient, giving the exact temporal chain rule without changing the spatial
+entropy flux. A bounded solve checks every element's entropy residual against
+`1e-14` before it publishes the state. The step reports boundary entropy,
+interface and subcell dissipation, and viscothermal wall loss in joules.
+Overdrive, a step beyond the subcell clock bound, or saturation above the
+declared limit refuses without changing accepted fields or physical histories.
+
+This rung admits rigid, continuous-area ducts with uniform reference gas.
+It carries uniform or spatial circular viscothermal channels previously
+admitted by the Bessel wall owner. The entropy variables are the wall
+efforts. Spatial channels use the original quadrature projection composed
+with the pressure and volume-flow coordinate maps. Uniform channels use
+the nonlinear LGL nodal mass. The adjoint projection applies the integrated
+wall force to the conservative variables. The wall coefficients retain the
+original reference material and geometry.
+
+Each held entropy stage gives an exponential pole slip `s(t) = s(0) exp(-r t)`.
+The update integrates this slip for field and memory exchange and integrates
+its square separately for physical loss. The static series drag is
+integrated over the same step. Accepted storage includes the relative
+fluid entropy and quadratic wall memory. Discontinuous junctions, linear
+circuit ports, compliant walls and molecular relaxation require further
+nonlinear coupling.
+
+`bind_baffled_piston_outlet(step_s)` adds a quiescent circular piston at the
+right endpoint's actual area in an infinite rigid baffle using the reference
+gas. Use `IsentropicBoundary::BaffledPiston` at the right endpoint and keep
+the fixed clock for subsequent steps. The outlet solves the subsonic
+outgoing characteristic against the acoustic piston impedance and uses the
+resulting physical flux. Its work is relative stagnation enthalpy times mass
+flow. At the linear limit these coordinates become gauge pressure times
+volume flow. The exterior is a linear acoustic model with this conjugate
+extension at finite amplitude.
+
+The lagged weights come from the shared semicircle impulse quadrature.
+Each lag contributes a quadratic storage window and a nonnegative square
+to the radiation loss. The shared DG face accounts for any excess entropy
+as numerical interface loss. A refused trace, changed clock, or different
+outlet condition leaves the history at the last accepted step.
+`boundary_energy_j` is the signed energy supplied from outside the combined
+fluid, wall and piston state. The report gives signed internal piston work
+as `outlet_radiation_work_j` and irreversible exterior loss as
+`radiation_dissipation_j`. Total storage changes by the supplied energy minus
+interface, subcell, wall and radiation losses.
+
+The 1 Pa limit compares both fields against the original augmented linear
+propagator. It uses gauge pressure divided by `rho c²` and particle velocity
+divided by `c` and also reports the maximum pressure difference in pascals.
+The clock refinement compares adjacent nonlinear clocks on the same mesh.
+
+## Full-energy Euler DG
+
+`DgDuct<GasState>::nonlinear_euler_spatial` with the `nonlinear-euler`
+feature binds an original `MixtureGas` to the closed, rigid LGL mesh. The
+area-integrated volume pair includes the momentum area source. Elementwise
+subcell blending retains the shared interelement conservative flux.
+
+The closed SSP-RK2 step uses one oriented physical entropy transport from
+the actual numerical flux on each interface at both stages. The rigid ends
+have zero entropy transport. Each element's production is its original
+source entropy change in the common species-reference chart, minus incoming
+transport plus outgoing transport. The local scale is the element's
+extensive constant-volume heat capacity plus the magnitudes of both face
+transfers. Production divided by that scale must be at least `-1e-14`.
+The whole-duct source entropy, species inventory and total energy have
+separate checks.
+
+A refused local balance participates in the same bounded clock retry as
+caloric admission. The caller advances by the accepted duration. The step
+publishes the state and local entropy ledger together after all checks.
+
+`DgDuct<GasState>::nonlinear_euler_viscous` binds the admitted uniform
+Bessel series resistance and poles from `with_viscothermal`. The clock applies
+a wall half-step on each side of the locally admitted inviscid step. Each pole
+uses the exact integrals of its held slip and squared slip. The held gas
+velocity is the mean of the two momentum endpoints divided by the actual
+nodal gas mass. Pole storage uses the fixed material density of the stamped
+law. Changes in gas density during transport leave the pole normalization
+fixed.
+
+Resolved gas motion supplies the sum of the signed pole storage change and
+nonnegative viscous heating. The source deposits the heat into the gas and
+checks gas total energy plus pole storage across the complete split step.
+The whole-duct entropy check covers the actual gas endpoints and the local
+ledger covers the inviscid transport leg. A refused or cancelled step leaves
+both accepted gas and pole histories available for replay.
+
+`DgDuct<GasState>::nonlinear_euler_viscothermal` also binds the thermal
+shunt of that same uniform circular law. It converts the pressure-rate
+shunt to a temperature-rate admittance at the stamped reference state.
+The interlacing zeros of the positive pole measure determine positive heat
+capacities and conductances in parallel with a fixed-temperature reservoir.
+Construction checks the reconstructed pressure shunt against the original
+at its fit-grid frequencies.
+
+The wall half-step takes viscous exchange before thermal exchange on the
+first leg and reverses that order on the second. The thermal exchange holds
+the gas at the ratio of its isochoric energy and entropy increments and
+advances each wall branch at that temperature. Gas total energy supplies
+the signed heat retained by the branches and transferred to the reservoir.
+The step reports each heat transfer, the reservoir and branch entropy
+change, and the nonnegative contact production. The combined check includes
+gas, viscous poles, thermal capacities and reservoir heat. The local
+element ledger continues to audit inviscid transport separately. Gas state,
+both wall histories, reservoir heat and the transport ledger commit together.
+
+`DgEulerStepper::bind_baffled_piston_outlet` attaches a circular right mouth
+to a full-energy stepper. The caller supplies the stationary ambient partial
+densities at the material pressure. Their source EOS must reproduce the
+stamped density, sound speed and temperature. At each SSP stage the
+outgoing acoustic invariant supplies the subsonic trace along the original
+caloric isentrope. Composition and entropy continue from the duct on both
+flow signs. The exterior model represents acoustic exchange about a
+stationary reservoir and advects the continued trace's species and entropy.
+
+The conjugate head is specific stagnation enthalpy minus the reservoir
+temperature times specific entropy and the species chemical reference
+terms. It multiplies outward mass flow to give acoustic work. The actual
+stage fluxes carry species, momentum and referenced total energy. The
+thermochemical entropy account contracts those fluxes at the trace and at the
+ambient state to measure acoustic work independently of the impedance solve.
+The outlet element and whole-field admission checks include outward entropy
+and species transport. The combined energy balance includes reservoir energy,
+both wall histories, piston storage and radiation dissipation.
+
+The semicircle memory holds the same lag through the two stage solves. It
+stores their mean normalized mass flow and includes the nonnegative
+feedthrough loss from the difference between the stage flows. The clock is
+fixed at binding. A clock mismatch, a refused trace or a cancelled step
+leaves all accepted gas, wall and piston histories available for replay.
+
+`DgEulerStepper::enable_shock_capture` selects the existing conservative
+subcell residual automatically. It projects source pressure perturbation
+and momentum in the stamped acoustic units onto the highest LGL mode.
+The isentropic and full-energy steppers share that projection and ramp.
+An enabled sensor takes an empty explicit fraction slice and holds its
+selected weights across both SSP stages. The saturation allowance is
+checked before advancing. The accepted fractions publish with the gas,
+wall and outlet histories, so a refused or cancelled step preserves them.
+
+`DgEulerStepper::bind_acoustic_inlet` binds a stationary ambient gas chart.
+`advance_driven` supplies the signed incident pressure at the beginning
+and end of the requested clock. Each stage continues the outgoing
+characteristic, entropy and species from its interior state, and imposes
+the incoming simple-wave invariant using the original caloric EOS. The
+bound clock must pass the CFL and physical gates at both stages. A refused
+step leaves the state available for replay with the caller's clock.
+
+`bind_matched_outlet` supplies a right characteristic termination with
+zero incident wave. The matched termination and piston are alternative
+right-face laws. The driven inlet composes with either. Each face reports
+signed outward mass, energy and entropy from its actual numerical flux.
+The two faces share the same source inventory and participate in the
+local and whole-field entropy admission with any bound wall exchange.
 
 ## Continuous DG response and retained-state composition
 

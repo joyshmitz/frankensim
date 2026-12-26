@@ -13,6 +13,7 @@ import { LiveRefusal } from './liveAudio';
 import { PianoStage, noteName, type PianoView, type StageScales } from './pianoStage';
 import { LiveMidiInput, type MidiInputState } from './midiInput';
 import { PianoMidi, combinePianoPedals, type PianoMidiPedals } from './pianoMidi';
+import { detailChoice, KEYBOARD_BOARDS, type Detail } from './detail';
 
 const FIRST = 21;
 const LAST = 108;
@@ -147,6 +148,7 @@ export class LivePianoSection {
   private readonly scroll: HTMLElement;
   private readonly keyEls = new Map<number, HTMLElement>();
   private client: LivePianoClient | null = null;
+  private readonly detail: { element: HTMLElement; readonly value: Detail };
   private starting = false;
   private disposed = false;
   private visible = false;
@@ -183,6 +185,8 @@ export class LivePianoSection {
     this.root = root;
     root.classList.add('lp', 'live-scope');
     root.innerHTML = this.skeleton();
+    this.detail = detailChoice('Detail of the live piano', () => this.redetail());
+    q<HTMLElement>(root, '.lp-detail .label').after(this.detail.element);
     this.stageEl = q<HTMLElement>(root, '.lp-stage');
     this.kbd = q<HTMLElement>(root, '.lp-kbd');
     this.scroll = q<HTMLElement>(root, '.lp-kbd-scroll');
@@ -194,7 +198,7 @@ export class LivePianoSection {
     this.buildHonesty(null);
     this.midiPerformance = new PianoMidi({
       noteOn: (key, velocity, acquireHold) => this.pressMidi(key, midiVelocityToMS(velocity), acquireHold),
-      noteOff: (key) => this.release(key, 'midi'),
+      noteOff: (key, velocity) => this.release(key, 'midi', velocity),
       pedals: (pedals) => { this.midiPedals = pedals; this.syncPedals(); },
     });
     this.midiInput = new LiveMidiInput({
@@ -231,6 +235,14 @@ export class LivePianoSection {
         <p class="small lp-note-text">Starting downloads FrankenSim's reduced piano engine as WebAssembly (about 700&nbsp;kB
           compressed, the Model&nbsp;D soundboard included) and assembles all 88 keys from the published string scale.
           The piano starts silent and at rest.</p>
+        <details class="evidence" style="width:100%;text-align:left">
+          <summary>Choose a soundboard</summary>
+          <div class="evidence-body field">
+            <label for="${id}-board-file">Soundboard file from <code>gen_board</code> (.bin, up to 64 MiB)</label>
+            <input id="${id}-board-file" class="lp-board-file" type="file" accept=".bin">
+            <p class="small muted">Leave empty to play this page's own board, the same on every device.</p>
+          </div>
+        </details>
         <details class="evidence lp-materials" style="width:100%;text-align:left">
           <summary>Choose string materials</summary>
           <div class="evidence-body">
@@ -266,6 +278,17 @@ export class LivePianoSection {
                 naming every overstressed key and its highest pitch. The source band must cover the simulated partials. Wrap stiffness,
                 interlayer slip and evolving string temperature are not modelled.</p>
             </fieldset>
+          </div>
+        </details>
+        <details class="evidence lp-waves" style="width:100%;text-align:left">
+          <summary>Longitudinal string waves (plain-steel keys)</summary>
+          <div class="evidence-body">
+            <label class="small"><input type="checkbox" class="lp-waves-enabled"> Enable longitudinal string waves on the 68 plain-steel keys (MIDI 41–108, 10&nbsp;kHz axial band)</label>
+            <p class="small muted">Uses the reference's geometric extension and axial sine modes (<code>EA = E·A</code> from the scale's <code>EI</code>)
+              coupled to the <code>FSLPBRD2</code> soundboard's geometry-derived axial bridge rows, with a <code>dT/T = 10⁻⁶</code> dormancy gate
+              that sleeps quiet and silent-bank strings while booking transition energy in the ledger. The 20 wound bass keys (MIDI 21–40)
+              stay linear because wound axial rigidity <code>EA</code> is not in the scale. Off by default because waves add ~42–46&nbsp;µs/step
+              in V8 (1.85–2.63× linear on the sustained comping probe), which costs more than stepping from 32 to 128 board coordinates (+27.6&nbsp;µs/step).</p>
           </div>
         </details>
         <button type="button" class="btn live lp-start">Start the live piano</button>
@@ -364,13 +387,16 @@ export class LivePianoSection {
       </div>
       <p class="small muted lp-ledger-note">Supplied is the work the hammers bring in. It is either still stored (strings,
         board, hammers, felt), dissipated (string and board losses, dampers, felt and shank, the hammer caught on its
-        rest), or retired: relative string energy discarded when a quiet key returns to its resting image, or when the
-        polyphony budget forces the quietest key out. When the silent-string bank is active, its signed numerical
+        rest), or retired: relative string energy discarded when a quiet key returns to its resting image, or when
+        more notes ring than this device holds and the quietest one ends early. When the silent-string bank is active, its signed numerical
         exchange is shown separately and included in the balance. The residual is what the arithmetic fails to close;
         a small residual does not prove that this numerical exchange is physically negligible.</p>
     </div>
   </div>
   <div class="stack lp-side">
+    <div class="field lp-detail"><span class="label"><span>Detail</span></span>
+      <p class="small muted">Every device plays the same model. Light has a coarser soundboard: a little duller, and it
+        leaves a slow device room for more notes.</p></div>
     <dl class="stats lp-stats">
       <div class="stat"><dt>Sounding keys</dt><dd data-s="voices">–</dd></div>
       <div class="stat"><dt>Strings · modes</dt><dd data-s="modes">–</dd></div>
@@ -379,8 +405,8 @@ export class LivePianoSection {
       <div class="stat"><dt>Underruns</dt><dd data-s="underruns">–</dd></div>
       <div class="stat"><dt>Peak pressure</dt><dd data-s="peak">–</dd></div>
       <div class="stat"><dt>Clipped</dt><dd data-s="clipped">–</dd></div>
-      <div class="stat"><dt>Forced out</dt><dd data-s="forced">–</dd></div>
-      <div class="stat lp-stat-wide"><dt>Quality granted</dt><dd data-s="quality">–</dd></div>
+      <div class="stat"><dt>Ended early</dt><dd data-s="forced">–</dd></div>
+      <div class="stat lp-stat-wide"><dt>This device holds</dt><dd data-s="quality">–</dd></div>
     </dl>
     <p class="small muted lp-stats-note">Latency is the audio queued ahead of the playhead, plus the sound's travel to
       the microphone 1&nbsp;m above the board, plus your output device. The hammer's 2&nbsp;mm flight to the string adds
@@ -457,13 +483,18 @@ export class LivePianoSection {
   private buildHonesty(info: PianoInfo | null): void {
     const host = q<HTMLElement>(this.root, '.lp-honesty');
     host.replaceChildren();
-    // the board this device chose at Start (0 before Start: the text then gives the range)
+    // 0 before Start: the text then gives the page's own boards
     const board = info ? info.boardCoordinates : 0;
+    const supplied = info && q<HTMLInputElement>(this.root, '.lp-board-file').files?.length;
     const exact = info ? info.boardExactLowModes : 0;
     // Capabilities come from the loaded engine, including older engines without a bank.
     const bank = info?.silentBankHz ?? 0;
     const bankModes = info?.silentBankModes ?? 0;
     const materials = info?.stringMaterials;
+    const wavesOn = Boolean(info?.stringStretchingSelected && (info?.stretchWavesKeys ?? 0) > 0);
+    const wavesKeys = info?.stretchWavesKeys ?? 0;
+    const linearKeys = info?.stretchLinearKeys ?? 0;
+    const dormancy = info?.stretchDormancyRatio ?? 0;
     const details = el('details', 'evidence');
     details.append(el('summary', undefined, 'What this live model is — and is not'));
     const body = el('div', 'evidence-body lp-evidence');
@@ -486,30 +517,36 @@ export class LivePianoSection {
         !info ? 'The loaded engine reports its silent-string band when it starts.' : bank > 0
           ? `Every other string is on the bridge too: its partials up to ${bank} Hz (${bankModes.toLocaleString('en-US')} of them) move as the bridge drives them, each with its damper and its string losses, and the rest of it is a quasi-static chord (mass and tension). A struck key takes over its partials as they are and returns them when quiet.`
           : 'Every other string stays attached as a quasi-static chord (its mass and tension load the bridge); a key becomes dynamic at its strike and returns to rest when quiet.',
-        board
-          ? `One shared soundboard: ${board} coordinates of the Model D board, on the 16-division mesh of the graded offline renders, with its full damping matrix: ${exact} exact modes, plus the ${board - exact} shapes that best reproduce every key's bridge response from there up to 8 kHz (a proper orthogonal decomposition of the 0–2400 Hz slice). This is the largest board this device computed fast enough when you pressed Start (32 to 128).`
-          : 'One shared soundboard: a reduction of the Model D board on the 16-division mesh of the graded offline renders, with its full damping matrix: exact low modes, plus the shapes that best reproduce every key\'s bridge response up to 8 kHz (a proper orthogonal decomposition of the 0–2400 Hz slice). It has 32 to 128 coordinates, the largest this device computes fast enough, chosen when you press Start.',
+        supplied ? `The selected soundboard supplies all ${board} coordinates, including ${exact} exact low modes. Its source description is shown below.` : board
+          ? `One shared soundboard: ${board} coordinates of the Model D board, on the 16-division mesh of the graded offline renders, with its full damping matrix: ${exact} exact modes, plus the ${board - exact} shapes that best reproduce every key's bridge response from there up to 8 kHz (a proper orthogonal decomposition of the 0–2400 Hz slice). Every device plays this board: ${KEYBOARD_BOARDS.full} coordinates, or ${KEYBOARD_BOARDS.light} if you choose Light.`
+          : `One shared soundboard: a reduction of the Model D board on the 16-division mesh of the graded offline renders, with its full damping matrix: exact low modes, plus the shapes that best reproduce every key's bridge response up to 8 kHz (a proper orthogonal decomposition of the 0–2400 Hz slice). It has ${KEYBOARD_BOARDS.full} coordinates on every device, or ${KEYBOARD_BOARDS.light} if you choose Light.`,
         'The published hammer shank (rigid rotation plus bending) and RT-0425\'s published felt law: its stiffness on each string of the unison and its rate loss R_H, contact solved implicitly every step.',
+        ...(wavesOn ? [
+          `Longitudinal string waves on all ${wavesKeys} plain-steel keys (MIDI 41–108, 10 kHz axial band, EA = E·A from scale EI) through symmetric exact half-flows coupled to the soundboard's geometry-derived FSLPBRD2 axial bridge rows${dormancy > 0 ? `, gated dormant below dT/T = ${dormancy.toExponential(0)} with sleep/wake energy booked in the ledger` : ''}.`,
+        ] : []),
         'The estimated damper pad on every string up to E6 (four quadrature points), continuous sustain, sostenuto (latching the dampers of held keys), and una corda (the hammer misses the last string of each course). Press silently lifts a key\'s dampers without a hammer strike.',
         'Pressure from the time-domain Rayleigh integral at a microphone 1 m above the board, at a fixed 10 Pa full scale. No samples, no normalisation, no EQ, no reverb.',
       ], 'in'),
       column('Reduced or absent', [
         'One mechanical step per sample at 48 kHz; the offline reference uses four (on A3 that is 0.1 dB of the energy above 2 kHz).',
         !board
-          ? `32 to 128 board coordinates where the offline render keeps 128: the live piano part of Strandbar sits ${BOARD_ERROR_DB[32]} dB from the studio render in octave balance on 32 coordinates, ${BOARD_ERROR_DB[96]} dB on 96 and ${BOARD_ERROR_DB[128]} dB on 128.`
+          ? `${KEYBOARD_BOARDS.full} board coordinates (Light: ${KEYBOARD_BOARDS.light}) where the offline render keeps 128: the live piano part of Strandbar sits ${BOARD_ERROR_DB[KEYBOARD_BOARDS.full]} dB from the studio render in octave balance on ${KEYBOARD_BOARDS.full} coordinates, ${BOARD_ERROR_DB[KEYBOARD_BOARDS.light]} dB on ${KEYBOARD_BOARDS.light} and ${BOARD_ERROR_DB[128]} dB on 128.`
           : board >= 128
           ? `${board} board coordinates, as many as the offline render: the live piano part of Strandbar on this board is ${BOARD_ERROR_DB[128]} dB from the studio render in octave balance.`
           : `${board} board coordinates instead of the offline render's 128: the live piano part of Strandbar on this board is ${BOARD_ERROR_DB[board] ?? '—'} dB from the studio render in octave balance (128 coordinates: ${BOARD_ERROR_DB[128]} dB).`,
         !info ? 'Strings of silent keys: how much of them moves is stated here once the engine has started.' : bank > 0
           ? `Strings of silent keys, in part: above ${bank} Hz they stay rigid, each partial feels its damper alone (a pad also couples the partials of its string), and they trade work with the board in one explicit step per sample, whose numerical work the ledger shows. Against the same partials attached as full strings an A3 strike differs by −48 dB with the dampers down and −54 dB under the pedal. With them an A3 mf strike decays early at −14.9 dB/s (offline −14.8, on the same board) and has 0.6 dB more energy above 2 kHz than offline; held as rigid chords it decayed at −7.1 dB/s with 2.4 dB less. Higher notes lean on the silent partials above the band: C6 has 1.8 dB less energy above 2 kHz, and decays early 1.4 dB/s more slowly, than with every silent partial to 2.4 kHz moving (a 1200 Hz band leaves 1.0 dB and matches the decay, for about a fifth more computation). A key you hold down silently (Press silently) joins with all its partials.`
           : 'Strings of silent keys stay on the bridge as rigid chords: their mass and tension load it, but they do not move. Offline, on the same board, they move: their partials near the struck note\'s partials take about 13 % of an A3 mf strike into their dampers, and above each of their partials that partial\'s share of their mass no longer loads the bridge. So the live A3 decays more slowly early on (−7.1 against −14.8 dB/s) and has 2.4 dB less energy above 2 kHz. A key you hold down silently (Press silently) is not reduced: its strings join from rest and ring along with what you play.',
-        `A polyphony budget of ${info ? info.maxDynamicModes.toLocaleString('en-US') : '2,400'} string modes and ${info ? info.maxSoundingKeys : 24} keys. Beyond it the quietest key is returned to rest early; this is counted ("Forced out") and its energy appears as retired in the ledger. A load governor may lower the budget for new keys on a slow device, and says so.`,
+        `As many notes at once as the device can compute, at most ${info ? info.maxSoundingKeys : 24}${this.client?.limit ? `: here about ${this.client.limit.notes}` : ', measured when you press Start'}. When another key is struck the quietest note ends early; this is counted ("Ended early") and its energy appears as retired in the ledger. A note is never computed with less detail to make room: it keeps all its string modes from the strike to its end.`,
+        wavesOn
+          ? `Longitudinal string waves cover the ${wavesKeys} plain-steel keys (MIDI 41–108) only; the ${linearKeys} wound bass keys (MIDI 21–40) remain linear until wound axial rigidity EA is measured. Measured V8 cost on the sustained comping probe is +42 to +46 µs/step (1.85–2.63× linear across 128–32 board coordinates, with the dT/T = 10⁻⁶ dormancy gate), exceeding the +27.6 µs/step cost of stepping from 32 to 128 board coordinates.`
+          : 'Strings stay linear by default; opt-in longitudinal string waves cover the 68 plain-steel keys (MIDI 41–108, 10 kHz axial band, dT/T = 10⁻⁶ dormancy gate) while the 20 wound bass keys (MIDI 21–40) stay linear until wound axial rigidity EA is measured. Measured V8 cost is +42 to +46 µs/step on the sustained comping probe (1.85–2.63× linear across 128–32 board coordinates), exceeding the +27.6 µs/step cost of stepping from 32 to 128 board coordinates.',
         'No key or action beyond the shank, no room, lid or case, no air loading of the board. Una corda shifts no felt: the hammer meets the same felt card on fewer strings.',
       ], 'out'),
     );
     body.append(lists);
     body.append(el('h4', undefined, 'Checked against the offline reference'));
-    body.append(el('p', undefined, 'The comparisons below concern specific isolated-key kernels and labelled offline renders. They are not a real-instrument fidelity score for the device-dependent live engine loaded in this tab. Its soundboard reduction, silent-string bank and rendering budget also affect the result.'));
+    body.append(el('p', undefined, 'The comparisons below concern specific isolated-key kernels and labelled offline renders. They are not a real-instrument fidelity score for the live engine loaded in this tab. Its soundboard reduction and silent-string bank also affect the result.'));
     body.append(el('p', undefined, 'With nothing but one key on the bridge, the live kernel and the reference engine (the same source files) agree on bridge velocity to within 4 × 10⁻¹² relative over one second, for eight keys at three hammer speeds, with the default published string, felt and hammer laws; their energy books agree to about ten digits. That configuration reproduces the native build sample for sample on an isolated C6; on A3 one sample in 144,000 differs, by one float32 step (7.5 × 10⁻⁹ of full scale). Against the full offline render, the first 15 partials of A3 mf sit within 3 cents on every board and the fitted inharmonicity is 2.41–2.44 × 10⁻⁴ (offline 2.41 × 10⁻⁴). Against the offline render with the live physics on the 128-coordinate board (no air loading, no string waves) they sit within 0.4 cents on 64 and 128 coordinates and within 2.5 on the others.'));
     const chips = (title: string, cls: string, items: string[]): HTMLElement => {
       const row = el('div', 'lp-chiprow');
@@ -521,8 +558,8 @@ export class LivePianoSection {
     };
     body.append(
       chips('Published', 'pub', ['RT-0425 string scale, 84 keys', 'RT-0425 hammer mass, exponent, stiffness, dissipation', ...(materials ? [] : ['RT-0425 string losses']), 'RT-0425 bridge coupling points', 'Model D dimensions', 'Model D board drawing (Boutillon et al.)', 'Hammer shank geometry (Chabassier & Durufle)']),
-      chips('Estimated', 'est', ['4 end keys of the scale', 'Unison detune 0.8 cents', 'Damper pads, 0.4 N s/m', 'Board damping 1.5 %', 'Rib and bridge widths']),
-      chips('Not modelled live', 'not', [...(!info ? [] : bank > 0 ? [`Silent strings above ${bank} Hz`] : ['Silent-string resonance', 'Silent-string damper loss']), ...(!board ? ['Board beyond what the device affords'] : board < 128 ? [`Board above ${board} coordinates`] : []), 'Action beyond the shank', 'Room, lid, case']),
+      chips('Estimated', 'est', ['4 end keys of the scale', 'Unison detune 0.8 cents', 'Damper pads, 0.4 N s/m', ...(!supplied ? ['Board damping 1.5 %'] : []), 'Rib and bridge widths']),
+      chips('Not modelled live', 'not', [...(!info ? [] : bank > 0 ? [`Silent strings above ${bank} Hz`] : ['Silent-string resonance', 'Silent-string damper loss']), ...(wavesOn ? ['Wound-string longitudinal waves (MIDI 21–40)'] : ['Wound-string longitudinal waves (MIDI 21–40)', 'Plain-steel longitudinal waves (opt-in)']), ...(!board ? [`Board above ${KEYBOARD_BOARDS.full} coordinates`] : board < 128 ? [`Board above ${board} coordinates`] : []), 'Action beyond the shank', 'Room, lid, case']),
     );
     if (info) {
       const prov = el('p', 'small muted');
@@ -544,6 +581,7 @@ export class LivePianoSection {
   private wire(): void {
     q<HTMLButtonElement>(this.root, '.lp-start').addEventListener('click', () => void this.start());
     q<HTMLInputElement>(this.root, '.lp-material-enabled').addEventListener('change', () => this.syncMaterialControls());
+    q<HTMLInputElement>(this.root, '.lp-board-file').addEventListener('change', () => this.syncMaterialControls());
     q<HTMLInputElement>(this.root, '.lp-material-packs').addEventListener('change', (event) => {
       const files = Array.from((event.target as HTMLInputElement).files ?? []);
       q<HTMLElement>(this.root, '.lp-material-index').textContent = files.length
@@ -693,8 +731,14 @@ export class LivePianoSection {
   // ------------------------------------------------------------------ start
   private syncMaterialControls(): void {
     const enabled = q<HTMLInputElement>(this.root, '.lp-material-enabled');
+    const boardInput = q<HTMLInputElement>(this.root, '.lp-board-file');
+    const waves = q<HTMLInputElement>(this.root, '.lp-waves-enabled');
     enabled.disabled = this.starting || this.client !== null;
+    boardInput.disabled = enabled.disabled;
     q<HTMLFieldSetElement>(this.root, '.lp-material-fields').disabled = enabled.disabled || !enabled.checked;
+    const customOverride = enabled.checked || Boolean(boardInput.files?.length);
+    if (customOverride) waves.checked = false;
+    waves.disabled = enabled.disabled || customOverride;
   }
 
   private async readStringMaterials(): Promise<PianoStringMaterials | undefined> {
@@ -733,6 +777,7 @@ export class LivePianoSection {
   private async start(): Promise<void> {
     if (this.starting || this.client || this.disposed) return;
     this.starting = true;
+    const detail = this.detail.value;
     const button = q<HTMLButtonElement>(this.root, '.lp-start');
     const status = q<HTMLElement>(this.root, '.lp-note-status');
     button.disabled = true;
@@ -740,13 +785,17 @@ export class LivePianoSection {
     status.textContent = 'Starting the audio clock…';
     try {
       const ctx = await resumeContext();
-      const stringMaterials = await this.readStringMaterials();
+      const file = q<HTMLInputElement>(this.root, '.lp-board-file').files?.[0];
+      if (file && (!file.size || file.size > 64 * 1024 * 1024)) {
+        throw new RangeError('Choose a nonempty soundboard file of at most 64 MiB.');
+      }
+      const [boardBytes, stringMaterials] = await Promise.all([file?.arrayBuffer(), this.readStringMaterials()]);
       if (this.disposed) return;
-      status.textContent = 'Loading the engine, assembling 88 keys and timing the soundboards this device can afford…';
-      // the largest soundboard this device computes 1.4x faster than real time (public/live/piano/boards.js);
-      // the load governor lowers the string-mode budget if playing gets heavier than the probe
-      const client = await LivePianoClient.create(ctx, { boardCoordinates: 'auto',
-        ...(stringMaterials ? { stringMaterials } : {}) });
+      status.textContent = `Loading the ${boardBytes ? 'selected soundboard' : 'engine'}, assembling 88 keys and measuring how many notes this device holds…`;
+      const plainSteelWaves = !boardBytes && !stringMaterials && q<HTMLInputElement>(this.root, '.lp-waves-enabled').checked;
+      const client = await LivePianoClient.create(ctx, { ...(boardBytes ? { boardBytes } : { boardCoordinates: KEYBOARD_BOARDS[detail] }),
+        ...(stringMaterials ? { stringMaterials } : {}),
+        ...(plainSteelWaves ? { plainSteelWaves: true } : {}) });
       if (this.disposed) {
         client.dispose();
         return;
@@ -764,8 +813,11 @@ export class LivePianoSection {
       // A fresh engine has no key held: a sostenuto left down could catch nothing.
       this.localPedals.sostenuto = false;
       this.syncPedals(true);
-      this.announce(`Live piano ready in ${Math.round(client.initMs)} milliseconds. Play the keys, or use the computer keyboard.`);
+      const few = client.limit !== undefined && (client.limit.short || client.limit.notes < 4);
+      this.announce(`Live piano ready in ${Math.round(client.initMs)} milliseconds. ${few ? this.holds(client) : 'Play the keys, or use the computer keyboard.'}`, few);
       this.kick();
+      // A browser that already allows MIDI needs no second click: the keyboard plays now.
+      void this.midiInput.connectIfAllowed();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       status.textContent = `The engine did not start: ${message}`;
@@ -775,6 +827,34 @@ export class LivePianoSection {
       this.starting = false;
       this.syncMaterialControls();
     }
+    if (detail !== this.detail.value) this.redetail(); // chosen while the engine was loading
+  }
+
+  /** The visitor chose another detail: a playing piano is built again on that board and starts at rest. */
+  private redetail(): void {
+    if (!this.client || this.starting || this.disposed) return;
+    if (q<HTMLInputElement>(this.root, '.lp-board-file').files?.length) {
+      this.announce('Your soundboard file sets the detail of this piano.', true);
+      return;
+    }
+    this.silence();
+    this.client.dispose();
+    this.client = null;
+    this.queue.length = 0;
+    this.lastStats = null;
+    this.root.classList.remove('lp-running');
+    for (const b of this.root.querySelectorAll<HTMLButtonElement>('.lp-demo')) b.disabled = true;
+    q<HTMLElement>(this.root, '.lp-note').hidden = false;
+    void this.start();
+  }
+
+  /** What this device can play at once, in words. */
+  private holds(client: LivePianoClient): string {
+    const limit = client.limit;
+    if (!limit) return '';
+    const light = this.detail.value === 'full' ? ' Light leaves room for more.' : '';
+    return limit.short ? `This device is too slow for two notes at this detail, so the sound may drop out.${light}`
+      : `This device holds about ${limit.notes} notes at this detail.${light}`;
   }
 
   private nudgeStart(): void {
@@ -824,7 +904,7 @@ export class LivePianoSection {
     this.keyEls.get(midi)?.classList.add('on');
   }
 
-  release(midi: number, source: 'pointer' | 'kbd' | 'midi' | 'demo'): void {
+  release(midi: number, source: 'pointer' | 'kbd' | 'midi' | 'demo', velocity = 0): void {
     const count = this.down.get(midi) ?? 0;
     if (count <= 0) return;
     if (source === 'demo') this.demoKeys.delete(midi);
@@ -833,7 +913,7 @@ export class LivePianoSection {
       return;
     }
     this.down.delete(midi);
-    this.client?.noteOff(midi);
+    this.client?.noteOff(midi, velocity);
     this.keyEls.get(midi)?.classList.remove('on');
   }
 
@@ -1093,15 +1173,14 @@ export class LivePianoSection {
     set('peak', `${stats.peakPa.toFixed(2)}<small>Pa</small>`);
     set('clipped', String(stats.clippedSamples));
     set('forced', String(stats.forcedRetirements));
-    set('quality', `${stats.quality.maxDynamicModes.toLocaleString('en-US')}<small>modes</small> ${stats.quality.courseModeBudget}<small>per key</small>`);
+    const holds = this.client?.limit;
+    set('quality', `${holds ? `about ${holds.notes}<small>notes</small> ` : ''}${stats.quality.maxDynamicModes.toLocaleString('en-US')}<small>modes</small>`);
     if ((stats.stretchOutOfDomain ?? 0) > 0 && (previous?.stretchOutOfDomain ?? 0) === 0) {
       this.announce('String motion exceeded the supplied slope/strain bounds or lost positive tension. Playback has included motion outside the selected extension model\'s valid range.', true);
     } else if (previous) {
       const now = performance.now();
-      if (stats.governorSteps > previous.governorSteps) {
-        this.announce(`Rendering ran close to real time on this device, so newly struck keys now get at most ${stats.quality.courseModeBudget} string modes (${stats.quality.maxDynamicModes} in total).`, true);
-      } else if (stats.forcedRetirements > previous.forcedRetirements && now - this.lastAnnounce > 4000) {
-        this.announce(`The mode budget was full, so the quietest sounding key was returned to rest (${stats.forcedRetirements} so far). Its remaining energy is booked as retired.`, true);
+      if (stats.forcedRetirements > previous.forcedRetirements && now - this.lastAnnounce > 4000) {
+        this.announce(`${this.client ? `${this.holds(this.client)} ` : ''}The quietest one ended early (${stats.forcedRetirements} so far); its remaining energy is booked as retired.`, true);
       } else if (stats.contactFailures > previous.contactFailures) {
         this.announce('A strike could not be resolved at this clock and was withdrawn; its energy is booked in the ledger.', true);
       }
@@ -1181,8 +1260,9 @@ export class LivePianoSection {
     set('dissipated', millijoules(l.dissipatedJ));
     set('retired', millijoules(l.retiredJ));
     set('residual', scientific(l.residualJ));
+    const wavesSelected = Boolean(this.client?.info.stringStretchingSelected);
     set('breakdown', `of which strings ${millijoules(l.stringLossJ)} · board ${millijoules(l.boardLossJ)} · dampers ${millijoules(l.damperLossJ)} · felt and shank ${millijoules(l.hammerLossJ)} · hammer caught ${millijoules(l.catchLossJ)}`
-      + (l.couplingJ !== 0 ? ` · the silent strings' explicit exchange added ${scientific(l.couplingJ)} (numerical)` : ''));
+      + (l.couplingJ !== 0 ? ` · ${wavesSelected ? 'silent-string and string-wave' : 'the silent strings\''} explicit exchange added ${scientific(l.couplingJ)} (numerical)` : ''));
     set('balance', l.couplingJ !== 0 ? 'supplied + numerical exchange − stored − dissipated − retired' : 'supplied − stored − dissipated − retired');
   }
 

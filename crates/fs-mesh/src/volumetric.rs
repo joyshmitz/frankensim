@@ -20,6 +20,8 @@ use fs_rep_mesh::{Soup, winding_exact};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{self, Write as _};
 
+mod curved;
+
 /// Retain quoted, escaped path diagnostics, including non-Unicode paths.
 struct PlcDumpPath<'a>(&'a std::ffi::OsString);
 
@@ -481,6 +483,8 @@ pub struct FlatTetRepair {
     pub unrepaired: u32,
     /// Repair rounds run.
     pub rounds: u32,
+    /// Steiner perturbation rounds accepted after flip/drop repair (CONTRACT item 23).
+    pub perturbation_rounds: u32,
 }
 
 impl FlatTetRepair {
@@ -602,15 +606,35 @@ impl UnverifiedPlc {
         let unique_facets: Vec<[u32; 3]> = unique_faces.into_iter().collect();
         let mut segs = BTreeSet::new();
         for f in &unique_facets {
-            segs.insert(sorted2(f[0], f[1]));
-            segs.insert(sorted2(f[1], f[2]));
-            segs.insert(sorted2(f[2], f[0]));
+            for (u, v) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
+                let seg = if self.vertices.len() <= 32 {
+                    if (crate::delaunay::coord_key(self.vertices[u as usize]), u)
+                        <= (crate::delaunay::coord_key(self.vertices[v as usize]), v)
+                    {
+                        [u, v]
+                    } else {
+                        [v, u]
+                    }
+                } else {
+                    sorted2(u, v)
+                };
+                segs.insert(seg);
+            }
+        }
+        let mut unique_segments: Vec<[u32; 2]> = segs.into_iter().collect();
+        if self.vertices.len() <= 32 {
+            unique_segments.sort_by_key(|&s| {
+                (
+                    s.map(|v| crate::delaunay::coord_key(self.vertices[v as usize])),
+                    s,
+                )
+            });
         }
         Ok(AdmittedPlc {
             vertices: self.vertices,
             regions: self.regions,
             unique_facets,
-            unique_segments: segs.into_iter().collect(),
+            unique_segments,
             policy,
         })
     }
@@ -659,13 +683,41 @@ impl AdmittedPlc {
         let mut tetra = delaunay(&points, cx)?;
         let (seg_stats, _) =
             recover_segments(&mut tetra, &self.unique_segments, self.policy.recovery, cx)?;
-        let facet_loops: Vec<Vec<u32>> = self
-            .unique_facets
-            .iter()
-            .map(|f| vec![f[0], f[1], f[2]])
-            .collect();
-        let (facet_stats, correspondence) =
-            recover_facets(&mut tetra, &facet_loops, self.policy.recovery, cx)?;
+        let (facet_stats, correspondence) = if self.vertices.len() <= 32 {
+            let mut order: Vec<(usize, [u32; 3])> = self
+                .unique_facets
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(idx, mut f)| {
+                    f.sort_by_key(|&v| (crate::delaunay::coord_key(self.vertices[v as usize]), v));
+                    (idx, f)
+                })
+                .collect();
+            order.sort_by_key(|&(idx, f)| {
+                (
+                    f.map(|v| crate::delaunay::coord_key(self.vertices[v as usize])),
+                    f,
+                    idx,
+                )
+            });
+            let facet_loops: Vec<Vec<u32>> =
+                order.iter().map(|&(_, f)| vec![f[0], f[1], f[2]]).collect();
+            let (stats, mut corr) =
+                recover_facets(&mut tetra, &facet_loops, self.policy.recovery, cx)?;
+            for (_, fid) in &mut corr.rows {
+                *fid = u32::try_from(order[*fid as usize].0).expect("facet index fits u32");
+            }
+            corr.rows.sort_by_key(|&(face, fid)| (fid, face));
+            (stats, corr)
+        } else {
+            let facet_loops: Vec<Vec<u32>> = self
+                .unique_facets
+                .iter()
+                .map(|f| vec![f[0], f[1], f[2]])
+                .collect();
+            recover_facets(&mut tetra, &facet_loops, self.policy.recovery, cx)?
+        };
         // Audit FIRST: a kernel defect (a swallowed vertex, a non-Delaunay
         // cavity) shows up as unrecoverable constraints, and the constraint
         // count would mislabel it as a recovery budget problem.
@@ -977,12 +1029,17 @@ impl ConstraintRecoveredPlc {
         }
         let mut kept: Vec<(RegionId, [u32; 4])> = assigned
             .iter()
-            .map(|(&t, &region)| (region, mesh.tets[t as usize]))
+            .map(|(&t, &region)| {
+                (
+                    region,
+                    canonical_positive_tet(&mesh.points, mesh.tets[t as usize]),
+                )
+            })
             .collect();
         kept.sort_unstable_by_key(|(region, tet)| {
             let mut s = *tet;
             s.sort_unstable();
-            (*region, s)
+            (*region, tet_coord_keys(&mesh.points, *tet), s)
         });
         if kept.len() > self.policy.max_tets {
             return Err(VolumetricError::Budget {
@@ -1140,8 +1197,11 @@ impl LabeledTetComplex {
         let classify = |positions: &[[f64; 3]], tet: [u32; 4]| {
             (is_flat(positions, tet), volume_flat(positions, tet))
         };
-        let mut flat_of: Vec<(bool, bool)> =
-            self.tets.iter().map(|tet| classify(&self.positions, *tet)).collect();
+        let mut flat_of: Vec<(bool, bool)> = self
+            .tets
+            .iter()
+            .map(|tet| classify(&self.positions, *tet))
+            .collect();
         let mut by_face: BTreeMap<[u32; 3], Vec<usize>> = BTreeMap::new();
         for (index, tet) in self.tets.iter().enumerate() {
             for face in tet_sorted_faces(*tet) {
@@ -1198,6 +1258,9 @@ impl LabeledTetComplex {
                 break;
             }
         }
+        if report.rounds > 1 {
+            self.canonicalize_tet_order();
+        }
         self.trace_remaining_flat_tets(largest, &is_flat, &volume);
         // Outcomes, not events: a census after the loop is what the receipt
         // discloses, so `unrepaired` is exactly what remains.
@@ -1211,6 +1274,22 @@ impl LabeledTetComplex {
         report.repaired = report.found.saturating_sub(report.unrepaired);
         self.flat_repair = report;
         report
+    }
+
+    fn canonicalize_tet_order(&mut self) {
+        let mut order: Vec<usize> = (0..self.tets.len()).collect();
+        order.sort_unstable_by_key(|&i| {
+            let tet = self.tets[i];
+            let mut s = tet;
+            s.sort_unstable();
+            (
+                self.region_of_tet[i],
+                tet_coord_keys(&self.positions, tet),
+                s,
+            )
+        });
+        self.tets = order.iter().map(|&i| self.tets[i]).collect();
+        self.region_of_tet = order.iter().map(|&i| self.region_of_tet[i]).collect();
     }
 
     fn update_flat_repair_cache(
@@ -1288,7 +1367,13 @@ impl LabeledTetComplex {
                 Some((!zero_volume, index))
             })
             .collect();
-        candidates.sort_unstable();
+        candidates.sort_unstable_by_key(|&(is_sliver, index)| {
+            (
+                is_sliver,
+                tet_coord_keys(&self.positions, self.tets[index]),
+                index,
+            )
+        });
         candidates
     }
 
@@ -1547,8 +1632,11 @@ impl LabeledTetComplex {
             .sum();
         let oriented = |tet: [u32; 4]| -> Option<[u32; 4]> {
             match tet_orient(&self.positions, tet) {
-                Sign::Positive => Some(tet),
-                Sign::Negative => Some([tet[0], tet[2], tet[1], tet[3]]),
+                Sign::Positive => Some(canonical_positive_tet(&self.positions, tet)),
+                Sign::Negative => Some(canonical_positive_tet(
+                    &self.positions,
+                    [tet[0], tet[2], tet[1], tet[3]],
+                )),
                 Sign::Zero => None,
             }
         };
@@ -1887,7 +1975,10 @@ impl LabeledTetComplex {
             .iter()
             .map(|r| {
                 let soup = &soups[&r.id];
-                (r.id, winding_exact(soup, Point3::new(r.seed[0], r.seed[1], r.seed[2])))
+                (
+                    r.id,
+                    winding_exact(soup, Point3::new(r.seed[0], r.seed[1], r.seed[2])),
+                )
             })
             .collect();
         let kinds: BTreeMap<RegionId, RegionKind> =
@@ -2025,6 +2116,307 @@ impl AuditedLabeledTetComplex {
     pub const fn witness(&self) -> &VolumeConservationWitness {
         &self.witness
     }
+
+    /// Lossless bit-exact binary encoding for content-addressed mesh reuse across runs.
+    #[must_use]
+    pub fn encode_bytes(&self) -> Vec<u8> {
+        const MAGIC: &[u8; 8] = b"FSAMV1\0\0";
+        fn put_u32(out: &mut Vec<u8>, v: u32) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn put_u64(out: &mut Vec<u8>, v: u64) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        fn put_f64(out: &mut Vec<u8>, v: f64) {
+            put_u64(out, v.to_bits());
+        }
+        fn put_str(out: &mut Vec<u8>, s: &str) {
+            put_u64(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut out = Vec::with_capacity(
+            64 + self.labeled.positions.len() * 24 + self.labeled.tets.len() * 20,
+        );
+        out.extend_from_slice(MAGIC);
+        put_u64(&mut out, self.labeled.positions.len() as u64);
+        for p in &self.labeled.positions {
+            put_f64(&mut out, p[0]);
+            put_f64(&mut out, p[1]);
+            put_f64(&mut out, p[2]);
+        }
+        put_u64(&mut out, self.labeled.tets.len() as u64);
+        for t in &self.labeled.tets {
+            for &idx in t {
+                put_u32(&mut out, idx);
+            }
+        }
+        put_u64(&mut out, self.labeled.region_of_tet.len() as u64);
+        for r in &self.labeled.region_of_tet {
+            put_u32(&mut out, r.0);
+        }
+        put_u64(&mut out, self.labeled.source_faces.len() as u64);
+        for (tri, owner) in &self.labeled.source_faces {
+            put_u32(&mut out, tri[0]);
+            put_u32(&mut out, tri[1]);
+            put_u32(&mut out, tri[2]);
+            put_u32(&mut out, *owner);
+        }
+        put_str(&mut out, &self.labeled.length_unit);
+
+        let r = &self.labeled.recovery;
+        put_u32(&mut out, r.refinement.rounds);
+        put_u32(&mut out, r.refinement.steiner_inserted);
+        put_u64(&mut out, r.refinement.recovery_steiner);
+        put_f64(&mut out, r.refinement.worst_before);
+        put_f64(&mut out, r.refinement.worst_after);
+        put_u32(&mut out, r.refinement.offenders_remaining);
+        put_u32(&mut out, r.refinement.skipped_outside);
+        put_u32(&mut out, r.refinement.protected_by_policy);
+        put_u32(&mut out, r.refinement.walls_split);
+        put_u32(&mut out, r.refinement.encroach_skipped);
+        put_str(&mut out, r.refinement.stop);
+        put_u32(&mut out, r.options.max_depth);
+        put_u32(&mut out, r.options.max_steiner);
+        put_u64(&mut out, r.segments.segments_in);
+        put_u64(&mut out, r.segments.recovered);
+        put_u64(&mut out, r.segments.unrecovered);
+        put_u64(&mut out, r.segments.steiner_inserted);
+        put_u32(&mut out, r.segments.max_depth_used);
+        put_u64(&mut out, r.segments.sub_edges);
+        put_u64(&mut out, r.facets.facets_in);
+        put_u64(&mut out, r.facets.recovered);
+        put_u64(&mut out, r.facets.unrecovered);
+        put_u64(&mut out, r.facets.steiner_inserted);
+        put_u32(&mut out, r.facets.rounds_used);
+        put_u64(&mut out, r.facets.sub_faces);
+
+        let f = &self.labeled.flat_repair;
+        put_u32(&mut out, f.found);
+        put_u32(&mut out, f.repaired);
+        put_u32(&mut out, f.unrepaired);
+        put_u32(&mut out, f.rounds);
+        put_u32(&mut out, f.perturbation_rounds);
+
+        let w = &self.witness;
+        out.push(match w.method {
+            VolumeMethod::ExactDyadic => 0,
+            VolumeMethod::MeasuredF64 => 1,
+        });
+        put_str(&mut out, &w.length_unit);
+        put_str(&mut out, &w.cubic_unit);
+        for list in [
+            &w.per_region_producer,
+            &w.per_region_auditor,
+            &w.per_region_surface,
+        ] {
+            put_u64(&mut out, list.len() as u64);
+            for (rid, vol) in list {
+                put_u32(&mut out, rid.0);
+                put_f64(&mut out, *vol);
+            }
+        }
+        put_f64(&mut out, w.excluded_cavity);
+        put_f64(&mut out, w.excluded_exterior);
+        out
+    }
+
+    /// Decode a binary payload emitted by [`Self::encode_bytes`].
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the magic header, lengths, enum tags,
+    /// or UTF-8 fields are truncated or invalid.
+    pub fn decode_bytes(bytes: &[u8]) -> Result<Self, String> {
+        const MAGIC: &[u8; 8] = b"FSAMV1\0\0";
+        if bytes.len() < 8 || &bytes[..8] != MAGIC {
+            return Err("invalid audited mesh binary header".to_string());
+        }
+        let mut cursor = &bytes[8..];
+        fn take<'a>(c: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+            if c.len() < n {
+                return Err("truncated audited mesh payload".to_string());
+            }
+            let (head, tail) = c.split_at(n);
+            *c = tail;
+            Ok(head)
+        }
+        let get_u32 = |c: &mut &[u8]| -> Result<u32, String> {
+            let b = take(c, 4)?;
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let get_u64 = |c: &mut &[u8]| -> Result<u64, String> {
+            let b = take(c, 8)?;
+            Ok(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        };
+        let get_f64 = |c: &mut &[u8]| -> Result<f64, String> { Ok(f64::from_bits(get_u64(c)?)) };
+        let get_len = |c: &mut &[u8], cap: usize| -> Result<usize, String> {
+            let n = usize::try_from(get_u64(c)?).map_err(|_| "length overflow".to_string())?;
+            if n > cap {
+                return Err(format!("decoded length {n} exceeds cap {cap}"));
+            }
+            Ok(n)
+        };
+        let get_str = |c: &mut &[u8]| -> Result<String, String> {
+            let n = get_len(c, 4096)?;
+            let b = take(c, n)?;
+            std::str::from_utf8(b)
+                .map(str::to_string)
+                .map_err(|_| "invalid UTF-8 in audited mesh payload".to_string())
+        };
+
+        let n_pos = get_len(&mut cursor, 4_000_000)?;
+        let mut positions = Vec::with_capacity(n_pos);
+        for _ in 0..n_pos {
+            positions.push([
+                get_f64(&mut cursor)?,
+                get_f64(&mut cursor)?,
+                get_f64(&mut cursor)?,
+            ]);
+        }
+        let n_tets = get_len(&mut cursor, 8_000_000)?;
+        let mut tets = Vec::with_capacity(n_tets);
+        for _ in 0..n_tets {
+            tets.push([
+                get_u32(&mut cursor)?,
+                get_u32(&mut cursor)?,
+                get_u32(&mut cursor)?,
+                get_u32(&mut cursor)?,
+            ]);
+        }
+        let n_reg = get_len(&mut cursor, 8_000_000)?;
+        if n_reg != n_tets {
+            return Err("region_of_tet length mismatch".to_string());
+        }
+        let mut region_of_tet = Vec::with_capacity(n_reg);
+        for _ in 0..n_reg {
+            region_of_tet.push(RegionId(get_u32(&mut cursor)?));
+        }
+        let n_faces = get_len(&mut cursor, 8_000_000)?;
+        let mut source_faces = Vec::with_capacity(n_faces);
+        for _ in 0..n_faces {
+            let tri = [
+                get_u32(&mut cursor)?,
+                get_u32(&mut cursor)?,
+                get_u32(&mut cursor)?,
+            ];
+            let owner = get_u32(&mut cursor)?;
+            source_faces.push((tri, owner));
+        }
+        let length_unit = get_str(&mut cursor)?;
+
+        let rounds = get_u32(&mut cursor)?;
+        let steiner_inserted = get_u32(&mut cursor)?;
+        let recovery_steiner = get_u64(&mut cursor)?;
+        let worst_before = get_f64(&mut cursor)?;
+        let worst_after = get_f64(&mut cursor)?;
+        let offenders_remaining = get_u32(&mut cursor)?;
+        let skipped_outside = get_u32(&mut cursor)?;
+        let protected_by_policy = get_u32(&mut cursor)?;
+        let walls_split = get_u32(&mut cursor)?;
+        let encroach_skipped = get_u32(&mut cursor)?;
+        let stop_raw = get_str(&mut cursor)?;
+        let stop: &'static str = match stop_raw.as_str() {
+            "off" => "off",
+            "converged" => "converged",
+            "round-cap" => "round-cap",
+            "steiner-budget" => "steiner-budget",
+            "tet-cap" => "tet-cap",
+            "no-progress" => "no-progress",
+            other => return Err(format!("unknown refinement stop label `{other}`")),
+        };
+        let options = RecoveryOptions {
+            max_depth: get_u32(&mut cursor)?,
+            max_steiner: get_u32(&mut cursor)?,
+        };
+        let segments = RecoveryStats {
+            segments_in: get_u64(&mut cursor)?,
+            recovered: get_u64(&mut cursor)?,
+            unrecovered: get_u64(&mut cursor)?,
+            steiner_inserted: get_u64(&mut cursor)?,
+            max_depth_used: get_u32(&mut cursor)?,
+            sub_edges: get_u64(&mut cursor)?,
+        };
+        let facets = FacetRecoveryStats {
+            facets_in: get_u64(&mut cursor)?,
+            recovered: get_u64(&mut cursor)?,
+            unrecovered: get_u64(&mut cursor)?,
+            steiner_inserted: get_u64(&mut cursor)?,
+            rounds_used: get_u32(&mut cursor)?,
+            sub_faces: get_u64(&mut cursor)?,
+        };
+        let recovery = RecoveryEvidence {
+            refinement: RefinementEvidence {
+                rounds,
+                steiner_inserted,
+                recovery_steiner,
+                worst_before,
+                worst_after,
+                offenders_remaining,
+                skipped_outside,
+                protected_by_policy,
+                walls_split,
+                encroach_skipped,
+                stop,
+            },
+            options,
+            segments,
+            facets,
+        };
+        let flat_repair = FlatTetRepair {
+            found: get_u32(&mut cursor)?,
+            repaired: get_u32(&mut cursor)?,
+            unrepaired: get_u32(&mut cursor)?,
+            rounds: get_u32(&mut cursor)?,
+            perturbation_rounds: get_u32(&mut cursor)?,
+        };
+
+        let method_tag = take(&mut cursor, 1)?[0];
+        let method = match method_tag {
+            0 => VolumeMethod::ExactDyadic,
+            1 => VolumeMethod::MeasuredF64,
+            other => return Err(format!("invalid VolumeMethod tag {other}")),
+        };
+        let w_length_unit = get_str(&mut cursor)?;
+        let w_cubic_unit = get_str(&mut cursor)?;
+        let read_vols = |c: &mut &[u8]| -> Result<Vec<(RegionId, f64)>, String> {
+            let n = get_len(c, 65_536)?;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push((RegionId(get_u32(c)?), get_f64(c)?));
+            }
+            Ok(v)
+        };
+        let per_region_producer = read_vols(&mut cursor)?;
+        let per_region_auditor = read_vols(&mut cursor)?;
+        let per_region_surface = read_vols(&mut cursor)?;
+        let excluded_cavity = get_f64(&mut cursor)?;
+        let excluded_exterior = get_f64(&mut cursor)?;
+        if !cursor.is_empty() {
+            return Err("trailing bytes in audited mesh payload".to_string());
+        }
+        Ok(Self {
+            labeled: LabeledTetComplex {
+                positions,
+                tets,
+                region_of_tet,
+                source_faces,
+                length_unit,
+                recovery,
+                flat_repair,
+            },
+            witness: VolumeConservationWitness {
+                method,
+                length_unit: w_length_unit,
+                cubic_unit: w_cubic_unit,
+                per_region_producer,
+                per_region_auditor,
+                per_region_surface,
+                excluded_cavity,
+                excluded_exterior,
+            },
+        })
+    }
 }
 
 /// One-shot type-state pipeline.
@@ -2118,6 +2510,7 @@ pub fn volumetricize(
             );
         }
         if candidate.flat_repair.unrepaired < labeled.flat_repair.unrepaired {
+            candidate.flat_repair.perturbation_rounds = round;
             labeled = candidate;
             (cavity_vol, exterior_vol) = volumes;
         } else {
@@ -2414,7 +2807,7 @@ fn tile_surface_gaps(
         let Some(facet) = unique_facets.get(*parent as usize) else {
             continue;
         };
-        if !mine.contains(facet) {
+        if !mine.contains(&sorted3(*facet)) {
             continue;
         }
         for (x, y) in [(face[0], face[1]), (face[1], face[2]), (face[0], face[2])] {
@@ -2430,6 +2823,43 @@ fn tile_surface_gaps(
 fn sorted3(mut f: [u32; 3]) -> [u32; 3] {
     f.sort_unstable();
     f
+}
+
+fn tet_coord_keys(positions: &[[f64; 3]], tet: [u32; 4]) -> [[u64; 3]; 4] {
+    let mut keys = tet.map(|v| crate::delaunay::coord_key(positions[v as usize]));
+    keys.sort_unstable();
+    keys
+}
+
+/// Unique even permutation of `tet` that places the vertex with minimum
+/// `(coord_key, v)` in slot 0 and the minimum of the remaining three in slot 1
+/// via a cyclic shift of `(1, 2, 3)`. Preserves `orient3d` sign.
+fn canonical_positive_tet(positions: &[[f64; 3]], tet: [u32; 4]) -> [u32; 4] {
+    let key = |v: u32| (crate::delaunay::coord_key(positions[v as usize]), v);
+    let [a, b, c, d] = tet;
+    let mut min_slot = 0usize;
+    let mut min_key = key(a);
+    for (idx, v) in [(1usize, b), (2, c), (3, d)] {
+        let kv = key(v);
+        if kv < min_key {
+            min_key = kv;
+            min_slot = idx;
+        }
+    }
+    let [v0, r0, r1, r2] = match min_slot {
+        0 => [a, b, c, d],
+        1 => [b, a, d, c],
+        2 => [c, d, a, b],
+        _ => [d, c, b, a],
+    };
+    let (k0, k1, k2) = (key(r0), key(r1), key(r2));
+    if k0 <= k1 && k0 <= k2 {
+        [v0, r0, r1, r2]
+    } else if k1 <= k0 && k1 <= k2 {
+        [v0, r1, r2, r0]
+    } else {
+        [v0, r2, r0, r1]
+    }
 }
 
 fn live_real_tets(mesh: &crate::delaunay::Mesh) -> Vec<u32> {

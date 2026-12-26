@@ -1,0 +1,149 @@
+"""G0/G3. What the declared trumpeter asks of the body, over the whole piece."""
+from pathlib import Path
+import unittest
+
+import numpy as np
+from scipy.signal import butter, sosfiltfilt
+
+import trumpet_player as player
+
+LIST = Path(__file__).parents[3] / "data/instruments/phrases/trumpet-voluntary.tsv"
+SECONDS = 80.6
+
+
+class Orders(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.notes = player.read(LIST)
+        cls.timed = player.timed(cls.notes)
+        cls.t, cls.courses, cls.strokes = player.play(cls.notes, SECONDS)
+        cls.rows = player.rows(cls.courses, cls.strokes)
+
+    def at(self, seconds, column):
+        return np.interp(seconds, self.t, self.courses[:, column])
+
+    def test_rows_cover_the_piece_and_order_fingers_when_the_body_steps(self):
+        frames = self.rows[:, 0]
+        self.assertEqual(frames.sum(), round(SECONDS * 48_000))
+        self.assertTrue((frames >= 1).all() and (frames <= player.FRAMES).all())
+        self.assertTrue(np.isfinite(self.rows).all())
+        begins = np.r_[0, np.cumsum(frames)[:-1]]
+        moved = np.flatnonzero((np.diff(self.rows[:, 9:], axis=0) != 0).any(1)) + 1
+        self.assertGreater(len(moved), 100)
+        self.assertTrue((begins[moved] % player.STRIDE == 0).all())
+        # A row that is cut in two for a stroke leaves the other orders where they were.
+        ends = np.cumsum(frames) / 48
+        for column in (1, 2, 6, 8):
+            whole = np.interp(ends, 1000 * self.t, self.courses[:, column - 1])
+            self.assertLess(np.abs(whole - self.rows[:, column]).max(), 1e-9 + 1e-9 * np.abs(whole).max())
+
+    def test_each_note_finds_its_fingers_down_and_its_tongue_lowered(self):
+        wanted = {1: [], 2: [], 3: []}
+        for at, piston, press in self.strokes:
+            wanted[piston].append((at + player.LAG["brass"][0 if press else 1], press))
+        for n in self.timed:
+            middle = (n["on"] + n["stop"]) / 2
+            down = "".join(str(v) for v in (1, 2, 3) if [p for a, p in wanted[v] if a <= middle][-1:] == [True])
+            self.assertEqual(down, player.CHART[n["name"]][0], n["on"])
+            self.assertLess(self.at(n["on"] + 0.020, 1), 0.02, n["on"])
+            self.assertGreater(self.at(n["on"], 0), 1500, n["on"])
+
+    def test_heavier_pistons_are_sent_off_earlier_and_nothing_else_changes(self):
+        _, courses, strokes = player.play(self.notes, SECONDS, "gold")
+        np.testing.assert_array_equal(courses, self.courses)
+        self.assertEqual([s[1:] for s in strokes], [s[1:] for s in self.strokes])
+        for (gold, _, press), (brass, _, _) in zip(strokes, self.strokes):
+            slow, quick = (player.LAG[metal][0 if press else 1] for metal in ("gold", "brass"))
+            self.assertGreater(slow, quick)
+            self.assertAlmostEqual(gold + slow, brass + quick, places=12)
+
+    def test_no_breath_is_drawn_while_a_note_sounds(self):
+        drawing = self.courses[:, 0] < 0
+        self.assertGreater(drawing.sum(), 1000)
+        for n in self.timed:
+            self.assertFalse(drawing[(self.t >= n["on"] - 0.09) & (self.t <= n["stop"] + 0.02)].any(), n["on"])
+        nose = self.courses[:, 2] > 0
+        self.assertTrue(nose.any())
+        self.assertTrue((self.courses[nose, 0] <= 0).all(), "nobody blows a trumpet with the nose open")
+
+    def test_the_tongue_is_shut_between_tongued_notes(self):
+        for n, m in zip(self.timed, self.timed[1:]):
+            if m["tongued"]:
+                between = (self.t >= n["stop"] - 0.02) & (self.t <= m["release"])
+                self.assertGreater(self.courses[between, 1].max(), 0.98, m["on"])
+
+    def test_the_tongue_is_asked_to_move_as_fast_as_players_tongues_do(self):
+        # The gap over it is 5.5 mm when it is down. Horn players' tongue tips cover some 15 mm in 60 ms,
+        # 25 cm/s (Iltis and others 2015). In the middle of an eased stroke the speed is 1.88 times its mean.
+        # In the opening call and in the verse the player strikes harder, with a tip that crosses in 12 ms.
+        speed = np.abs(np.diff(self.courses[:, 1])) * 5.5e-3 / np.diff(self.t)
+        now = self.t[:-1]
+        harder = []
+        for a, b in (player.OPENING, player.VERSE):
+            struck = [n for n in self.timed if a <= n["on"] < b]
+            harder.append((now > struck[0]["release"] - 0.01) & (now < struck[-1]["stop"] + 0.1))
+        self.assertLess(speed[~(harder[0] | harder[1])].max(), 1.88 * 0.25)
+        for part in harder:
+            self.assertGreater(speed[part].max(), 1.88 * 0.35)
+            self.assertLess(speed[part].max(), 1.88 * 0.46)
+        plain = [n for n in self.timed if n["tongued"] and player.stroke(n) is player.PLAIN]
+        opens = [self.at(n["release"] + 0.012, 1) for n in plain]
+        self.assertGreater(len(opens), 75)
+        np.testing.assert_allclose(opens, 0.5, atol=0.05)
+
+    def test_a_shake_keeps_one_embouchure_and_one_breath(self):
+        lips = np.sqrt(self.courses[:, 5] / self.courses[:, 4]) / (2 * np.pi)
+        shakes = [n for n in self.timed if n["how"] == "R" and n["stop"] - n["on"] < 0.1]
+        self.assertGreater(len(shakes), 20)
+        # The notes are 200 cents apart. The lips lean towards each by a quarter of that, and wander.
+        # They change over before the finger does, by as much as the player says.
+        self.assertEqual({n.get("ahead", 0) for n in shakes}, {0, 1})
+        leans = []
+        for n in shakes:
+            way, edge = n.get("ahead", 0), (n["stop"] - n["on"]) / 4
+            ahead = player.SWING[1][way]
+            here = lips[(self.t > n["on"] - ahead + edge) & (self.t < n["stop"] - ahead - edge)].mean()
+            leans.append(1200 * np.log2(here / player.SHAKE[way]) * (1 if n["name"] == "D5" else -1))
+            self.assertGreater(leans[-1], 10, n["on"])
+            self.assertLess(leans[-1], 95, n["on"])
+        self.assertAlmostEqual(np.mean(leans), 1200 * np.log2(1 + player.GIVE), delta=5)
+
+    def test_lips_in_a_held_note_are_as_uneven_as_the_player_says(self):
+        lips = np.log(self.courses[:, 5] / self.courses[:, 4]) / 2
+        quick = sosfiltfilt(butter(2, player.RATES[0], "high", fs=1000, output="sos"), lips)
+        held = [n for n in self.timed if n["stop"] - n["on"] > 0.7 and n["how"] != "R"]
+        self.assertGreater(len(held), 10)
+        for n in held:
+            inside = (self.t > n["on"] + 0.2) & (self.t < n["stop"] - 0.1)
+            self.assertAlmostEqual(quick[inside].std() / player.UNEVEN, 1, delta=0.15, msg=n["on"])
+
+    def test_the_wandering_of_the_breath_leaves_the_strengths_that_were_read(self):
+        drift = player.unwritten(player.wander(len(self.t), 1), self.t, self.timed)
+        for n in self.timed:
+            if not n["swell"]:
+                inside = (self.t >= n["on"]) & (self.t < max(n["stop"], n["on"] + 0.03))
+                self.assertLess(abs(drift[inside].mean()), 0.02, n["on"])
+        self.assertGreater(np.abs(drift).max(), 0.3)
+
+    def test_a_louder_note_asks_for_more_breath_and_nothing_else(self):
+        again = [dict(n) for n in self.notes]
+        k = next(i for i, n in enumerate(again) if n["how"] == "T" and n["stop"] - n["on"] > 1)
+        again[k]["push"] *= 1.1
+        _, louder, strokes = player.play(again, SECONDS)
+        inside = (self.t > again[k]["on"] + 0.2) & (self.t < again[k]["stop"] - 0.3)
+        ratio = louder[inside, 0] / self.courses[inside, 0]
+        self.assertTrue(np.allclose(ratio, 1.1, atol=1e-9))
+        self.assertEqual(strokes, self.strokes)
+        self.assertTrue(np.array_equal(louder[:, 1:], self.courses[:, 1:]))
+
+    def test_an_unknown_word_in_the_list_is_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "list.tsv"
+            path.write_text("0.5\tBb4\tT\t1.0\t0\t\t\tpuf=0.1\n")
+            with self.assertRaisesRegex(ValueError, "puf"):
+                player.read(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

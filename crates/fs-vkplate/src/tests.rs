@@ -1,5 +1,34 @@
 use super::*;
 
+/// Oracle: the definition of a mirror. An image lies as far behind the plane as the point lies before
+/// it, straight across, so every point of the plane is equally far from both. A plane along an axis is
+/// the floor of that axis bit for bit, whatever the length of the direction it was given with.
+#[test]
+fn a_tilted_plane_mirrors_a_point_straight_across() {
+    let (on, towards) = ([0.3, -0.2, -0.8], [0.04, 0.09, 1.0]);
+    let wall = plane(on, towards).unwrap();
+    let p = [0.7, 0.1, 0.6];
+    let q = wall.image(p);
+    let along = |a: [f64; 3], b: [f64; 3]| -> f64 { (0..3).map(|i| a[i] * b[i]).sum() };
+    let from = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| a[i] - b[i]) };
+    let length = along(towards, towards).sqrt();
+    let height = |a: [f64; 3]| along(from(a, on), towards) / length;
+    assert!(height(p) > 1.0 && (height(p) + height(q)).abs() < 1e-14);
+    let across = from(p, q);
+    for other in [on, [on[0] + 1.0, on[1], on[2] - 0.04], [on[0], on[1] + 1.0, on[2] - 0.09]] {
+        assert!(height(other).abs() < 1e-14);
+        let (a, b) = (from(p, other), from(q, other));
+        assert!((along(a, a) - along(b, b)).abs() < 1e-13);
+        assert!(along(across, from(other, on)).abs() < 1e-14);
+    }
+    let flat = plane([0.5, 9.0, -0.55], [0.0, 0.0, 3.0]).unwrap();
+    assert_eq!(flat.image(p).map(f64::to_bits), floor_z(-0.55).image(p).map(f64::to_bits));
+    for direction in [[0.0; 3], [f64::NAN, 0.0, 1.0], [f64::INFINITY, 0.0, 0.0]] {
+        assert!(plane(on, direction).is_err());
+    }
+    assert!(plane([f64::NAN, 0.0, 0.0], towards).is_err());
+}
+
 #[test]
 fn shell_compatibility_retains_motion_below_the_rest_height_ulp() {
     // Exact dyadic rest heights: at the origin the curvatures are (1,1,0),
@@ -482,6 +511,229 @@ fn crossings_hz(x: &[f64], rate: f64) -> f64 {
 }
 
 const NO_LOSS: [(f64, f64); 2] = [(100.0, 1e12), (1000.0, 1e12)];
+
+fn aperture_spec() -> PlateSpec<'static> {
+    PlateSpec {
+        radius: 0.1,
+        hole: 0.0,
+        grid: 0.01,
+        edge: Edge::Clamped,
+        thickness: &|_| 0.001,
+        rest_height: &|_| 0.0,
+        young: 1e11,
+        poisson: 0.33,
+        density: 8600.0,
+        tension: 1000.0,
+        bending: true,
+        nonlinear: Nonlinear::None,
+        t60: NO_LOSS,
+        support: None,
+        muffle: None,
+    }
+}
+
+#[test]
+fn g0_circular_cutout_keeps_a_free_rim_inside_a_clamped_plate() {
+    // G0: a free aperture must not acquire Dirichlet tension or bending
+    // springs to the missing material. Affine bending and constant membrane
+    // fields exert no local force there, while the outer clamp still reacts.
+    let cutout = CircularCutout {
+        center: [0.04, -0.02],
+        radius: 0.035,
+    };
+    for edge in [Edge::Clamped, Edge::Free] {
+        let spec = PlateSpec {
+            radius: 0.18,
+            grid: 0.006,
+            edge,
+            ..aperture_spec()
+        };
+        let b = Body::perforated_plate("perforated plate", &spec, &[cutout]).unwrap();
+        assert!(
+            b.xy.iter()
+                .all(|p| (p[0] - 0.04).hypot(p[1] + 0.02) >= 0.035)
+        );
+        let affine: Vec<_> =
+            b.xy.iter()
+                .map(|p| 1e-4 + 2e-4 * p[0] - 3e-4 * p[1])
+                .collect();
+        let mut bend = vec![0.0; b.n];
+        b.stiff.mul_add(&affine, 1.0, &mut bend);
+        let mut membrane = vec![0.0; b.n];
+        b.lap.mul_add(&vec![1e-4; b.n], b.tension, &mut membrane);
+        let mut rim_nodes = 0;
+        for (i, p) in b.xy.iter().enumerate() {
+            if (p[0] - 0.04).hypot(p[1] + 0.02) < cutout.radius + 2.0 * b.h {
+                rim_nodes += 1;
+                assert!(
+                    bend[i].abs() < 1e-10,
+                    "{edge:?}: aperture clamped in bending: {} N",
+                    bend[i]
+                );
+                assert!(
+                    membrane[i].abs() < 1e-10,
+                    "{edge:?}: aperture clamped in tension: {} N",
+                    membrane[i]
+                );
+            }
+        }
+        assert!(rim_nodes > 8);
+        if edge == Edge::Clamped {
+            assert!(
+                bend.iter().any(|f| f.abs() > 1e-3),
+                "outer clamp lost bending reaction"
+            );
+            assert!(
+                membrane.iter().any(|f| f.abs() > 1e-3),
+                "outer clamp lost tension reaction"
+            );
+        }
+        let area = PI * (spec.radius.powi(2) - cutout.radius.powi(2));
+        assert!((b.area - area).abs() < 1e-14);
+        // Independent continuum mass, bounded by an O(h) boundary strip;
+        // sampled area is not a certificate of exact circular geometry.
+        let mass: f64 = b.mass.iter().sum();
+        let boundary_area = 2.0 * PI * (spec.radius + cutout.radius) * 2.0_f64.sqrt() * b.h;
+        assert!((mass - 8600.0 * 0.001 * area).abs() < 8600.0 * 0.001 * boundary_area);
+    }
+}
+
+#[test]
+fn g1_circular_cutout_membrane_matches_the_annular_static_solution() {
+    // -T Lap w = p, w(R)=0 and dw/dr(a)=0. The exact radial solution is
+    // p/T [(R²-r²)/4 + a² log(r/R)/2]; clamping the inner rim fails this check.
+    let (radius, aperture, tension) = (0.1_f64, 0.03_f64, 10.0);
+    let mut errors = Vec::new();
+    for (intervals, limit) in [(10, 0.3), (20, 0.15), (40, 0.08)] {
+        let spec = PlateSpec {
+            radius,
+            grid: radius / intervals as f64,
+            tension,
+            bending: false,
+            ..aperture_spec()
+        };
+        let b = Body::perforated_plate(
+            "annular membrane",
+            &spec,
+            &[CircularCutout {
+                center: [0.0, 0.0],
+                radius: aperture,
+            }],
+        )
+        .unwrap();
+        let rows: Vec<_> = (0..b.n)
+            .map(|i| {
+                (b.lap.ptr[i]..b.lap.ptr[i + 1])
+                    .map(|q| (b.lap.col[q], tension * b.lap.val[q]))
+                    .collect()
+            })
+            .collect();
+        let mut displacement = vec![b.h * b.h; b.n]; // pressure = 1 Pa
+        Band::factor(&rows).unwrap().solve(&mut displacement);
+        let scale = ((radius * radius - aperture * aperture) / 4.0
+            + 0.5 * aperture * aperture * (aperture / radius).ln())
+            / tension;
+        let error = (displacement
+            .iter()
+            .zip(&b.xy)
+            .map(|(w, p)| {
+                let r = p[0].hypot(p[1]);
+                let exact = ((radius * radius - r * r) / 4.0
+                    + 0.5 * aperture * aperture * (r / radius).ln())
+                    / tension;
+                (w - exact).powi(2)
+            })
+            .sum::<f64>()
+            / b.n as f64)
+            .sqrt()
+            / scale;
+        eprintln!("free aperture R/h={intervals}: relative field error {error}");
+        assert!(
+            error < limit,
+            "annular membrane error {error} at R/h={intervals}"
+        );
+        errors.push(error);
+    }
+    assert!(
+        errors.windows(2).all(|e| e[1] < e[0]),
+        "aperture refinement did not converge: {errors:?}"
+    );
+}
+
+#[test]
+fn g0_circular_cutouts_refuse_invalid_or_unresolved_geometry() {
+    let spec = aperture_spec();
+    for (center, radius) in [
+        ([0.0, 0.0], 0.0),
+        ([0.0, 0.0], -0.01),
+        ([0.0, 0.0], f64::NAN),
+        ([f64::INFINITY, 0.0], 0.01),
+        ([0.09, 0.0], 0.02),
+        ([0.005, 0.005], 0.001),
+    ] {
+        assert!(
+            Body::perforated_plate(
+                "invalid aperture",
+                &spec,
+                &[CircularCutout { center, radius }]
+            )
+            .is_err()
+        );
+    }
+    let a = CircularCutout {
+        center: [-0.02, 0.0],
+        radius: 0.025,
+    };
+    let b = CircularCutout {
+        center: [0.02, 0.0],
+        radius: 0.025,
+    };
+    assert!(Body::perforated_plate("overlap", &spec, &[a, b]).is_err());
+    let b = CircularCutout {
+        center: [0.04, 0.0],
+        radius: 0.01,
+    };
+    assert!(Body::perforated_plate("two holes", &spec, &[a, b]).is_ok());
+    let annular = PlateSpec { hole: 0.03, ..spec };
+    assert!(Body::perforated_plate("touches centre hole", &annular, &[a]).is_err());
+    let shell = PlateSpec {
+        edge: Edge::Free,
+        nonlinear: Nonlinear::VonKarman,
+        ..annular
+    };
+    assert!(
+        Body::perforated_plate(
+            "unmodelled shell",
+            &shell,
+            &[CircularCutout {
+                center: [0.05, 0.0],
+                radius: 0.01,
+            }]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn g0_ported_drum_front_head_has_the_air_plugs_aperture() {
+    let mut spec = kit::kick();
+    spec.grid *= 5.0;
+    let sealed = kit::drum(&spec, &[]).unwrap().instrument;
+    spec.port = Some(0.045);
+    let vented = kit::drum(&spec, &[]).unwrap().instrument;
+    let port = vented.cavities[0].port.as_ref().unwrap();
+    let head = &vented.bodies[1];
+    let radius = (port.area / PI).sqrt();
+    let inside = |p: &[f64; 2]| (p[0] - port.pos[0]).hypot(p[1] - port.pos[1]) < radius;
+    let removed = sealed.bodies[1].xy.iter().filter(|p| inside(p)).count();
+    assert!(removed > 0);
+    assert_eq!(head.n + removed, sealed.bodies[1].n);
+    assert!(!head.xy.iter().any(inside), "film still spans the air plug");
+    assert!(head.node_at(0.0, 0.0).is_some());
+    assert!((head.area + port.area - sealed.bodies[1].area).abs() < 1e-14);
+    assert_eq!(vented.bodies[0].mass, sealed.bodies[0].mass);
+    assert_eq!(vented.bodies[0].stiff.val, sealed.bodies[0].stiff.val);
+}
 
 fn point_contact_plate() -> Body {
     Body::plate("contact", &PlateSpec {
@@ -1078,29 +1330,77 @@ fn centered_contact_unloads_beyond_zero_penetration_and_the_old_bracket() {
     }
 }
 
+// Scalar reference. Each active power-law contact sees all earlier updates.
+fn solve_contacts_one_at_a_time(bodies: &mut [Body], contacts: &mut [Contact], k: f64) {
+    for c in contacts.iter_mut().filter(|c| c.active) {
+        assert!(c.crush.is_none() && c.retardation_s.is_none());
+        let (mut d_pred, mut previous, mut comp) = (-c.gap, -c.gap, 0.0);
+        for &(b, i, w) in &c.a {
+            d_pred += w * bodies[b].wn[i];
+            previous += w * bodies[b].wp[i];
+            if !bodies[b].nonlocal_response() {
+                comp += w * w * bodies[b].compliance(i, k);
+            }
+        }
+        for &(b, i, w) in &c.b {
+            d_pred -= w * bodies[b].wn[i];
+            previous -= w * bodies[b].wp[i];
+            if !bodies[b].nonlocal_response() {
+                comp += w * w * bodies[b].compliance(i, k);
+            }
+        }
+        // The snare head can move as a whole. Apply its prepared inverse
+        // to this footprint, leaving the response for apply_force.
+        if d_pred > 0.0 || previous > 0.0 {
+            comp += nonlocal_contact_compliance(bodies, c, k);
+        }
+        let f = contact_force(d_pred, comp, c.force, previous, c.law, c.fixed_point_exit, k);
+        apply_force(bodies, c, f, d_pred, comp, k);
+    }
+}
+
+#[test]
+fn queued_contact_refills_and_shared_node_flush_match_scalar_order() {
+    // Exercise actual lane refills even if the snare's head response makes
+    // every wire ineligible for batching. A repeat must see the first update.
+    let mut points = Vec::new();
+    let mut pairs = Vec::new();
+    for j in 0..=2 * LANES {
+        let mut upper = Body::point("upper", 0.01);
+        upper.wn[0] = (j + 1) as f64 * 1e-5;
+        points.extend([upper, Body::point("lower", 0.02)]);
+        let mut c = Contact::new(
+            vec![(2 * j, 0, 1.0)],
+            vec![(2 * j + 1, 0, 1.0)],
+            0.0,
+            Law::Power { k: 3e7, alpha: 1.5, mu: 0.35 },
+        );
+        c.fixed_point_exit = j % 2 == 0;
+        pairs.push(c);
+    }
+    pairs.push(pairs[0].clone());
+    let (mut reference, mut serial) = (points.clone(), pairs.clone());
+    let mut queue = ContactQueue::default();
+    solve_contacts(&mut points, &mut pairs, &mut queue, 1e-5);
+    solve_contacts_one_at_a_time(&mut reference, &mut serial, 1e-5);
+    let first_batch = queue.mark[2][0];
+    assert_ne!(first_batch, 0);
+    assert!(queue.mark[2..].iter().all(|m| m[0] == first_batch));
+    assert!(queue.mark[0][0] > first_batch);
+    for (a, b) in pairs.iter().zip(&serial) {
+        assert!(a.force > 0.0);
+        assert_eq!(a.force.to_bits(), b.force.to_bits());
+        assert_eq!(a.d_now.to_bits(), b.d_now.to_bits());
+        assert_eq!(a.peak_force.to_bits(), b.peak_force.to_bits());
+    }
+    for (a, b) in points.iter().zip(&reference) {
+        assert_eq!(a.wn[0].to_bits(), b.wn[0].to_bits());
+    }
+}
+
 #[test]
 fn queued_contact_solves_match_solving_one_at_a_time() {
-    // the reference: every active contact in list order, each seeing the earlier ones' updates
-    fn one_at_a_time(bodies: &mut [Body], contacts: &mut [Contact], k: f64) {
-        for c in contacts.iter_mut().filter(|c| c.active) {
-            let (mut d_pred, mut previous, mut comp) = (-c.gap, -c.gap, 0.0);
-            for &(b, i, w) in &c.a {
-                d_pred += w * bodies[b].wn[i];
-                previous += w * bodies[b].wp[i];
-                comp += w * w * bodies[b].compliance(i, k);
-            }
-            for &(b, i, w) in &c.b {
-                d_pred -= w * bodies[b].wn[i];
-                previous -= w * bodies[b].wp[i];
-                comp += w * w * bodies[b].compliance(i, k);
-            }
-            let f = contact_force(d_pred, comp, c.force, previous, c.law, c.fixed_point_exit, k);
-            apply_force(bodies, c, f, d_pred, comp, k);
-        }
-    }
-    // a snare whose wire list also holds contacts that share nodes with others (sqrt-law copies, which
-    // must close the batch, and power-law copies, which are solved alone), struck and ringing; the
-    // copies leave the fixed-point exit off, so a batch mixes lanes with and without it
+    // Keep the ringing snare with shared nodes and mixed power laws.
     let build = || {
         let mut p = live::Live::new("snare", 7.0).unwrap();
         p.strike(0.06, 0.02, 4.5);
@@ -1143,7 +1443,7 @@ fn queued_contact_solves_match_solving_one_at_a_time() {
             if solve {
                 solve_contacts(&mut ins.bodies, &mut ins.contacts, &mut ins.cq, k);
             } else {
-                one_at_a_time(&mut ins.bodies, &mut ins.contacts, k);
+                solve_contacts_one_at_a_time(&mut ins.bodies, &mut ins.contacts, k);
             }
         }
         for (ca, cb) in a.contacts.iter().zip(&b.contacts) {
@@ -1378,6 +1678,29 @@ fn g0_head_viscous_layer_increases_modal_damping() {
     let mut attached = kit::drum(&kit::snare_wires_off(), &[]).unwrap();
     attached.instrument.bodies[0].attach_head_radiation_with_viscous(&table, 0.1703, &gas, None, 140_000.0).unwrap();
     assert_eq!(attached.instrument.bodies[0].head_radiation().unwrap().damping, layered.damping);
+}
+
+/// 3000 rad/s stepped a thousand times a second: `(omega k / 2)^2` is 2.25, and the central difference throws it from
+/// 1 to -8 to 55.
+#[test]
+fn a_lone_spring_is_admitted_like_a_sheet() {
+    let mut ins = Instrument::new(1000.0);
+    ins.add(Body::point("free", 1.0));
+    assert_eq!(ins.stability().0, 0.0);
+    ins.add(Body::oscillators("spring", &[9e6], &[0.0]));
+    assert!((ins.stability().0 - 2.25).abs() < 1e-12, "{}", ins.stability().0);
+}
+
+#[test]
+fn a_spring_in_series_that_is_none_is_refused() {
+    for (give, alpha, holds) in [(1e-6, 1.5, true), (f64::NAN, 1.5, false), (-1e-6, 1.5, false), (1e-6, 0.5, false), (0.0, 0.5, true)] {
+        let mut ins = Instrument::new(48_000.0);
+        let weight = ins.add(Body::point("weight", 1.0));
+        let mut contact = Contact::new(vec![(weight, 0, 1.0)], vec![], -1e-4, Law::Power { k: 1e5, alpha, mu: 0.0 });
+        contact.series_compliance = give;
+        ins.contacts.push(contact);
+        assert_eq!(ins.try_step(&mut []).is_ok(), holds, "{give} m/N under an exponent of {alpha}");
+    }
 }
 
 #[test]

@@ -41,9 +41,9 @@ use fs_couple::thin_plate::PlateBank;
 use fs_duct::{
     Duct, LossModel, Segment, Termination, impedance_peaks, impedance_sweep, input_impedance,
 };
-use fs_material::gas::{GasSpec, GasState};
+use fs_material::gas::{ConductivityModel, GasSpec, GasState};
 use fs_math::c64::C64;
-use fs_orbit::{HbAnchor, HbBudget, OrbitError, OrbitProblem, solve_hb};
+use fs_orbit::{HbAnchor, HbBudget, IslandPhaseEvent, OrbitError, OrbitProblem, solve_hb};
 use fs_scenario::BeatingReed;
 use std::fmt::Write as _;
 
@@ -102,6 +102,13 @@ impl OrbitProblem for ReedHb {
             fs_phs::quasistatic_aperture_opening(self.rest_opening_m, self.closing_pressure_pa, dp);
         let u = fs_phs::bernoulli_volume_flow(self.width_m, h, dp, self.gas.density);
         out[0] = u * self.zc() / self.closing_pressure_pa;
+    }
+    fn island_phase_events(&self) -> Vec<IslandPhaseEvent> {
+        let reversal = self.blowing_pressure_pa / self.closing_pressure_pa;
+        [reversal, reversal - 1.0]
+            .into_iter()
+            .map(|value| IslandPhaseEvent { coordinate: 0, value })
+            .collect()
     }
     fn port(&self, s: C64) -> Vec<C64> {
         let omega = s.im.abs().max(TAU * DC_FLOOR_HZ);
@@ -162,20 +169,26 @@ fn hb_threshold(harmonics: usize) -> f64 {
         deflate_equilibrium: false,
     };
     let mut pm = 1_500.0f64;
+    let mut seed_errors = Vec::new();
     let mut orbit = [0.6f64, 0.35]
         .iter()
         .find_map(|&g| {
-            solve_hb(
+            match solve_hb(
                 &make(pm),
                 HbAnchor::Autonomous {
                     omega_guess: omega_res,
                 },
                 g,
                 &budget,
-            )
-            .ok()
+            ) {
+                Ok(orbit) => Some(orbit),
+                Err(error) => {
+                    seed_errors.push((g, error));
+                    None
+                }
+            }
         })
-        .expect("hard-blowing point must speak");
+        .unwrap_or_else(|| panic!("hard-blowing point must speak at {pm} Pa: {seed_errors:?}"));
     let anchor = HbAnchor::Autonomous {
         omega_guess: omega_res,
     };
@@ -373,14 +386,21 @@ fn lip_hb_port_matches_laplace_cylinder_and_rejects_conjugation_flip() {
     let length = 1.4;
     let mass = 2.0e-3;
     let lip_omega = TAU * 270.0;
+    let reference_air = air();
     for hz in [20.0, 30.0, 40.0] {
         let omega = TAU * hz;
         let mut previous_error = None;
         for shear in [1.0e3, 1.0e4, 1.0e5] {
-            let mut gas = air();
-            // Manufactured vanishing-viscosity limit; all acceptance
-            // fixtures below still use the original physical air state.
-            gas.dynamic_viscosity = gas.density * omega * radius * radius / (shear * shear);
+            // Scale both transport coefficients to the inviscid limit at
+            // finite Prandtl number. Resolve the manufactured medium through
+            // its original gas constructor to retain coherent derived data.
+            let mut spec = GasSpec::dry_air_ussa1976();
+            let viscosity = reference_air.density * omega * radius * radius / (shear * shear);
+            spec.sutherland_beta *= viscosity / reference_air.dynamic_viscosity;
+            spec.conductivity = ConductivityModel::Eucken;
+            let gas = GasState::try_new(&spec, reference_air.temperature, reference_air.pressure).unwrap();
+            let actual_shear = radius * (omega * gas.density / gas.dynamic_viscosity).sqrt();
+            assert!((actual_shear / shear - 1.0).abs() <= 8.0 * f64::EPSILON);
             let theta = omega * length / gas.sound_speed;
             let expected = C64::new(0.0, -fs_math::det::cos(theta) / fs_math::det::sin(theta));
             let problem = LipHb {

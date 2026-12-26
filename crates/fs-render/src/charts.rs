@@ -6,9 +6,9 @@
 //! the rigorous field enclosure's zero-nearest magnitude divided by certified
 //! `L` bounds a ball around `p` in which the field cannot change sign —
 //! the certificate machinery earning visual credibility; short rigorously
-//! sign-changing residual brackets certify transverse hits), Bézier-seeded
-//! Newton intersection for NURBS patches, native triangle tracing over
-//! a deterministic median-split BVH, and mixed-chart scenes: one scene,
+//! sign-changing residual brackets certify transverse hits), bounded
+//! enclosure exclusion and Newton witnesses for NURBS, native triangle
+//! tracing over a deterministic median-split BVH, and mixed-chart scenes: one scene,
 //! three backend kinds, one image.
 //!
 //! An agent inspecting an F-rep mid-optimization sees the F-rep itself
@@ -17,16 +17,23 @@
 use fs_evidence::{NumericalCertificate, NumericalKind};
 use fs_exec::{Cancelled, Cx};
 use fs_geom::{Chart, ChartSample, Point3, TraceStepClaim, Vec3};
+use fs_ivl::Interval;
 use fs_math::eft::two_sum;
 use fs_rep_nurbs::{
     AdmittedNurbsSurface, NurbsError, NurbsSurface, SurfaceAdmissionRun, SurfaceEvaluationRun,
     SurfacePartialsRun,
+};
+#[cfg(feature = "nurbs-ray-clearance")]
+use fs_rep_nurbs::{
+    SegmentDistanceBudget, SegmentDistanceRun, SurfaceDistanceBudget, SweptBallClearance,
 };
 
 pub mod proximity;
 
 /// Bounded native mesh support for finite-area emission.
 pub mod area_source;
+
+pub use fs_rep_mesh::{BvhBuildError, BvhLayoutKind, SahBuildBudget, SahCostCertificate};
 
 /// Bit-affecting semantics of certified sphere tracing and scalar-BVH
 /// traversal. Downstream image goldens pin this surface separately from the
@@ -1632,17 +1639,15 @@ impl Default for NurbsRayBudget {
 
 type NurbsRaySeed = (f64, f64, f64, f64); // (distance, u, v, ray parameter)
 
-/// NURBS ray intersection: coarse-grid seeds ranked by distance to the
-/// ray line, then 3×3 Newton on `F(u, v, t) = S(u, v) − o − t·d = 0`
-/// with the Jacobian `[S_u, S_v, −d]` — the Bézier-clipping-seeded
-/// Newton the plan names, adapted from the closest-point machinery.
+/// NURBS ray intersection after outward control-box exclusion. A coarse grid
+/// ranks seeds by distance to the ray line, then 3×3 Newton solves
+/// `F(u, v, t) = S(u, v) − o − t·d = 0` with Jacobian `[S_u, S_v, −d]`.
 ///
-/// `Ok(None)` proves that the entire positive ray misses the outward Cartesian
-/// control hull of the admitted rational surface. Otherwise a failed Newton
-/// search remains [`NurbsRayError::IterationLimit`]. Hits retain the existing
-/// numerical Newton witness; neither existence nor nearest-hit isolation is
-/// upgraded by the hull exclusion test.
-#[allow(clippy::too_many_lines)]
+/// `Ok(None)` proves that the entire positive ray misses the admitted
+/// surface. When the whole control box overlaps, spare work can exclude the
+/// original knot-span boxes individually. Failed searches with remaining
+/// overlap return [`NurbsRayError::IterationLimit`]. A hit is a numerical
+/// Newton witness; existence and nearest-hit isolation remain uncertified.
 pub fn ray_intersect_nurbs(
     surface: &NurbsSurface<f64>,
     ray: &Ray,
@@ -1653,6 +1658,7 @@ pub fn ray_intersect_nurbs(
         surface,
         None,
         ray,
+        f64::INFINITY,
         seeds_per_axis,
         eps,
         NurbsRayBudget::default(),
@@ -1689,7 +1695,15 @@ pub fn ray_intersect_nurbs_with_budget(
     eps: f64,
     budget: NurbsRayBudget,
 ) -> Result<Option<Hit>, NurbsRayError> {
-    ray_intersect_nurbs_impl(surface, Some(cx), ray, seeds_per_axis, eps, budget)
+    ray_intersect_nurbs_impl(
+        surface,
+        Some(cx),
+        ray,
+        f64::INFINITY,
+        seeds_per_axis,
+        eps,
+        budget,
+    )
 }
 
 /// Defensive cap for coarse-grid evaluations. Only the bounded best starts
@@ -1698,12 +1712,25 @@ const NURBS_RAY_MAX_SEEDS: usize = 65_536;
 
 /// Structure-sensitive defensive ceiling, in addition to the caller allowance.
 const NURBS_RAY_MAX_WORK_UNITS: u128 = 67_108_864;
+#[cfg(feature = "nurbs-ray-clearance")]
+const NURBS_RAY_CLEARANCE_SETUP_WORK: u128 = 256;
+#[cfg(feature = "nurbs-ray-clearance")]
+const NURBS_RAY_CLEARANCE_MAX_WORK: u128 = 8 * 1024 * 1024;
+#[cfg(feature = "nurbs-ray-clearance")]
+const NURBS_RAY_CLEARANCE_MAX_BYTES: usize = 512 * 1024;
+
+struct NurbsRayWork {
+    retained_seeds: usize,
+    scan_span_boxes: bool,
+    #[cfg(feature = "nurbs-ray-clearance")]
+    clearance_work: u128,
+}
 
 fn preflight_nurbs_ray_work(
     surface: &NurbsSurface<f64>,
     seed_count: usize,
     budget: NurbsRayBudget,
-) -> Result<usize, NurbsRayError> {
+) -> Result<NurbsRayWork, NurbsRayError> {
     if !(1..=64).contains(&budget.max_newton_starts)
         || !(1..=1024).contains(&budget.max_iterations_per_start)
     {
@@ -1775,23 +1802,45 @@ fn preflight_nurbs_ray_work(
             cap: work_cap,
         });
     }
-    Ok(retained_seeds)
+    // Optional disjoint-span exclusion draws only on work beyond the
+    // historical search envelope. Price every candidate span, including
+    // repeated knots, every active control visit and each outward slab test.
+    let spans_u = knots_u.control_count().saturating_sub(knots_u.degree()) as u128;
+    let spans_v = knots_v.control_count().saturating_sub(knots_v.degree()) as u128;
+    let span_pairs = spans_u.saturating_mul(spans_v);
+    let per_pair = order_u
+        .saturating_mul(order_v)
+        .saturating_mul(16)
+        .saturating_add(64);
+    let span_work = spans_u.saturating_add(span_pairs.saturating_mul(per_pair));
+    let spare_work = work_cap - requested;
+    let scan_span_boxes = span_pairs > 1 && span_work <= spare_work;
+    #[cfg(feature = "nurbs-ray-clearance")]
+    let clearance_work = if scan_span_boxes {
+        spare_work - span_work
+    } else {
+        spare_work
+    }
+    .saturating_sub(NURBS_RAY_CLEARANCE_SETUP_WORK)
+    .min(NURBS_RAY_CLEARANCE_MAX_WORK);
+    Ok(NurbsRayWork {
+        retained_seeds,
+        scan_span_boxes,
+        #[cfg(feature = "nurbs-ray-clearance")]
+        clearance_work,
+    })
 }
 
 /// A rational B-spline with admitted positive weights is a convex combination
 /// of its Cartesian controls on every original span, including one-sided
 /// limits. Project the STORED homogeneous controls with outward intervals;
 /// using rounded Cartesian points here would lose the exclusion theorem.
-/// Slab intersection uses the original ray, since normalizing a direction can
-/// underflow a nonzero component. Infinite interval bounds are conservative.
-#[allow(clippy::float_cmp)] // Exact zero identifies a parallel ray/slab pair.
-fn nurbs_control_hull_excludes_ray(
+fn nurbs_control_hull_ray_interval(
     surface: AdmittedNurbsSurface<'_, f64>,
     ray: &Ray,
+    t_max: f64,
     cx: Option<&Cx<'_>>,
-) -> Result<bool, NurbsRayError> {
-    use fs_ivl::Interval;
-
+) -> Result<Option<Interval>, NurbsRayError> {
     let mut lower = [f64::INFINITY; 3];
     let mut upper = [f64::NEG_INFINITY; 3];
     for row in surface.homogeneous_control_net() {
@@ -1806,16 +1855,30 @@ fn nurbs_control_hull_excludes_ray(
             }
         }
     }
+    let interval = nurbs_ray_box_interval(lower, upper, ray, t_max);
+    if let Some(cx) = cx {
+        cx.checkpoint()?;
+    }
+    Ok(interval)
+}
+
+/// Use the original ray to retain even nonzero subnormal components.
+/// The interval includes every possible contact with the supplied box.
+#[allow(clippy::float_cmp)] // Exact zero identifies a parallel ray/slab pair.
+fn nurbs_ray_box_interval(
+    lower: [f64; 3],
+    upper: [f64; 3],
+    ray: &Ray,
+    t_max: f64,
+) -> Option<Interval> {
     let origin = [ray.origin.x, ray.origin.y, ray.origin.z];
     let direction = [ray.dir.x, ray.dir.y, ray.dir.z];
     let mut first = 0.0_f64;
-    let mut last = f64::INFINITY;
-    let mut excluded = false;
+    let mut last = t_max;
     for axis in 0..3 {
         if direction[axis] == 0.0 {
             if origin[axis] < lower[axis] || origin[axis] > upper[axis] {
-                excluded = true;
-                break;
+                return None;
             }
         } else {
             let slab = (Interval::new(lower[axis], upper[axis]) - Interval::point(origin[axis]))
@@ -1823,15 +1886,96 @@ fn nurbs_control_hull_excludes_ray(
             first = first.max(slab.lo());
             last = last.min(slab.hi());
             if first > last {
-                excluded = true;
-                break;
+                return None;
             }
         }
     }
-    if let Some(cx) = cx {
-        cx.checkpoint()?;
+    Some(Interval::new(first, last))
+}
+
+/// Every point of the exact clipped ray lies within `radius` of the rounded
+/// chord. At any affine parameter the error is a convex combination of the
+/// endpoint errors, whose Euclidean norms are bounded by outward L1 norms.
+#[cfg(feature = "nurbs-ray-clearance")]
+fn nurbs_ray_clearance_chord(ray: &Ray, parameters: Interval) -> Option<([[f64; 3]; 2], f64)> {
+    let origin = [ray.origin.x, ray.origin.y, ray.origin.z];
+    let direction = [ray.dir.x, ray.dir.y, ray.dir.z];
+    let mut endpoints = [[0.0; 3]; 2];
+    let mut radius = 0.0_f64;
+    for (point, t) in endpoints.iter_mut().zip([parameters.lo(), parameters.hi()]) {
+        let mut endpoint_error = Interval::point(0.0);
+        for axis in 0..3 {
+            let bound = Interval::point(origin[axis])
+                + Interval::point(t) * Interval::point(direction[axis]);
+            if !bound.lo().is_finite() || !bound.hi().is_finite() {
+                return None;
+            }
+            point[axis] = f64::midpoint(bound.lo(), bound.hi());
+            endpoint_error = endpoint_error + (bound - Interval::point(point[axis])).abs();
+        }
+        radius = radius.max(endpoint_error.hi());
     }
-    Ok(excluded)
+    radius.is_finite().then_some((endpoints, radius))
+}
+
+#[cfg(feature = "nurbs-ray-clearance")]
+fn nurbs_ray_clearance_excludes(
+    surface: AdmittedNurbsSurface<'_, f64>,
+    cx: &Cx<'_>,
+    ray: &Ray,
+    parameters: Interval,
+    eps: f64,
+    max_work_units: u128,
+) -> Result<bool, NurbsRayError> {
+    cx.checkpoint()?;
+    if max_work_units == 0 {
+        return Ok(false);
+    }
+    let Some((endpoints, radius)) = nurbs_ray_clearance_chord(ray, parameters) else {
+        return Ok(false);
+    };
+    let _lease = if let Some(lease) = cx.lease() {
+        let Ok(charge) = lease.reserve("NURBS ray clearance", NURBS_RAY_CLEARANCE_MAX_BYTES as u64)
+        else {
+            cx.checkpoint()?;
+            return Ok(false);
+        };
+        Some(charge)
+    } else {
+        None
+    };
+    let run = surface.segment_distance_enclosure_with_cx(
+        endpoints,
+        None,
+        eps.max(radius),
+        SegmentDistanceBudget {
+            max_splits: 16,
+            point_budget: SurfaceDistanceBudget {
+                max_splits: 32,
+                max_work_units: max_work_units.min(1024 * 1024),
+                max_retained_bytes: NURBS_RAY_CLEARANCE_MAX_BYTES,
+            },
+            max_work_units,
+            max_retained_bytes: NURBS_RAY_CLEARANCE_MAX_BYTES,
+        },
+        cx,
+    );
+    cx.checkpoint()?;
+    let distance = match run {
+        Ok(
+            SegmentDistanceRun::Complete { distance }
+            | SegmentDistanceRun::Unresolved { distance, .. }
+            | SegmentDistanceRun::Empty { distance },
+        ) => distance,
+        Ok(SegmentDistanceRun::Cancelled) => return Err(NurbsRayError::Cancelled),
+        Err(_) => return Ok(false),
+    };
+    // An unresolved width still carries complete coverage. Only strict
+    // clearance over the endpoint-rounding tube proves a geometric miss.
+    Ok(matches!(
+        distance.swept_ball_clearance(radius),
+        Ok(SweptBallClearance::Separated | SweptBallClearance::EmptyTarget)
+    ))
 }
 
 /// Preserve the legacy stable ranking (distance, then ray parameter, then
@@ -1859,6 +2003,7 @@ fn ray_intersect_nurbs_impl(
     surface: &NurbsSurface<f64>,
     cx: Option<&Cx<'_>>,
     input_ray: &Ray,
+    t_max: f64,
     seeds_per_axis: usize,
     eps: f64,
     budget: NurbsRayBudget,
@@ -1886,7 +2031,8 @@ fn ray_intersect_nurbs_impl(
             cap: NURBS_RAY_MAX_SEEDS,
         });
     }
-    let retained_seeds = preflight_nurbs_ray_work(surface, seed_count, budget)?;
+    let work = preflight_nurbs_ray_work(surface, seed_count, budget)?;
+    let retained_seeds = work.retained_seeds;
     if let Some(cx) = cx {
         cx.checkpoint().map_err(NurbsRayError::from)?;
     }
@@ -1915,8 +2061,28 @@ fn ray_intersect_nurbs_impl(
     if let Some(cx) = cx {
         cx.checkpoint().map_err(NurbsRayError::from)?;
     }
-    if nurbs_control_hull_excludes_ray(surface, input_ray, cx)? {
+    let ray_interval = nurbs_control_hull_ray_interval(surface, input_ray, t_max, cx)?;
+    if ray_interval.is_none() {
         return Ok(None);
+    }
+    if work.scan_span_boxes {
+        let excluded = surface
+            .all_span_boxes_match(cx, |(lower, upper, _, _)| {
+                // Each extremum came from one correctly rounded homogeneous
+                // division. Widen it before using it as a geometric bound.
+                nurbs_ray_box_interval(
+                    lower.map(f64::next_down),
+                    upper.map(f64::next_up),
+                    input_ray,
+                    t_max,
+                )
+                .is_none()
+            })
+            .map_err(NurbsRayError::InvalidSurface)?
+            .ok_or(NurbsRayError::Cancelled)?;
+        if excluded {
+            return Ok(None);
+        }
     }
     let (ulo, uhi) = surface.knots_u().domain();
     let (vlo, vhi) = surface.knots_v().domain();
@@ -2017,6 +2183,7 @@ fn ray_intersect_nurbs_impl(
                 };
                 if parameter_t.is_finite()
                     && parameter_t > 0.0
+                    && parameter_t <= t_max
                     && hit.point.x.is_finite()
                     && hit.point.y.is_finite()
                     && hit.point.z.is_finite()
@@ -2047,7 +2214,26 @@ fn ray_intersect_nurbs_impl(
     if let Some(cx) = cx {
         cx.checkpoint().map_err(NurbsRayError::from)?;
     }
-    best.map(Some).ok_or(NurbsRayError::IterationLimit {
+    if let Some(hit) = best {
+        return Ok(Some(hit));
+    }
+    #[cfg(feature = "nurbs-ray-clearance")]
+    drop(seeds);
+    #[cfg(feature = "nurbs-ray-clearance")]
+    if t_max.is_finite()
+        && let (Some(cx), Some(ray_interval)) = (cx, ray_interval)
+        && nurbs_ray_clearance_excludes(
+            surface,
+            cx,
+            input_ray,
+            ray_interval,
+            eps,
+            work.clearance_work,
+        )?
+    {
+        return Ok(None);
+    }
+    Err(NurbsRayError::IterationLimit {
         starts,
         iterations_per_start: budget.max_iterations_per_start,
     })
@@ -2138,6 +2324,9 @@ pub struct TriMesh {
     order: Vec<u32>,
     // Any future BVH rebuild or refit must refresh this cached layout receipt.
     bvh_fingerprint: u64,
+    // Render-only closed-interface optical cull mask for intact transmissive
+    // fractured dielectric shards (`None` for all ordinary meshes; zero cost).
+    culled_triangles: Option<std::sync::Arc<[bool]>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2234,6 +2423,7 @@ impl TriMesh {
             nodes: Vec::new(),
             order: Vec::new(),
             bvh_fingerprint: 0,
+            culled_triangles: None,
         };
         mesh.order = (0..mesh.triangles.len() as u32).collect();
         if !mesh.triangles.is_empty() {
@@ -2244,6 +2434,76 @@ impl TriMesh {
         }
         mesh.bvh_fingerprint = mesh.calculate_bvh_fingerprint();
         mesh
+    }
+
+    /// Build with the opt-in deterministic 16-bin SAH + Morton + cache-oblivious
+    /// van Emde Boas (vEB) BVH from `fs-rep-mesh`, leaving [`Self::new`] and
+    /// its legacy median-split fingerprints untouched.
+    pub fn new_sah_veb(
+        vertices: Vec<[f64; 3]>,
+        triangles: Vec<[u32; 3]>,
+    ) -> Result<(TriMesh, fs_rep_mesh::SahCostCertificate), fs_rep_mesh::BvhBuildError> {
+        Self::new_sah_veb_budgeted(vertices, triangles, fs_rep_mesh::SahBuildBudget::default())
+    }
+
+    /// Build a SAH+vEB [`TriMesh`] under an explicit [`fs_rep_mesh::SahBuildBudget`].
+    pub fn new_sah_veb_budgeted(
+        vertices: Vec<[f64; 3]>,
+        triangles: Vec<[u32; 3]>,
+        budget: fs_rep_mesh::SahBuildBudget,
+    ) -> Result<(TriMesh, fs_rep_mesh::SahCostCertificate), fs_rep_mesh::BvhBuildError> {
+        let soup = fs_rep_mesh::Soup {
+            positions: vertices
+                .iter()
+                .map(|&[x, y, z]| fs_geom::Point3::new(x, y, z))
+                .collect(),
+            triangles: triangles.clone(),
+        };
+        let (bvh, cert) = fs_rep_mesh::Bvh::build_sah_veb_budgeted(&soup, budget)?;
+        let nodes = bvh
+            .export_flat_nodes()
+            .into_iter()
+            .map(|n| {
+                let is_leaf = n.leaf_count > 0;
+                BvhNode {
+                    lo: [n.bounds.min.x, n.bounds.min.y, n.bounds.min.z],
+                    hi: [n.bounds.max.x, n.bounds.max.y, n.bounds.max.z],
+                    a: n.a,
+                    b: if is_leaf { n.leaf_count } else { n.b },
+                    leaf: is_leaf,
+                }
+            })
+            .collect();
+        let order = bvh.order().to_vec();
+        let mut mesh = TriMesh {
+            vertices,
+            triangles,
+            nodes,
+            order,
+            bvh_fingerprint: 0,
+            culled_triangles: None,
+        };
+        mesh.bvh_fingerprint = mesh.calculate_bvh_fingerprint();
+        Ok((mesh, cert))
+    }
+
+    /// Clone this mesh with an optional render-only per-triangle closed-interface
+    /// optical cull mask (skipping intact interior dielectric seams without
+    /// rebuilding the BVH or mutating geometry identity).
+    #[must_use]
+    pub fn with_closed_interface_cull(
+        &self,
+        culled_triangles: Option<std::sync::Arc<[bool]>>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        cloned.culled_triangles = culled_triangles;
+        cloned
+    }
+
+    /// Optional render-only per-triangle closed-interface optical cull mask.
+    #[must_use]
+    pub fn closed_interface_cull(&self) -> Option<&[bool]> {
+        self.culled_triangles.as_deref()
     }
 
     /// Stable diagnostic fingerprint of the sorted BVH layout. This is not a
@@ -2351,7 +2611,7 @@ impl TriMesh {
     /// Closest watertight triangle intersection through the BVH.
     #[must_use]
     pub fn intersect(&self, ray: &Ray) -> Option<Hit> {
-        match self.intersect_surface_impl(None, ray, f64::INFINITY) {
+        match self.intersect_surface_impl(None, ray, f64::INFINITY, None) {
             Ok(hit) => hit.map(|hit| hit.hit),
             Err(_) => unreachable!("no cancellation context was supplied"),
         }
@@ -2361,7 +2621,7 @@ impl TriMesh {
     /// barycentric correspondence.
     #[must_use]
     pub fn intersect_surface(&self, ray: &Ray) -> Option<MeshHit> {
-        match self.intersect_surface_impl(None, ray, f64::INFINITY) {
+        match self.intersect_surface_impl(None, ray, f64::INFINITY, None) {
             Ok(hit) => hit,
             Err(_) => unreachable!("no cancellation context was supplied"),
         }
@@ -2369,7 +2629,7 @@ impl TriMesh {
 
     /// Cancellable closest triangle intersection for production render paths.
     pub fn intersect_with_cx(&self, cx: &Cx<'_>, ray: &Ray) -> Result<Option<Hit>, Cancelled> {
-        self.intersect_surface_impl(Some(cx), ray, f64::INFINITY)
+        self.intersect_surface_impl(Some(cx), ray, f64::INFINITY, None)
             .map(|hit| hit.map(|hit| hit.hit))
     }
 
@@ -2381,7 +2641,7 @@ impl TriMesh {
         ray: &Ray,
         t_max: f64,
     ) -> Result<Option<Hit>, Cancelled> {
-        self.intersect_surface_impl(Some(cx), ray, t_max)
+        self.intersect_surface_impl(Some(cx), ray, t_max, None)
             .map(|hit| hit.map(|hit| hit.hit))
     }
 
@@ -2392,7 +2652,7 @@ impl TriMesh {
         cx: &Cx<'_>,
         ray: &Ray,
     ) -> Result<Option<MeshHit>, Cancelled> {
-        self.intersect_surface_impl(Some(cx), ray, f64::INFINITY)
+        self.intersect_surface_impl(Some(cx), ray, f64::INFINITY, None)
     }
 
     /// Cancellable closest triangle intersection with local-surface
@@ -2403,7 +2663,19 @@ impl TriMesh {
         ray: &Ray,
         t_max: f64,
     ) -> Result<Option<MeshHit>, Cancelled> {
-        self.intersect_surface_impl(Some(cx), ray, t_max)
+        self.intersect_surface_impl(Some(cx), ray, t_max, None)
+    }
+
+    /// Cancellable closest triangle intersection with an optional per-instance
+    /// closed-interface optical cull mask overriding the mesh-level mask.
+    pub(crate) fn intersect_surface_with_cx_bounded_filtered(
+        &self,
+        cx: &Cx<'_>,
+        ray: &Ray,
+        t_max: f64,
+        override_cull: Option<&[bool]>,
+    ) -> Result<Option<MeshHit>, Cancelled> {
+        self.intersect_surface_impl(Some(cx), ray, t_max, override_cull)
     }
 
     fn intersect_surface_impl(
@@ -2411,6 +2683,7 @@ impl TriMesh {
         cx: Option<&Cx<'_>>,
         input_ray: &Ray,
         caller_t_max: f64,
+        override_cull: Option<&[bool]>,
     ) -> Result<Option<MeshHit>, Cancelled> {
         if let Some(cx) = cx {
             cx.checkpoint()?;
@@ -2421,6 +2694,7 @@ impl TriMesh {
         if self.nodes.is_empty() || caller_t_max.is_nan() || caller_t_max <= 0.0 {
             return Ok(None);
         }
+        let cull_mask = override_cull.or(self.culled_triangles.as_deref());
         let working_t_max = if caller_t_max.is_finite() {
             // Widen in caller space before scaling. Multiplication-only
             // rounding is insufficient when a slightly larger normalized
@@ -2456,6 +2730,11 @@ impl TriMesh {
                 for &ti in &self.order[node.a as usize..(node.a + node.b) as usize] {
                     if let Some(cx) = cx {
                         cx.checkpoint()?;
+                    }
+                    if cull_mask
+                        .is_some_and(|mask| mask.get(ti as usize).copied().unwrap_or(false))
+                    {
+                        continue;
                     }
                     let candidate = self.tri_hit(&ray, ti);
                     if let Some(cx) = cx {
@@ -2509,8 +2788,14 @@ impl TriMesh {
     #[must_use]
     pub fn intersect_surface_bruteforce(&self, input_ray: &Ray) -> Option<MeshHit> {
         let (ray, parameter_scale) = scaled_parameter_ray(input_ray)?;
+        let cull_mask = self.culled_triangles.as_deref();
         let mut best = None;
         for triangle in 0..self.triangles.len() as u32 {
+            if cull_mask
+                .is_some_and(|mask| mask.get(triangle as usize).copied().unwrap_or(false))
+            {
+                continue;
+            }
             if let Some(hit) = self.tri_hit(&ray, triangle)
                 && best
                     .as_ref()
@@ -2795,6 +3080,9 @@ impl core::fmt::Display for SceneTraceError {
 impl core::error::Error for SceneTraceError {}
 
 /// Trace a mixed-chart scene; returns (instance index, hit).
+/// With `nurbs-ray-clearance`, an overlapping NURBS box can still be excluded
+/// by strict outward segment clearance. Unresolved overlap after Newton
+/// returns `StepLimit`.
 #[allow(clippy::float_cmp)] // Exact all-zero direction is structurally invalid.
 pub fn trace_scene(
     backends: &[Backend<'_>],
@@ -2843,7 +3131,15 @@ pub fn trace_scene(
                     termination => return Err(SceneTraceError::BackendFailure(termination)),
                 }
             }
-            Backend::Nurbs(surface) => ray_intersect_nurbs_with_cx(surface, cx, ray, 8, eps)?,
+            Backend::Nurbs(surface) => ray_intersect_nurbs_impl(
+                surface,
+                Some(cx),
+                ray,
+                t_max,
+                8,
+                eps,
+                NurbsRayBudget::default(),
+            )?,
             Backend::Mesh(mesh) => mesh.intersect_with_cx_bounded(cx, ray, t_max)?,
         };
         if let Some(h) = hit.filter(|hit| hit.t > 0.0 && hit.t <= t_max)
@@ -2858,6 +3154,83 @@ pub fn trace_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "nurbs-ray-clearance")]
+    #[test]
+    fn nurbs_clearance_chord_covers_roundoff_and_refuses_unbounded_arithmetic() {
+        let step = f64::EPSILON / 4.0;
+        let ray = Ray {
+            origin: Point3::new(1.0, 0.0, 0.0),
+            dir: Vec3::new(step, -step, 0.0),
+        };
+        let (endpoints, radius) = nurbs_ray_clearance_chord(&ray, Interval::new(0.0, 1.0)).unwrap();
+        let (rounded_x, exact_tail) = two_sum(ray.origin.x, step);
+        assert_eq!(endpoints[1][0].to_bits(), rounded_x.to_bits());
+        assert!(exact_tail > 0.0);
+        assert!(radius >= exact_tail);
+
+        let overflow = Ray {
+            origin: ray.origin,
+            dir: Vec3::new(f64::MAX, 0.0, 0.0),
+        };
+        assert!(nurbs_ray_clearance_chord(&overflow, Interval::new(1.0, 2.0)).is_none());
+    }
+
+    #[cfg(feature = "nurbs-ray-clearance")]
+    #[test]
+    fn finite_nurbs_clearance_uses_spare_work_and_respects_cancellation() {
+        let k = fs_rep_nurbs::KnotVector::new(vec![0.0, 0.0, 1.0, 1.0], 1).unwrap();
+        let tilted = NurbsSurface::new(
+            k.clone(),
+            k,
+            &[
+                vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                vec![[1.0, 0.0, 1.0], [1.0, 1.0, 1.0]],
+            ],
+            &[vec![1.0; 2], vec![1.0; 2]],
+        )
+        .unwrap();
+        let ray = Ray {
+            origin: Point3::new(0.75, 0.5, -1.0),
+            dir: Vec3::new(0.0, 0.0, 2.0),
+        };
+        let gate = fs_exec::CancelGate::new_clock_free();
+        let pool = fs_alloc::ArenaPool::new(fs_alloc::ArenaConfig::default());
+        pool.scope(|arena| {
+            let cx = Cx::new(
+                &gate,
+                arena,
+                fs_exec::StreamKey {
+                    seed: 7,
+                    kernel_id: 61,
+                    tile: 0,
+                    iteration: 0,
+                },
+                asupersync::types::Budget::INFINITE,
+                fs_exec::ExecMode::Deterministic,
+            );
+            let trace =
+                |budget| ray_intersect_nurbs_impl(&tilted, Some(&cx), &ray, 0.75, 8, 1e-12, budget);
+            let mut budget = NurbsRayBudget {
+                max_work_units: 0,
+                ..NurbsRayBudget::default()
+            };
+            let Err(NurbsRayError::WorkLimit { requested, cap: 0 }) = trace(budget) else {
+                panic!("query must report its original work charge");
+            };
+            budget.max_work_units = requested;
+            assert!(matches!(
+                trace(budget),
+                Err(NurbsRayError::IterationLimit { .. })
+            ));
+            assert_eq!(trace(NurbsRayBudget::default()), Ok(None));
+            gate.request();
+            assert_eq!(
+                trace(NurbsRayBudget::default()),
+                Err(NurbsRayError::Cancelled)
+            );
+        });
+    }
 
     #[test]
     fn oblique_mesh_departure_excludes_behind_plane_and_retains_nearby_return() {
@@ -3226,13 +3599,13 @@ mod tests {
             .intersect_surface(&ray)
             .expect("the triangle is hit without a bound");
         let at_bound = mesh
-            .intersect_surface_impl(None, &ray, unbounded.hit.t)
+            .intersect_surface_impl(None, &ray, unbounded.hit.t, None)
             .expect("a non-cancellable traversal cannot cancel")
             .expect("an exact-distance tie remains inside the inclusive bound");
 
         assert_eq!(at_bound, unbounded);
         assert!(
-            mesh.intersect_surface_impl(None, &ray, unbounded.hit.t.next_down())
+            mesh.intersect_surface_impl(None, &ray, unbounded.hit.t.next_down(), None)
                 .expect("a non-cancellable traversal cannot cancel")
                 .is_none(),
             "a hit beyond the caller's current-best bound is pruned"
@@ -3259,7 +3632,7 @@ mod tests {
         assert_eq!(tiny_unbounded.hit.t.to_bits(), caller_t.to_bits());
         assert_eq!(
             tiny_mesh
-                .intersect_surface_impl(None, &scaled_ray, caller_t)
+                .intersect_surface_impl(None, &scaled_ray, caller_t, None)
                 .expect("a non-cancellable traversal cannot cancel"),
             Some(tiny_unbounded),
             "outward scaling must preserve a hit that divides onto the exact caller bound"

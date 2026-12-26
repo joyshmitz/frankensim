@@ -38,6 +38,7 @@ use super::dynamic::relaxation::{
 };
 use super::plate::{PlateApertureMotion, PlateApertureReduction};
 use crate::acoustic_realize::AcousticRealizeError;
+use crate::port_adoption::{ModulePorts, PortTransfer, StepAccount};
 use crate::unilateral_contact::distributed::ApertureContactStep;
 use fs_dcontact::{ContactStorage, Obstacle};
 use fs_material::gas::GasState;
@@ -355,6 +356,7 @@ pub struct PairedAperture {
     // parasitic mode instead.
     supply_inertance_pa_s_m3: f64,
     samples: u64,
+    ports: ModulePorts,
 }
 
 fn invalid(what: &'static str) -> AcousticRealizeError {
@@ -369,13 +371,20 @@ impl Storage for ZeroStorage {
     fn gradient(&self, _: &[f64], out: &mut [f64]) { out.fill(0.0); }
 }
 #[derive(Clone, Copy)]
-struct Trial { velocity: [f64; 2], dp: f64, residual: f64, scale: f64 }
+pub(super) struct Trial {
+    pub(super) velocity: [f64; 2],
+    pub(super) dp: f64,
+    pub(super) residual: f64,
+    pub(super) scale: f64,
+}
 
 // Complete immutable candidate. Public observations remain Copy, but material
 // histories cannot be accidentally discarded when a network accepts a frame.
 pub(super) struct PairedTrial {
     pub(super) frame: PairedApertureFrame,
     memory: [Option<MemoryTrial>; 2],
+    transfers: [PortTransfer; 4],
+    energy_tolerance_j: f64,
 }
 
 impl PairedAperture {
@@ -422,7 +431,16 @@ impl PairedAperture {
             BladePropagator::ExactZoh => Some([ExactBlade::new(&spec.blades[0], spec.time_step_s)?,
                 ExactBlade::new(&spec.blades[1], spec.time_step_s)?]),
         };
-        let model = Self { spec, blades, contact, contact_storage: contact_storage.into(), plates: None, gas: None, viscous_slit: None, relaxation: [None, None], closure: None, exact, supply_inertance_pa_s_m3: 0.0, samples: 0 };
+        let ports = ModulePorts::new(
+            "paired-aperture",
+            vec![
+                ("upstream", fs_ports::PortKind::FluidPressureFlux),
+                ("downstream", fs_ports::PortKind::FluidPressureFlux),
+                ("plate/0", fs_ports::PortKind::MechanicalForceVelocity),
+                ("plate/1", fs_ports::PortKind::MechanicalForceVelocity),
+            ],
+        );
+        let model = Self { spec, blades, contact, contact_storage: contact_storage.into(), plates: None, gas: None, viscous_slit: None, relaxation: [None, None], closure: None, exact, supply_inertance_pa_s_m3: 0.0, samples: 0, ports };
         model.admit_linear_clock()?;
         model.validate_state(blades)?;
         Ok(model)
@@ -694,6 +712,19 @@ impl PairedAperture {
         Ok(frame)
     }
     pub(super) fn accept(&mut self, trial: PairedTrial) {
+        self.ports.accept(
+            StepAccount {
+                tick: trial.frame.aperture.step,
+                duration_s: self.spec.time_step_s,
+                storage_change_j: Some(trial.frame.aperture.storage_change_j),
+                loss_j: Some(trial.frame.aperture.dissipated_energy_j),
+                included_work_j: 0.0,
+                entropy_change_j_k: 0.0,
+                tolerance_j: Some(trial.energy_tolerance_j),
+                unavailable: None,
+            },
+            trial.transfers,
+        );
         for (memory, next) in self.relaxation.iter_mut().zip(trial.memory) {
             if let (Some(memory), Some(next)) = (memory, next) { memory.accept(next); }
         }
@@ -747,62 +778,9 @@ impl PairedAperture {
         let trial = if let Some(closure) = &self.closure {
             self.solve_profiled(drive, free, mobility, closure)?
         } else {
-            let pressure_mobility = (0..2).map(|i| mobility[i]*b[i].pressure_area_m2*b[i].pressure_area_m2).sum::<f64>();
-            let denominator = 1.0 + z*pressure_mobility;
-            if !denominator.is_finite() { return Err(invalid("paired swept-flow compliance overflowed")); }
-            let mut evaluations = 0;
-            let mut evaluate = |velocity: f64| -> Result<Trial, AcousticRealizeError> {
-                evaluations += 1;
-                if evaluations > self.spec.limits.max_evaluations { return Err(invalid("paired aperture nonlinear work budget exhausted")); }
-                let next_gap = gap + dt*velocity;
-                let force = contact.response(next_gap, velocity).map_err(nonlinear)?.force;
-                let base = [free[0]+mobility[0]*force, free[1]+mobility[1]*force];
-                let moving = drive.body_flow_m3_s - b[0].pressure_area_m2*base[0] - b[1].pressure_area_m2*base[1];
-                let source = (drive.upstream_pressure_pa - 2.0*drive.incoming_pressure_pa - z*moving)/denominator;
-                let opening = f64::midpoint(gap, next_gap).max(0.0);
-                // Eliminate the independent pressure/swept-motion response first.
-                // This is the ORIGINAL continuous Bernoulli junction at its reduced
-                // impedance, not an extra source or a fixed-opening approximation.
-                let dp = match self.viscous_slit {
-                    Some(law) => law.fixed_opening_pressure_drop(self.spec.width_m, opening,
-                        self.spec.density_kg_m3, z/denominator, source)?,
-                    None => super::moving::fixed_opening_pressure_drop(self.spec.width_m, opening,
-                        self.spec.density_kg_m3, z/denominator, source)?,
-                };
-                let velocities = [base[0]-mobility[0]*b[0].pressure_area_m2*dp,
-                    base[1]-mobility[1]*b[1].pressure_area_m2*dp];
-                let residual = velocity - velocities[0] - velocities[1];
-                let scale = velocity.abs() + velocities[0].abs() + velocities[1].abs()
-                    + free[0].abs() + free[1].abs();
-                if ![velocity, next_gap, dp, residual, scale].iter().all(|x| x.is_finite()) {
-                    return Err(invalid("paired aperture trial left the finite physical domain"));
-                }
-                Ok(Trial { velocity: velocities, dp, residual, scale })
-            };
-            let resolved = |t: Trial| t.residual.abs() <= self.spec.limits.velocity_tolerance_m_s
-                + self.spec.limits.relative_tolerance*t.scale;
-            let initial = evaluate(free[0]+free[1])?;
-            let trial = if resolved(initial) { initial } else {
-                let mut span = (free[0].abs()+free[1].abs()).max(0.01);
-                let (mut lo, mut hi) = (-span, span);
-                let (mut left, mut right) = (evaluate(lo)?, evaluate(hi)?);
-                while left.residual > 0.0 || right.residual < 0.0 {
-                    span *= 2.0;
-                    if !span.is_finite() { return Err(invalid("paired aperture root has no finite bracket")); }
-                    if left.residual > 0.0 { lo = -span; left = evaluate(lo)?; }
-                    if right.residual < 0.0 { hi = span; right = evaluate(hi)?; }
-                }
-                loop {
-                    if resolved(left) { break left; }
-                    if resolved(right) { break right; }
-                    let mid = f64::midpoint(lo,hi);
-                    if mid == lo || mid == hi { return Err(invalid("paired aperture unresolved gap momentum balance")); }
-                    let next = evaluate(mid)?;
-                    if resolved(next) { break next; }
-                    if next.residual < 0.0 { lo=mid; left=next; } else { hi=mid; right=next; }
-                }
-            };
-            trial
+            super::uniform::solve_paired(
+                &self.spec, free, mobility, gap, z, drive, &contact, self.viscous_slit,
+            )?
         };
         let after = [old[0].displacement_m+dt*trial.velocity[0], old[1].displacement_m+dt*trial.velocity[1]];
         let next_gap = self.spec.rest_opening_m + after[0] + after[1];
@@ -851,7 +829,8 @@ impl PairedAperture {
         let bore = outgoing+drive.incoming_pressure_pa;
         let wave = (outgoing-drive.incoming_pressure_pa)/z;
         let viscous = (0..2).map(|i| b[i].damping_n_s_m*trial.velocity[i]*trial.velocity[i]).sum::<f64>();
-        let mechanical = dt*(forces[0]*trial.velocity[0]+forces[1]*trial.velocity[1]);
+        let mechanical_power = [forces[0]*trial.velocity[0], forces[1]*trial.velocity[1]];
+        let mechanical = dt*(mechanical_power[0]+mechanical_power[1]);
         let mut memory: [Option<MemoryTrial>; 2] = [None, None];
         let (mut memory_energy, mut memory_loss) = (0.0, 0.0);
         for i in 0..2 {
@@ -915,8 +894,20 @@ impl PairedAperture {
             || aperture.dissipated_energy_j < -allowance*scale
             || aperture.flow_residual_m3_s.abs() > allowance*flow_scale.max(f64::MIN_POSITIVE)
         { return Err(invalid("paired aperture refused an unresolved physical work or flow balance")); }
+        let volume = dt * (wave - drive.body_flow_m3_s);
+        let transfers = [
+            PortTransfer::work(drive.upstream_pressure_pa * volume, true),
+            PortTransfer::work(-bore * volume, true),
+            PortTransfer::work(dt * mechanical_power[0], true),
+            PortTransfer::work(dt * mechanical_power[1], true),
+        ];
+        // The observer rounds the two pressure and two force contributions
+        // separately. Leave the native acceptance budget in the solver.
+        let split_roundoff_j = transfers.iter()
+            .map(|port| 16.0 * f64::EPSILON * port.energy_j.abs()).sum::<f64>();
         Ok(PairedTrial { frame: PairedApertureFrame { aperture, blades: next, pressure_drop_pa: trial.dp,
-            contact_force_n: contact_normal, blade_contact_forces_n: contact_forces, momentum_residual_n: momentum }, memory })
+            contact_force_n: contact_normal, blade_contact_forces_n: contact_forces, momentum_residual_n: momentum },
+            memory, transfers, energy_tolerance_j: allowance * scale.max(f64::MIN_POSITIVE) + split_roundoff_j })
     }
 }
 
@@ -947,6 +938,8 @@ impl PairedAperture {
             .map_err(AcousticRealizeError::TimeResolution)
     }
 }
+
+crate::port_adoption::impl_ported_module!(PairedAperture, ports);
 
 #[cfg(test)]
 mod tests;

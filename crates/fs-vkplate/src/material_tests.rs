@@ -673,6 +673,22 @@ fn g1_bending_viscosity_has_the_sourced_tensor_power_and_physical_orientation() 
 }
 
 #[test]
+fn g0_substeps_check_the_candidate_band_before_changing_the_clock() {
+    let source = pack_with_viscosity(
+        "band-limited plate", 1390.0, 4e9, Some(0.3),
+        Some(([8e4, 6e4, 3e4, 1e4, 4e3, -3e3], (0.0, 2e5), false)),
+    );
+    let mut ins = Instrument::new(48_000.0);
+    ins.add(viscous_plate(&viscous_binding(&source, 0.23), Edge::Clamped));
+    ins.validate_bending_loss_clock().unwrap();
+    // The source uses cyclic Hz. The 192 kHz Nyquist fits, 384 kHz does not.
+    assert_eq!(ins.select_substeps(48_000.0, &[8, 16], 0.6).unwrap(), 8);
+    let error = ins.select_substeps(48_000.0, &[16], 0.6).unwrap_err();
+    assert!(error.contains("Nyquist 384000 Hz"), "{error}");
+    assert_eq!(ins.rate, 48_000.0);
+}
+
+#[test]
 fn g0_centered_material_dissipation_closes_the_actual_staggered_energy() {
     let source = pack_with_viscosity(
         "passive viscosity",
@@ -928,6 +944,33 @@ fn g0_source_viscosity_participates_in_the_real_kit_clock_admission() {
     let error = result.err().expect("excessive viscosity must refuse every supported clock");
     assert!(error.contains("material bending viscosity"), "{error}");
     assert!(error.contains("32x oversampling"), "{error}");
+}
+
+#[test]
+fn g3_ported_drum_keeps_the_same_opening_across_film_loss_laws() {
+    let film = pack("declared film", 1390.0, 4e9, Some(0.38));
+    let stick = pack("declared striker", 800.0, 12e9, Some(0.3));
+    let viscous = pack_with_viscosity(
+        "film with bending loss",
+        1390.0,
+        4e9,
+        Some(0.38),
+        Some(([1.0, 1.0, 0.4, 0.2, 0.0, 0.0], (0.0, 1e7), false)),
+    );
+    let mut spec = kit::kick();
+    spec.grid *= 6.0;
+    spec.port = Some(0.045);
+    let reference = kit::drum(&spec, &[]).unwrap();
+    for cards in [binding(&film, &film, &stick), viscous_binding(&viscous, 0.0)] {
+        let mut piece = kit::drum_with_materials(&spec, &[], standard_gas(), &cards).unwrap();
+        let head = &piece.instrument.bodies[1];
+        let port = piece.instrument.cavities[0].port.as_ref().unwrap();
+        assert!(head.node_at(port.pos[0], port.pos[1]).is_none());
+        assert_eq!(head.xy, reference.instrument.bodies[1].xy);
+        assert!(head.head_radiation.is_some());
+        let mut output = vec![0.0; piece.instrument.mics.len()];
+        piece.instrument.try_step(&mut output).unwrap();
+    }
 }
 
 #[test]
@@ -1460,7 +1503,7 @@ fn card_snare_takes_its_coils_printed_strand_count() {
 
 #[test]
 fn g1_card_snare_wires_are_coils_of_the_sourced_steel_and_say_what_is_declared() {
-    use crate::coil::{CANOPUS_VINTAGE, COIL_ENDS_NOTE, CoilWire};
+    use crate::coil::{CANOPUS_VINTAGE, COIL_ENDS_NOTE, CoilGeometry, CoilWire};
     let film = pack("declared film", 1390.0, 4e9, Some(0.38));
     let stick = pack("declared striker", 800.0, 12e9, Some(0.3));
     let cards = snare_wire_binding(binding(&film, &film, &stick)).unwrap();
@@ -1476,6 +1519,14 @@ fn g1_card_snare_wires_are_coils_of_the_sourced_steel_and_say_what_is_declared()
     near(wire.bending_n_m2(), 2.0 * sin / (bend + twist));
     near(wire.mass_per_m(), 7800.0 * PI * d * d / 4.0 / sin);
     near(wire.wire_bending_share(), bend / (bend + twist));
+    // Pulled lengthwise: per metre of coil 1/sin a of wire turns on the arm D/2.
+    let arm = dm / 2.0;
+    near(wire.stretch_n(), sin / (arm * arm * (cos2 / (79.29e9 * 2.0 * i) + sin * sin / (212e9 * i))));
+    // A close-wound spring is the textbook's G d^4 / (8 D^3 N).
+    let close = CoilGeometry { wire_diameter_m: 0.5e-3, outer_diameter_m: 8.5e-3, pitch_m: 0.6e-3, source: "a made-up spring" };
+    let spring = CoilWire::new(&close, steel, &standard_gas()).unwrap().stretch_n();
+    let textbook = 79.29e9 * d.powi(4) * 0.6e-3 / (8.0 * 8e-3_f64.powi(3));
+    assert!((spring / textbook - 1.0).abs() < 1e-3, "{spring} N beside {textbook} N");
     // Material loss: fs-material's exact thermoelastic series of the same state, plus the card's
     // 1.4e-4 excess only inside its 8-3000 Hz band, on the wire-bending share of the mode's
     // bending energy; a pure-tension mode has none.
@@ -1572,6 +1623,60 @@ fn g1_card_snare_wires_are_coils_of_the_sourced_steel_and_say_what_is_declared()
         .err()
         .unwrap();
     assert!(refused.starts_with("snare wire steel:"), "{refused}");
+}
+
+#[test]
+fn g1_thin_parts_of_another_solid_keep_their_size_and_pull_and_take_its_mass_stiffness_and_loss() {
+    use crate::coil::{CANOPUS_VINTAGE, CoilWire};
+    use crate::materials::ThinSolid;
+    // A bar at 10 Hz with a loss tangent of a thousandth: ln(1000) / (pi 0.01) seconds to a thousandth.
+    let gold = ThinSolid::from_numbers(&[8e10, 0.35, 13_600.0, 1e-3]).unwrap();
+    near(gold.t60_s(10.0), 219.880_679_663_828_3);
+    for wrong in [&[8e10, 0.35, 13_600.0][..], &[8e10, 0.5, 13_600.0, 1e-3], &[-1.0, 0.3, 1.0, 1e-3], &[8e10, 0.35, 13_600.0, 0.0]] {
+        assert!(ThinSolid::from_numbers(wrong).is_err(), "{wrong:?}");
+    }
+    let film = pack("declared film", 1390.0, 4e9, Some(0.38));
+    let stick = pack("declared striker", 800.0, 12e9, Some(0.3));
+    let bare = snare_wire_binding(binding(&film, &film, &stick)).unwrap();
+    // It takes the place of a film loss curve, so there must be one.
+    assert!(bare.clone().all_thin_parts_of(gold).is_err());
+
+    // A coil drawn from the numbers of its own steel (Heptonstall's E and density, Fuchs' G) is the same coil.
+    let coil = CoilWire::new(&CANOPUS_VINTAGE, bare.snare_wire().unwrap(), &standard_gas()).unwrap();
+    let again = coil.clone().drawn_from(&ThinSolid { young_pa: 212e9, poisson: 212.0 / (2.0 * 79.29) - 1.0, density_kg_m3: 7800.0, loss_tangent: 1e-3 });
+    near(again.bending_n_m2(), coil.bending_n_m2());
+    near(again.mass_per_m(), coil.mass_per_m());
+    near(again.wire_bending_share(), coil.wire_bending_share());
+    near(again.material_rate(1000.0, 0.4), 0.5 * 1000.0 * 0.4 * 1e-3);
+
+    // A drum on its cards, and the same drum with both heads and its wires of the other solid.
+    let mut spec = kit::snare();
+    spec.grid *= 6.0;
+    let build = |spec: &kit::DrumSpec| crate::kit_cards::drum(spec, 1.0, &[], false, false).unwrap();
+    let (own, other) = (build(&spec), build(&kit::DrumSpec { thin_parts: Some(gold), ..spec }));
+    let cards = own.instrument.materials.as_ref().unwrap();
+    let (young, poisson, density) = cards.surface_elastic(0);
+    assert_eq!(other.instrument.materials.as_ref().unwrap().surface_elastic(1), (8e10, 0.35, 13_600.0));
+    for (a, b) in own.instrument.bodies.iter().zip(&other.instrument.bodies) {
+        assert_eq!((&a.name, a.n, a.tension), (&b.name, b.n, b.tension));
+        let wire = a.name.starts_with("wire ");
+        if !(wire || a.name.contains("batter") || a.name.contains("resonant")) {
+            assert_eq!(a.mass, b.mass, "{}", a.name);
+            continue;
+        }
+        let ratio = if wire { 13_600.0 / 7800.0 } else { 13_600.0 / density };
+        for (m, heavier) in a.mass.iter().zip(&b.mass) {
+            near(*heavier, m * ratio);
+        }
+        if wire { continue; }
+        let stiffer = 8e10 / (1.0 - 0.35 * 0.35) / (young / (1.0 - poisson * poisson));
+        // Free of the edges' Poisson terms, a clamped plate's bending energy goes with its flexural rigidity.
+        let bump: Vec<f64> = a.xy.iter().map(|&[x, y]| (1.0 - (x * x + y * y) / spec.radius.powi(2)).max(0.0).powi(2)).collect();
+        let got = b.stiff.quad(&bump) / a.stiff.quad(&bump);
+        assert!((got / stiffer - 1.0).abs() < 0.02, "{}: {got} against {stiffer}", a.name);
+    }
+    assert!(other.notes.iter().any(|n| n.starts_with("both heads and the wires drawn from another solid")));
+    assert!(!other.notes.iter().any(|n| n == crate::kit_cards::FILM_LOSS_SOURCE_NOTE));
 }
 
 #[test]
@@ -1718,7 +1823,7 @@ fn card_hats_weigh_their_printed_weights() {
                    (preset.name, preset.radius, preset.bell_radius, preset.bow_rise, preset.bell_rise, preset.grid, preset.t60, preset.elastic));
         assert_eq!(card.provenance, Some(kit::CARD_HIHAT_RECEIPT));
     }
-    assert_eq!(top.elastic, kit::BRONZE);
+    assert_eq!(top.elastic, *kit::BRONZE);
     for s in ["1100 g", "1300 g", "timmermuziek.nl", "one source", "SH-HM14R is assumed", "B20", "rim contact"] {
         assert!(kit::CARD_HIHAT_RECEIPT.contains(s), "{s}");
     }
@@ -1742,7 +1847,7 @@ fn g2_card_cymbals_and_hats_take_the_declared_interface_and_presets_say_theirs_w
     let card = kit::cymbal_with_interface(&coarse(ride), &hit, &kit::DECLARED_CYMBAL_INTERFACE).unwrap();
     assert!(card.notes.iter().any(|n| n == kit::DECLARED_CYMBAL_INTERFACE.cymbal_receipt));
     assert!(!card.notes.iter().any(|n| n.contains("fitted to a recording")));
-    assert_eq!(stick_mu(&card), kit::DECLARED_STICK_LOSS_S_M);
+    assert_eq!(stick_mu(&card), *kit::DECLARED_STICK_LOSS_S_M);
 
     // The hi-hat's rim gaps: the presets' two-lobe waviness, the card route's flat rims.
     let rim_gaps = |p: &kit::Piece| p.instrument.contacts.iter()
@@ -1753,10 +1858,10 @@ fn g2_card_cymbals_and_hats_take_the_declared_interface_and_presets_say_theirs_w
     assert!(fitted.notes.iter().any(|n| n == kit::FITTED_CYMBAL_INTERFACE.hat_receipt));
     assert_eq!(stick_mu(&fitted), 0.05);
     // the card route's build (drum_cards::hihat): the declared interface on the card shells
-    let card = kit::hihat_with_interface_and_specs(0.002, 0.0, &[(0.0, 1.0)], kit::DECLARED_HIHAT_RIM_LAW, &kit::DECLARED_CYMBAL_INTERFACE, kit::card_hihat_spec()).unwrap();
+    let card = kit::hihat_with_interface_and_specs(0.002, 0.0, &[(0.0, 1.0)], *kit::DECLARED_HIHAT_RIM_LAW, &kit::DECLARED_CYMBAL_INTERFACE, kit::card_hihat_spec()).unwrap();
     assert!(card.notes.iter().any(|n| n == kit::DECLARED_CYMBAL_INTERFACE.hat_receipt));
     assert_eq!(card.notes.iter().filter(|n| n.as_str() == kit::CARD_HIHAT_RECEIPT).count(), 1, "the shells' one receipt, once");
-    assert_eq!(stick_mu(&card), kit::DECLARED_STICK_LOSS_S_M);
+    assert_eq!(stick_mu(&card), *kit::DECLARED_STICK_LOSS_S_M);
     let (fitted_gaps, card_gaps) = (rim_gaps(&fitted), rim_gaps(&card));
     assert!(!card_gaps.is_empty() && card_gaps.len() == fitted_gaps.len());
     // the shells' rest shapes vary the gap a little either way; the waviness adds up to 0.15 mm
@@ -1770,9 +1875,9 @@ fn g2_card_cymbals_and_hats_take_the_declared_interface_and_presets_say_theirs_w
     // Rim friction (rulings 7520 G1 and 10862): both routes take the measured tin bronze on
     // itself, and both receipts cite it; no route keeps the 0.5 picked by grade.
     let rubs = |p: &kit::Piece| p.instrument.frictions.iter().map(|f| f.mu).collect::<Vec<_>>();
-    assert_eq!(kit::BRONZE_RIM_FRICTION, 0.6);
-    assert!(rubs(&fitted).len() == fitted_gaps.len() && rubs(&fitted).iter().all(|&m| m == kit::BRONZE_RIM_FRICTION));
-    assert!(rubs(&card).len() == card_gaps.len() && rubs(&card).iter().all(|&m| m == kit::BRONZE_RIM_FRICTION));
+    assert_eq!(*kit::BRONZE_RIM_FRICTION, 0.6);
+    assert!(rubs(&fitted).len() == fitted_gaps.len() && rubs(&fitted).iter().all(|&m| m == *kit::BRONZE_RIM_FRICTION));
+    assert!(rubs(&card).len() == card_gaps.len() && rubs(&card).iter().all(|&m| m == *kit::BRONZE_RIM_FRICTION));
     assert!(kit::FITTED_CYMBAL_INTERFACE.hat_receipt.contains("rim friction 0.6 (Buckley, Cu-10Sn self-mated; ruling 10862)"));
     assert!(kit::FITTED_CYMBAL_INTERFACE.hat_receipt.contains("a kinetic average only, with no static limit or micro-slip data"));
     assert!(!kit::FITTED_CYMBAL_INTERFACE.hat_receipt.contains("picked by grade"));
@@ -2263,7 +2368,7 @@ fn g1_the_crash_shaft_is_the_hickory_card_across_its_grain_on_bronze() {
         shaft.mass_kg,
         806.4 * effective_volume_m3(&Z5A_PROFILE, Z5A_GRIP_M, SHOULDER_STATION_M).unwrap(),
     );
-    assert!(shaft.mass_kg > 806.4 / 800.0 * kit::STICK_TIP_KG);
+    assert!(shaft.mass_kg > 806.4 / 800.0 * *kit::STICK_TIP_KG);
     // The two across-grain compliances from the closed-form stiffnesses of the card's
     // transversely isotropic solid, independent of the compliance inversion.
     let e_l = 16_390e6;
@@ -2289,7 +2394,7 @@ fn g1_the_crash_shaft_is_the_hickory_card_across_its_grain_on_bronze() {
         EllipticHertz::solve(plane + target, grain + target, 0.5 / radius, 0.5 / 0.475e-3).unwrap();
     let Law::Power { k, alpha, mu } = shaft.law;
     // the card route's declared stick loss, not the presets' fitted one (ruling 7486)
-    assert_eq!((alpha, mu, SHAFT_CONTACT_LOSS_S_M), (1.5, 0.2, kit::DECLARED_STICK_LOSS_S_M));
+    assert_eq!((alpha, mu, *SHAFT_CONTACT_LOSS_S_M), (1.5, 0.2, *kit::DECLARED_STICK_LOSS_S_M));
     assert!(
         (k / contact.k() - 1.0).abs() < 1e-9,
         "{k} vs {}",

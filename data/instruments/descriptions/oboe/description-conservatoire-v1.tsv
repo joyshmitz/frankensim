@@ -1,0 +1,79 @@
+frankensim.wind-description.v1
+key	value	unit	status	source
+description_id	oboe-conservatoire-loree-authored-v1	-	authored	-
+chart.pitch_basis	concert	-	authored	Fingering keys name written and sounding pitch.
+family	oboe, double reed, modern Conservatoire Loree-class conical bore (648 mm, concave bell, 23 tone holes including explicitly dimensioned 1st/2nd/3rd octave vents) with curved-shell Arundo donax cane reed derivation; resolves Db4, F4, G5, Ab5, and Eb6	-	authored	-
+specimen_dir	data/instruments/geometry/oboe-conservatoire-loree-authored-v1	path	authored-estimate	Modern Conservatoire Loree-class bore (Nederveen 1967 + Plitnik & Strong 1979 Strasser concave bell + US 6,124,537 / Fox 0.81x0.70 mm octave vents) + 3D OBJ mesh (oboe-conservatoire.obj)
+fingering_chart	data/instruments/geometry/oboe-conservatoire-loree-authored-v1/fingerings.tsv	path	authored-estimate	20 selected fingerings from Bb3 through Eb6. Octave vents 1st (hole 3, 129 mm), 2nd (hole 1, 74 mm), 3rd/Eb6 (hole 2, 104 mm) and half-hole key (hole 6, 182 mm) use binary states.
+bore.interpolation	linear radius between consecutive stations (cone), cylinder when equal	-	authored	Cane reed + 47 mm brass staple (0..72 mm) + upper/lower grenadilla joints + concave bell (648 mm total)
+tonehole.diameter_quantity	hole-diameter	-	authored-estimate	oboe-conservatoire-loree-authored-v1/dimensions.tsv (octave vents 1-3 explicitly 0.81-0.85 mm)
+tonehole.height_quantity	hole-length-shortest	-	authored-estimate	Octave vents 1-3 explicitly 0.70 mm metal chimney depth (Fox / US 6,124,537)
+tonehole.opening	1 for holes in the fingering open set, 0 otherwise	-	authored-estimate	oboe-conservatoire-loree-authored-v1/fingerings.tsv
+mouthpiece.part	-	-	authored	Double reed + 47 mm staple modelled as bore stations 0..72 mm
+reed.rest_opening_m	0.00036	m	derived	Almeida, Vergez & Causse (2007) rest area ~2.0 mm2 / 5.6 mm equivalent slit width; see reed-blade-derivation.tsv
+reed.width_m	0.0056	m	published-measured	Almeida et al. (2002) area/width coefficient 5.3-5.9 mm
+reed.closing_pressure_pa	14894	Pa	derived	Curved-shell Arundo donax derivation P_M = k_h * h0 / S_r (S_r = 55.5 mm2); inside Almeida et al. (2007) 14-20 kPa oboe range
+reed.stiffness_n_m	2297	N/m	derived	Euler-Bernoulli flexural (1407 N/m) + Donnell curved-arch shell membrane stiffening (3187 N/m), halved into opening coordinate h = h0 - 2x; see reed-blade-derivation.tsv
+reed.mass_kg	9.61e-6	kg	derived	Wet Arundo donax scraped blade modal mass (3.21 mg bare) + coupled embouchure lip tissue mass, halved into opening coordinate h (operating f_r = 2461 Hz); replaces borrowed clarinet mass
+reed.damping_ratio	0.145	-	derived	Wet cane internal loss (~0.04) + embouchure lip tissue damping (~0.105); replaces borrowed clarinet damping
+reed.staple_recovery_cp	0.8	-	published-measured	Almeida, Vergez & Causse (2007) oboe staple pressure recovery C_p = 0.8; emitted by lower_reed_performance.py and music_render instrument as staple_recovery 0.8 4.0e-6
+reed.staple_recovery_area_m2	4.0e-6	m2	published-measured	Almeida, Vergez & Causse (2007) staple constriction area S_c = 4 mm2; paired with reed.staple_recovery_cp
+reed.contraction	0.611	-	borrowed	2D free-streamline jet contraction pi/(pi+2) = 0.611 (borrowed upper-bound; omitted on altissimo Eb6 below)
+at.eb6.reed.contraction	-	-	authored	Altissimo Eb6 omits jet contraction row
+at.eb6.reed.rest_opening_m	0.00024	m	authored-estimate	Pinched altissimo embouchure (lip-damped higher reed stiffness/resonance for 3rd register Eb6)
+at.eb6.reed.closing_pressure_pa	16800	Pa	authored-estimate	Pinched altissimo embouchure closing pressure for 3rd register Eb6
+at.eb6.reed.mass_kg	7.20e-6	kg	authored-estimate	Pinched altissimo embouchure effective reed mass for 3rd register Eb6
+at.eb6.reed.stiffness_n_m	2950	N/m	authored-estimate	Pinched altissimo embouchure reed stiffness for 3rd register Eb6
+at.eb6.reed.damping_ratio	0.16	-	authored-estimate	Pinched altissimo embouchure reed damping ratio for 3rd register Eb6
+reed.operating_blowing_pa	6865	Pa	published-measured	Fuks & Sundberg (1996) Table A6 Ob2 ff F4 mean (70 cm H2O = 6865 Pa); default operating point unless overridden by at.<fingering>.reed.operating_blowing_pa below
+at.db4.reed.operating_blowing_pa	5908	Pa	published-measured	Fuks & Sundberg (1996) Table A6 Ob2 ff per-note blowing pressure for Db4
+at.d4.reed.operating_blowing_pa	6178	Pa	published-measured	Fuks & Sundberg (1996) Table A6 Ob2 ff per-note blowing pressure for D4
+at.bb4.reed.operating_blowing_pa	7551	Pa	published-measured	Fuks & Sundberg (1996) Table A6 Ob2 ff per-note blowing pressure for Bb4
+at.d5.reed.operating_blowing_pa	8041	Pa	published-measured	Fuks & Sundberg (1996) Table A6 Ob2 ff per-note blowing pressure for D5
+at.g5.reed.operating_blowing_pa	10689	Pa	published-measured	Fuks & Sundberg (1996) Table A6 Ob2 ff per-note blowing pressure for G5
+at.ab5.reed.operating_blowing_pa	10983	Pa	published-measured	Fuks & Sundberg (1996) Table A6 Ob2 ff per-note blowing pressure for Ab5
+at.eb6.reed.operating_blowing_pa	11400	Pa	published-measured	Fuks & Sundberg (1996) Table A6 Ob2 ff extrapolated blowing pressure for Eb6
+reed.constriction_noise_seed	7	-	authored	Oldham & Ukpoho (1990) third-octave slit turbulence noise
+reed.constriction_noise_duct_radius_m	0.002669	m	derived	Oboe reed-blade split section equivalent radius 2.669 mm (matching live oboe F4/G5/Ab5 convention)
+tonehole.interaction_law	tmmi	-	published-model	Lefebvre, Scavone & Kergomard (2013) open-hole mutual radiation
+tonehole.interaction_epsilon	2 piston	-	published-model	Half-space baffled-piston mutual radiation factor
+tonehole.lengths	lefebvre-scavone-2012	-	published-model	Lefebvre & Scavone (2012) thick-wall tone-hole length corrections
+bore.gas_field_mode	continuous	-	published-model	Noreland (2013) bore air temperature and saturated water-vapour profile scaled to the 0.648 m Conservatoire oboe bore
+bore.gas_field_steps	8	-	authored	Magnus steps per smooth span of the continuous gas field
+bore.gas_field_basis	mole	-	authored	Station fractions are mole fractions
+bore.gas_field_species	N2 O2 Ar CO2 H2O	-	authored	Species columns of every bore.gas_station row
+bore.gas_station.01	0.0 304.15 0.7462654331561283 0.1575933506970268 0.008914771566770844 0.04298900955531718 0.04423743502475695	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.02	0.0702238117 304.15 0.7462654331561283 0.1575933506970268 0.008914771566770844 0.04298900955531718 0.04423743502475695	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.03	0.1209013682 303.384526358565 0.7477437471234964 0.15790553513053926 0.008932431277026105 0.04307416860254811 0.04234411786639017	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.04	0.1688194256 302.61905271713 0.7491667360523011 0.15820603624359053 0.008949430082918384 0.0431561406220731 0.04052165699911689	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.05	0.2167374831 301.853579075695 0.7505361430302497 0.15849522213447403 0.008965788807104125 0.043235026025368786 0.03876782000280341	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.06	0.2646555405 301.08810543426 0.7518536680744855 0.1587734518060136 0.00898152775772547 0.043310922742809496 0.03708042961896591	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.07	0.3125735979 300.32263179282495 0.7531209688283836 0.15904107531271014 0.008996666736734075 0.04338392626380654 0.03545736285836565	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.08	0.3604916554 299.55715815138996 0.754339661256668 0.15929843390753368 0.009011225048194866 0.0434541296768508 0.03389655011075269	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.09	0.4084097128 298.79168450995496 0.7555113203386216 0.15954586018831257 0.009025221506567021 0.04352162370944542 0.032395974257053414	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.10	0.4563277702 298.02621086851997 0.7566374807591605 0.15978367824367193 0.009038674444959444 0.04358649676791554 0.030953669784292655	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.11	0.5042458277 297.260737227085 0.7577196375975487 0.16001220379847358 0.009051601723358027 0.04364883497708205 0.029567721903537673	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.12	0.5521638851 296.49526358565 0.7587592470135331 0.16023174435871132 0.009064020736822137 0.04370872221978675 0.0282362656711467	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.13	0.6000819426 295.729789944215 0.7597577269306806 0.1604425993558153 0.00907594842364763 0.043766240176256355 0.0269574851136002	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+bore.gas_station.14	0.6480000000000004 294.96431630278 0.7607164577167036 0.1606450602903206 0.009087401273493938 0.04382146836329299 0.025729612356188872	m K mole-fractions	published-model	Noreland (2013) bore air profile scaled to oboe bore length
+ambient.gas_pack	breath-woodwind-exhaled-coltman1966-nederveen1969	-	published-model	Exhaled breath gas pack
+exterior.temperature_k	293.15	K	authored	20 C dry room air
+exterior.pressure_pa	101325	Pa	authored	Standard atmosphere
+exterior.relative_humidity	0	-	authored	Dry room air
+observer.record	baffled_outlet 0 0 0.5 32 128 4800	-	authored	Standard woodwind receiver
+observer.law	iso9613	-	published-model	ISO 9613 exterior absorption
+observer.termination	flanged	-	authored	Flanged termination
+audio.rate_hz	48000	Hz	authored	48 kHz mechanics & output clock (or 96 kHz with --decimate)
+audio.full_scale_pa	20	Pa	authored	PCM scale
+audio.duration_s	2.65	s	authored	Standard note duration
+compile_limits	600000 8192	-	authored	Solver limits
+gesture.control_rate_hz	48000	Hz	authored	Control rate
+gesture.attack_start_s	0.15	s	authored	Attack start
+gesture.attack_s	0.02	s	authored	Attack ramp
+gesture.release_start_s	2.45	s	authored	Release start
+gesture.release_s	0.06	s	authored	Release ramp
+player.level	ff	-	published-measured	Fuks & Sundberg (1996) Ob2 ff
+player.pressure_table	-	-	authored	Default operating point (6865 Pa) with explicit per-fingering Ob2 ff pressures in at.<fingering>.reed.operating_blowing_pa rows above
+player.extrapolation_semitones_max	4	semitone	authored	Allows Eb6 pressure extrapolation above Bb5
+player.pressure_round_pa	1	Pa	authored	Rounding
+output.prefix	Oboe	-	authored	UIowa MIS name prefix

@@ -1,4 +1,4 @@
-//! Executable Component contract, version 0.
+//! Executable Component contract, version 1 (frozen).
 //!
 //! A Component is one physics owner seen from outside: ports, an accepted
 //! state the system owns, and a pure step from an accepted state to a
@@ -6,13 +6,18 @@
 //! code written for one pairing.
 //!
 //! The contract is tiered because most owners offer "accepted state in,
-//! candidate and receipt out" and only some offer derivatives:
+//! candidate and receipt out" and only some offer derivatives or set-valued
+//! load-line solves:
 //!
-//! - [`Component`] is mandatory: `propose` and `admit`.
-//! - [`PortTangent`] adds the derivative of the port map, for interface Newton
-//!   and for adjoints.
+//! - [`Component`] is mandatory: `propose`, `admit`, inventories, sparsity
+//!   masks, snapshot charters, and optional hybrid event guards/resets.
+//! - [`PortTangent`] adds the derivative of the port map (`jvp`/`vjp`), for
+//!   interface Newton, cached linear cores, and adjoints.
+//! - [`LoadLine`] adds set-valued complementarity solves on the neighbour load
+//!   line (`flow = released - compliance * effort`), for stick-slip friction
+//!   and unilateral contact.
 //! - [`StageResidual`] adds a residual in the component's own unknowns, for
-//!   monolithic solves.
+//!   monolithic Newton-Krylov and condensed-unknown solves.
 //!
 //! # Port values during one step
 //!
@@ -28,12 +33,12 @@
 //!
 //! Sign: flow, heat rate and a stream's rates are positive into the owner.
 //!
-//! # What v0 does not cover
+//! # Stability rule (v1)
 //!
-//! Entropy carried by streams, multistage port values, and snapshot identity
-//! are later beads
-//! (`frankensim-rc-1109-root-3gc12.5.2`, `.5.4`). The contract stays v0 until
-//! the five kernel slices pass on it.
+//! Frozen after kernel Slices A–E (`frankensim-rc-1109-root-3gc12.6.7`; see
+//! `docs/COMPONENT_CONTRACT_V1.md`). Any breaking or semantic change requires
+//! a written decision record, a migration note, a bump of
+//! [`COMPONENT_CONTRACT_VERSION`], and matching conformance-kit tests.
 
 pub mod conformance;
 mod observed;
@@ -47,7 +52,7 @@ use fs_exec::Cx;
 use fs_exec::solver::snapshot_v2::StateIdentityCharterV2;
 pub use fs_qty::MolarMass;
 pub use fs_qty::chemistry::{ElementalMatrix, SpeciesId};
-use fs_qty::{Dims, Mass};
+use fs_qty::{Dims, Mass, Power, Temperature};
 
 use crate::{PortKind, StableId};
 
@@ -95,8 +100,9 @@ impl AsRef<str> for RefrigerantSpecies {
     }
 }
 
-/// Version of the executable Component contract.
-pub const COMPONENT_CONTRACT_VERSION: u16 = 0;
+/// Version of the executable Component contract (frozen at v1; see
+/// `docs/COMPONENT_CONTRACT_V1.md`).
+pub const COMPONENT_CONTRACT_VERSION: u16 = 1;
 
 /// What a port carries during one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,6 +577,71 @@ impl DualityMetric {
     }
 }
 
+/// SI dimensions of effort, flow, and duality metric on a power port.
+///
+/// Construction checks `effort * metric * flow == Power` using `fs-qty`
+/// exponent arithmetic so a port cannot declare a pairing whose product is
+/// not watts. Runtime values remain plain `f64` slices in hot paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerDimensions {
+    effort: Dims,
+    flow: Dims,
+    metric: Dims,
+}
+
+impl PowerDimensions {
+    /// Admit effort, flow, and duality-metric dimensions whose product is power [W].
+    ///
+    /// # Errors
+    /// [`ContractViolation::PortDimensions`] when `effort * metric * flow != Power`
+    /// or exponent addition overflows.
+    pub fn new(effort: Dims, flow: Dims, metric: Dims) -> Result<Self, ContractViolation> {
+        let product = effort
+            .checked_plus(metric)
+            .and_then(|partial| partial.checked_plus(flow));
+        if product != Some(Power::DIMS) {
+            return Err(ContractViolation::PortDimensions {
+                effort,
+                flow,
+                metric,
+            });
+        }
+        Ok(Self {
+            effort,
+            flow,
+            metric,
+        })
+    }
+
+    /// Canonical effort and flow dimensions for `kind` with a dimensionless metric.
+    #[must_use]
+    pub const fn from_kind(kind: PortKind) -> Self {
+        Self {
+            effort: kind.canonical_effort_dimensions(),
+            flow: kind.canonical_flow_dimensions(),
+            metric: Dims::NONE,
+        }
+    }
+
+    /// Effort coefficient dimensions.
+    #[must_use]
+    pub const fn effort(self) -> Dims {
+        self.effort
+    }
+
+    /// Flow coefficient dimensions.
+    #[must_use]
+    pub const fn flow(self) -> Dims {
+        self.flow
+    }
+
+    /// Duality-metric entry dimensions.
+    #[must_use]
+    pub const fn metric(self) -> Dims {
+        self.metric
+    }
+}
+
 /// Executable description of one port of a component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortSpec {
@@ -580,6 +651,8 @@ pub struct PortSpec {
     width: NonZeroUsize,
     field_metric: Option<DualityMetric>,
     stream_basis: Option<StreamBasis>,
+    power_dimensions: Option<PowerDimensions>,
+    signal_dimensions: Option<Dims>,
 }
 
 impl PortSpec {
@@ -605,6 +678,8 @@ impl PortSpec {
             width,
             field_metric: None,
             stream_basis: None,
+            power_dimensions: None,
+            signal_dimensions: None,
         })
     }
 
@@ -625,6 +700,26 @@ impl PortSpec {
         Ok(port)
     }
 
+    /// A field power port with explicit SI dimensions for its effort, flow,
+    /// and duality-metric entries (e.g. traction `[Pa]`, velocity `[m/s]`,
+    /// surface trace mass matrix `[m^2]`).
+    ///
+    /// # Errors
+    /// [`ContractViolation::PortRole`] if `role` is a signal role.
+    pub fn field_power_with_dims(
+        id: StableId,
+        kind: PortKind,
+        role: PortRole,
+        metric: DualityMetric,
+        dimensions: PowerDimensions,
+    ) -> Result<Self, ContractViolation> {
+        let mut port = Self::field_power(id, kind, role, metric)?;
+        if dimensions != PowerDimensions::from_kind(kind) {
+            port.power_dimensions = Some(dimensions);
+        }
+        Ok(port)
+    }
+
     /// A scalar heat port: temperature [K] and heat rate [W] into the owner.
     ///
     /// # Errors
@@ -642,6 +737,8 @@ impl PortSpec {
             width: NonZeroUsize::MIN,
             field_metric: None,
             stream_basis: None,
+            power_dimensions: None,
+            signal_dimensions: None,
         })
     }
 
@@ -693,6 +790,8 @@ impl PortSpec {
             width,
             field_metric: None,
             stream_basis: None,
+            power_dimensions: None,
+            signal_dimensions: None,
         })
     }
 
@@ -721,7 +820,17 @@ impl PortSpec {
             width,
             field_metric: None,
             stream_basis: None,
+            power_dimensions: None,
+            signal_dimensions: None,
         }
+    }
+
+    /// A signal input of `width` coefficients with checked SI dimensions.
+    #[must_use]
+    pub fn signal_in_with_dims(id: StableId, width: NonZeroUsize, dimensions: Dims) -> Self {
+        let mut port = Self::signal_in(id, width);
+        port.signal_dimensions = Some(dimensions);
+        port
     }
 
     /// A signal output of `width` coefficients.
@@ -734,7 +843,17 @@ impl PortSpec {
             width,
             field_metric: None,
             stream_basis: None,
+            power_dimensions: None,
+            signal_dimensions: None,
         }
+    }
+
+    /// A signal output of `width` coefficients with checked SI dimensions.
+    #[must_use]
+    pub fn signal_out_with_dims(id: StableId, width: NonZeroUsize, dimensions: Dims) -> Self {
+        let mut port = Self::signal_out(id, width);
+        port.signal_dimensions = Some(dimensions);
+        port
     }
 
     /// Identifier, unique within the component.
@@ -744,24 +863,28 @@ impl PortSpec {
     }
 
     /// What the port carries.
+    #[inline]
     #[must_use]
     pub fn carrier(&self) -> Carrier {
         self.carrier
     }
 
     /// Which side the component receives.
+    #[inline]
     #[must_use]
     pub fn role(&self) -> PortRole {
         self.role
     }
 
     /// Number of scalar coefficients on each side.
+    #[inline]
     #[must_use]
     pub fn width(&self) -> usize {
         self.width.get()
     }
 
     /// The explicit field pairing, or `None` for an ordinary port.
+    #[inline]
     #[must_use]
     pub fn field_metric(&self) -> Option<&DualityMetric> {
         self.field_metric.as_ref()
@@ -772,6 +895,90 @@ impl PortSpec {
     #[must_use]
     pub fn stream_basis(&self) -> Option<&StreamBasis> {
         self.stream_basis.as_ref()
+    }
+
+    /// SI dimensions of effort coefficients on a power or heat port.
+    #[must_use]
+    pub fn effort_dims(&self) -> Option<Dims> {
+        match self.carrier {
+            Carrier::Power(kind) => Some(self.power_dimensions.map_or_else(
+                || kind.canonical_effort_dimensions(),
+                PowerDimensions::effort,
+            )),
+            Carrier::Heat => Some(Temperature::DIMS),
+            Carrier::Signal | Carrier::Stream => None,
+        }
+    }
+
+    /// SI dimensions of flow coefficients on a power or heat port.
+    #[must_use]
+    pub fn flow_dims(&self) -> Option<Dims> {
+        match self.carrier {
+            Carrier::Power(kind) => Some(
+                self.power_dimensions
+                    .map_or_else(|| kind.canonical_flow_dimensions(), PowerDimensions::flow),
+            ),
+            Carrier::Heat => Some(Power::DIMS),
+            Carrier::Signal | Carrier::Stream => None,
+        }
+    }
+
+    /// SI dimensions of the duality-metric entries on a power port.
+    #[must_use]
+    pub fn metric_dims(&self) -> Option<Dims> {
+        match self.carrier {
+            Carrier::Power(_) => Some(
+                self.power_dimensions
+                    .map_or(Dims::NONE, PowerDimensions::metric),
+            ),
+            Carrier::Heat | Carrier::Signal | Carrier::Stream => None,
+        }
+    }
+
+    /// Declared SI dimensions on a signal port, or `None` for an untyped signal
+    /// or non-signal port. `None` is not a wildcard for a typed signal.
+    #[must_use]
+    pub const fn signal_dims(&self) -> Option<Dims> {
+        self.signal_dimensions
+    }
+
+    /// Whether two ports of the same carrier agree on all declared `fs-qty`
+    /// SI dimensions (effort, flow, duality metric, and signal).
+    #[must_use]
+    pub fn dimensions_compatible(&self, other: &Self) -> bool {
+        self.effort_dims() == other.effort_dims()
+            && self.flow_dims() == other.flow_dims()
+            && self.metric_dims() == other.metric_dims()
+            && self.signal_dims() == other.signal_dims()
+    }
+
+    /// Required SI dimensions of the scalar transformer ratio `r` in
+    /// `e_self = r * e_target` and `f_target = -r * f_self`, where `self` is
+    /// the effort-receiving port and `target` is the flow-receiving port.
+    ///
+    /// Returns `None` if either port is not a power port, their duality-metric
+    /// dimensions disagree, or exponent arithmetic overflows.
+    #[must_use]
+    pub fn transformer_ratio_dims(&self, target: &Self) -> Option<Dims> {
+        if self.metric_dims()? != target.metric_dims()? {
+            return None;
+        }
+        let by_effort = self.effort_dims()?.checked_minus(target.effort_dims()?)?;
+        let by_flow = target.flow_dims()?.checked_minus(self.flow_dims()?)?;
+        (by_effort == by_flow).then_some(by_effort)
+    }
+
+    /// Required SI dimensions of every entry of the flow map `P` in
+    /// `f_target = -P * f_self` and `e_self = M_self^-1 P^T M_target e_target`,
+    /// where `self` is the effort-receiving port and `target` is the
+    /// flow-receiving port.
+    #[must_use]
+    pub fn power_map_dims(&self, target: &Self) -> Option<Dims> {
+        let by_flow = target.flow_dims()?.checked_minus(self.flow_dims()?)?;
+        let lhs = self.effort_dims()?.checked_plus(self.metric_dims()?)?;
+        let rhs = target.effort_dims()?.checked_plus(target.metric_dims()?)?;
+        let by_effort = lhs.checked_minus(rhs)?;
+        (by_flow == by_effort).then_some(by_flow)
     }
 
     /// Coefficients this port contributes to the input vector.
@@ -792,11 +999,24 @@ impl PortSpec {
         }
     }
 
+    /// SI dimensions of this port's input wire, when the carrier defines one.
+    #[must_use]
+    pub const fn input_dimensions(&self) -> Option<Dims> {
+        match (self.carrier, self.role) {
+            (Carrier::Power(k), PortRole::EffortIn) => Some(k.canonical_effort_dimensions()),
+            (Carrier::Power(k), PortRole::FlowIn) => Some(k.canonical_flow_dimensions()),
+            (Carrier::Heat, PortRole::EffortIn) => Some(Dims([0, 0, 0, 1, 0, 0])),
+            (Carrier::Heat, PortRole::FlowIn) => Some(Dims([2, 1, -3, 0, 0, 0])),
+            _ => None,
+        }
+    }
+
     /// Energy [J] that entered the owner through this port during a step of
     /// `dt_s`, from the port's own input and output coefficients.
     ///
     /// Signals return zero. The slices must have this port's widths; a length
     /// mismatch is a caller bug and yields NaN, which every audit refuses.
+    #[inline]
     #[must_use]
     pub fn energy_in_j(&self, dt_s: f64, input: &[f64], output: &[f64]) -> f64 {
         let width = self.width.get();
@@ -853,6 +1073,7 @@ impl PortSpec {
     ///
     /// Only streams carry mass; every other carrier returns zero. A stream
     /// port given slices of the wrong length yields NaN.
+    #[inline]
     #[must_use]
     pub fn mass_in_kg(&self, dt_s: f64, input: &[f64], output: &[f64]) -> f64 {
         if self.carrier != Carrier::Stream {
@@ -863,6 +1084,7 @@ impl PortSpec {
     }
 
     /// Number of transported coordinates after mass and enthalpy.
+    #[inline]
     #[must_use]
     pub fn carried_quantities(&self) -> usize {
         if self.carrier == Carrier::Stream {
@@ -896,6 +1118,7 @@ impl PortSpec {
     /// Only heat ports carry entropy on the wire; every other carrier returns
     /// zero. A non-positive temperature yields NaN. A field heat port sums
     /// `dt Q_i / T_i` over its points.
+    #[inline]
     #[must_use]
     pub fn entropy_in_j_per_k(&self, dt_s: f64, input: &[f64], output: &[f64]) -> f64 {
         if self.carrier != Carrier::Heat {
@@ -1145,30 +1368,35 @@ impl PortLayout {
     }
 
     /// Number of ports.
+    #[inline]
     #[must_use]
     pub fn ports(&self) -> usize {
         self.input_offsets.len() - 1
     }
 
     /// Length of the input vector.
+    #[inline]
     #[must_use]
     pub fn input_len(&self) -> usize {
         self.input_offsets[self.input_offsets.len() - 1]
     }
 
     /// Length of the output vector.
+    #[inline]
     #[must_use]
     pub fn output_len(&self) -> usize {
         self.output_offsets[self.output_offsets.len() - 1]
     }
 
     /// Range of `port` inside the input vector (empty for a signal output).
+    #[inline]
     #[must_use]
     pub fn input_range(&self, port: usize) -> Range<usize> {
         self.input_offsets[port]..self.input_offsets[port + 1]
     }
 
     /// Range of `port` inside the output vector (empty for a signal input).
+    #[inline]
     #[must_use]
     pub fn output_range(&self, port: usize) -> Range<usize> {
         self.output_offsets[port]..self.output_offsets[port + 1]
@@ -1335,6 +1563,113 @@ pub enum EndOfStep {
     Untold,
 }
 
+/// Which sign change of a component's state-dependent guard triggers an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardDirection {
+    /// Either negative-to-nonnegative or positive-to-nonpositive.
+    Either,
+    /// Negative-to-nonnegative.
+    Rising,
+    /// Positive-to-nonpositive.
+    Falling,
+}
+
+impl GuardDirection {
+    /// Whether the endpoint values bracket a crossing in this direction.
+    #[must_use]
+    pub fn crosses(self, before: f64, after: f64) -> bool {
+        match self {
+            Self::Either => (before < 0.0 && after >= 0.0) || (before > 0.0 && after <= 0.0),
+            Self::Rising => before < 0.0 && after >= 0.0,
+            Self::Falling => before > 0.0 && after <= 0.0,
+        }
+    }
+
+    /// Whether a guard sitting exactly on zero on entry is moving into the
+    /// crossing side over a trial step.
+    #[must_use]
+    pub fn enters_from_zero(self, after: f64) -> bool {
+        match self {
+            Self::Either => after != 0.0,
+            Self::Rising => after > 0.0,
+            Self::Falling => after < 0.0,
+        }
+    }
+}
+
+/// A component's own account of one instantaneous (`dt = 0`) mode-change or
+/// impact reset at a located event.
+///
+/// The first law for an instantaneous reset is
+/// `stored_change_j + emitted_heat_j = 0` within `energy_tolerance_j`, where
+/// `emitted_heat_j` is `dissipated_j` when `heat_port` is `Some` and `0.0`
+/// otherwise. Passivity requires `stored_change_j <= energy_tolerance_j`
+/// (stored energy never increases across an impact or mode reset),
+/// `dissipated_j >= 0.0`, and `entropy_generated_j_per_k >= 0.0`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResetReceipt {
+    /// Change of stored energy across the reset [J]: `E_after - E_before`.
+    pub stored_change_j: f64,
+    /// Physical energy dissipated into heat during the reset [J]. Never negative.
+    pub dissipated_j: f64,
+    /// Optional index into [`Component::ports`] of a scalar [`Carrier::Heat`]
+    /// port with [`PortRole::EffortIn`] through which `dissipated_j` leaves
+    /// the component as an instantaneous heat impulse.
+    pub heat_port: Option<usize>,
+    /// Entropy generated inside the component across the reset [J/K]. Never negative.
+    pub entropy_generated_j_per_k: f64,
+    /// Absolute tolerance [J] for endpoint re-measurement and first-law audit.
+    pub energy_tolerance_j: f64,
+}
+
+impl ResetReceipt {
+    /// A lossless discrete mode transition with no energy jump and no emitted heat.
+    #[must_use]
+    pub fn mode_switch(energy_tolerance_j: f64) -> Self {
+        Self {
+            stored_change_j: 0.0,
+            dissipated_j: 0.0,
+            heat_port: None,
+            entropy_generated_j_per_k: 0.0,
+            energy_tolerance_j,
+        }
+    }
+
+    /// An impact or dissipative reset converting `dissipated_j >= 0` of stored
+    /// energy into an instantaneous heat impulse emitted through `heat_port`
+    /// at positive route temperature `temperature_k` [K].
+    #[must_use]
+    pub fn impact(
+        dissipated_j: f64,
+        heat_port: usize,
+        temperature_k: f64,
+        energy_tolerance_j: f64,
+    ) -> Self {
+        Self {
+            stored_change_j: -dissipated_j,
+            dissipated_j,
+            heat_port: Some(heat_port),
+            entropy_generated_j_per_k: if dissipated_j == 0.0 {
+                0.0
+            } else {
+                dissipated_j / temperature_k
+            },
+            energy_tolerance_j,
+        }
+    }
+}
+
+/// A thermal receiver's account of absorbing an instantaneous heat impulse [J]
+/// routed from a partner's impact or dissipative reset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatImpulseReceipt {
+    /// Energy and entropy receipt for the instantaneous heat absorption.
+    pub receipt: Receipt,
+    /// Representative positive delivery temperature [K] at the receiving heat
+    /// port for entropy accounting (`port_entropy_in = heat_j / temperature_k`).
+    pub temperature_k: f64,
+}
+
 /// The mandatory tier: a pure step from an accepted state to a candidate.
 ///
 /// The system owns every state. `propose` reads the accepted state and writes
@@ -1348,6 +1683,11 @@ pub trait Component {
 
     /// Ports in a stable order; index `i` is the same port in every call.
     fn ports(&self) -> &[PortSpec];
+
+    /// SI dimensions of this component's dynamic scalar state coordinate, when declared.
+    fn state_dimensions(&self) -> Option<Dims> {
+        None
+    }
 
     /// How the port map behaves.
     fn class(&self) -> Class;
@@ -1447,6 +1787,48 @@ pub trait Component {
         EndOfStep::Midpoint
     }
 
+    /// Structural bitmask of input ports (bit `p` = port index `p`) whose
+    /// values may affect the output values of `output_port`.
+    ///
+    /// Defaults to `u64::MAX` (conservative: every input port may affect every
+    /// output port). A component with at most 64 ports whose output port is
+    /// structurally independent of an input port (for example, a
+    /// constant-damping [`Damper`] whose mechanical forces and heat rate do not
+    /// depend on its thermal port's temperature, even though its receipt reads
+    /// temperature for entropy) may clear that bit so the driver skips no-op
+    /// Jacobian columns. Conformance checks verify that perturbing any cleared
+    /// input port leaves `output_port` bitwise unchanged.
+    fn output_input_mask(&self, _output_port: usize) -> u64 {
+        u64::MAX
+    }
+
+    /// Structural bitmask of input ports (bit `p` = port index `p`) on which
+    /// the output values of `output_port` depend *nonlinearly* (i.e. whose
+    /// partial derivative may vary with the operating point within a step of
+    /// fixed `dt_s`).
+    ///
+    /// Clearing bit `p` promises that, for fixed step length `dt_s`, every
+    /// coefficient of `output_port` has a constant partial derivative with
+    /// respect to every coefficient of input port `p` (independent of both the
+    /// operating point `inputs` and the accepted state `old`, matching
+    /// [`Class::ExactLinear`]). The driver uses this together with [`Self::output_input_mask`]
+    /// to cache linear Schur-complement LU factors and linear Jacobian entries
+    /// across Newton iterations and constant-`dt_s` steps even inside blocks
+    /// that also carry nonlinear outputs (for example, a constant-damping
+    /// mechanical damper paired with quadratic viscous heat).
+    ///
+    /// Defaults to `0` when [`Self::class`] is [`Class::ExactLinear`], and
+    /// [`Self::output_input_mask`] otherwise (conservative). Conformance
+    /// checks verify that cleared bits have constant directional slopes across
+    /// perturbed operating points.
+    fn output_nonlinear_mask(&self, output_port: usize) -> u64 {
+        if self.class() == Class::ExactLinear {
+            0
+        } else {
+            self.output_input_mask(output_port)
+        }
+    }
+
     /// Propose one step of `dt_s` from `old` under held `inputs`.
     ///
     /// `inputs` and `outputs` follow [`PortLayout`]. `new` is a candidate slot
@@ -1505,6 +1887,66 @@ pub trait Component {
     /// state is not resumed into other physics under the same graph. The
     /// default appends nothing.
     fn identity_words(&self, _words: &mut Vec<u64>) {}
+
+    /// Number of continuous state-dependent event guards this component
+    /// exposes. The default is `0` (no state-triggered guards).
+    fn guard_count(&self) -> usize {
+        0
+    }
+
+    /// Crossing direction of guard `index` (`0..self.guard_count()`).
+    fn guard_direction(&self, _index: usize) -> GuardDirection {
+        GuardDirection::Either
+    }
+
+    /// Evaluate all declared state guards of `state` into `out` (length
+    /// `self.guard_count()`).
+    ///
+    /// Must be a pure, continuous function of accepted `state` alone, never
+    /// depending on last-step port means or solver diagnostics.
+    fn eval_guards(&self, _state: &Self::State, _out: &mut [f64]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Apply an instantaneous (`dt = 0`) mode change or impact reset at a
+    /// located event.
+    ///
+    /// `inputs` holds the component's port inputs at the event instant in
+    /// [`PortLayout`] order (heat-source ports carry their route temperature
+    /// [K]). `triggered` lists the local guard indices (`0..self.guard_count()`)
+    /// that triggered on this component. Write the complete post-reset state
+    /// to `new` (read nothing from `new`). The call must be pure and poll
+    /// `cx`.
+    ///
+    /// The default is a lossless identity reset (`*new = old.clone()`).
+    fn apply_reset(
+        &self,
+        old: &Self::State,
+        _inputs: &[f64],
+        _triggered: &[usize],
+        new: &mut Self::State,
+        _cx: &Cx<'_>,
+    ) -> Result<ResetReceipt, Self::Error> {
+        *new = old.clone();
+        Ok(ResetReceipt::mode_switch(0.0))
+    }
+
+    /// Absorb an instantaneous heat impulse `heat_j >= 0` [J] arriving on
+    /// scalar [`Carrier::Heat`] ([`PortRole::FlowIn`]) port `port` from a
+    /// partner's impact or dissipative reset.
+    ///
+    /// Returns `Ok(None)` by default (this component does not accept
+    /// instantaneous heat impulses; the driver refuses routing one to it).
+    fn receive_heat_impulse(
+        &self,
+        _old: &Self::State,
+        _port: usize,
+        _heat_j: f64,
+        _new: &mut Self::State,
+        _cx: &Cx<'_>,
+    ) -> Result<Option<HeatImpulseReceipt>, Self::Error> {
+        Ok(None)
+    }
 }
 
 /// Optional tier: derivative of the port map of [`Component::propose`].
@@ -1592,13 +2034,30 @@ pub trait LoadLine: Component {
     ///
     /// A port with none takes the flow it is given to end the step by the
     /// midpoint relation ([`EndOfStep::Midpoint`]), and a system joins it
-    /// only to neighbours that promise that. A port with an end input is
-    /// joined only to neighbours that tell the end of their flow
+    /// only to neighbours that promise that, unless the line reads mean
+    /// flows only ([`Self::reads_mean_flows_only`]). A port with an end
+    /// input is joined only to neighbours that tell the end of their flow
     /// ([`EndOfStep::Told`]); the system makes the wire, with the signs and
     /// ratios of the port's own junction, and nothing else is connected to
     /// the input. It has the width of its port.
     fn line_ends(&self) -> &[Option<usize>] {
         &[]
+    }
+
+    /// Whether the line reads its ports' flows only through their means:
+    /// its proposal and its new state are functions of its own state and of
+    /// its ports' mean flows over the step, and its state stores no flow. A
+    /// contact's closure moves by `dt` times the mean closure rate; a
+    /// dry-friction pair's stick depends on how the flow ends the step.
+    ///
+    /// A system joins a port of such a line that names no end input to
+    /// neighbours of every [`EndOfStep`]. A wrong `true` admits a neighbour
+    /// whose end the line would then misread, so only a line whose law has
+    /// been read for it answers `true`, per instance, and a line that names
+    /// any end input ([`Self::line_ends`]) answers `false`. The default is
+    /// `false`.
+    fn reads_mean_flows_only(&self) -> bool {
+        false
     }
 
     /// [`Component::propose`] on the load line.
@@ -1653,7 +2112,8 @@ pub trait LoadLine: Component {
 ///         -> Result<(), ()> { Ok(()) }
 ///     fn vjp_z(&self, _: &(), _: f64, _: &[f64], _: &[f64], _: &[f64], _: &[f64], _: &mut [f64], _: &Cx<'_>)
 ///         -> Result<(), ()> { Ok(()) }
-///     fn accept(&self, _: &(), _: f64, _: &[f64], _: &[f64], _: &mut ()) -> Result<Receipt, ()> {
+///     fn accept(&self, _: &(), _: f64, _: &[f64], _: &[f64], _: &mut (), _: &Cx<'_>)
+///         -> Result<Receipt, ()> {
 ///         Ok(Receipt::lossless(0.0, 0.0))
 ///     }
 /// }
@@ -1712,7 +2172,8 @@ pub trait StageResidual: Component {
         cx: &Cx<'_>,
     ) -> Result<(), Self::Error>;
 
-    /// Build the candidate state and receipt from converged unknowns.
+    /// Build the candidate state and receipt from converged unknowns. `cx`
+    /// serves any work the receipt needs, as it serves `propose`'s.
     fn accept(
         &self,
         old: &Self::State,
@@ -1720,6 +2181,7 @@ pub trait StageResidual: Component {
         inputs: &[f64],
         z: &[f64],
         new: &mut Self::State,
+        cx: &Cx<'_>,
     ) -> Result<Receipt, Self::Error>;
 }
 
@@ -1964,12 +2426,42 @@ pub enum ContractViolation {
         /// Tolerance applied [J].
         tolerance_j: f64,
     },
+    /// Declared power-port dimensions fail `effort * metric * flow == Power`.
+    PortDimensions {
+        /// Effort dimensions.
+        effort: Dims,
+        /// Flow dimensions.
+        flow: Dims,
+        /// Duality-metric dimensions.
+        metric: Dims,
+    },
     /// The owner's residual exceeds its own tolerance.
     Residual {
         /// Reported residual.
         residual: f64,
         /// Reported tolerance.
         tolerance: f64,
+    },
+    /// An instantaneous mode or impact reset increased stored energy.
+    ResetEnergyIncrease {
+        /// Stored energy before the reset [J].
+        before_j: f64,
+        /// Stored energy after the reset [J].
+        after_j: f64,
+        /// Tolerance applied [J].
+        tolerance_j: f64,
+    },
+    /// A reset or heat-impulse named a port index that is not a compatible
+    /// scalar heat port.
+    ResetHeatPort {
+        /// The offending port index.
+        port: usize,
+    },
+    /// A heat-impulse receipt reported a non-positive or non-finite delivery
+    /// temperature.
+    HeatImpulseTemperature {
+        /// Rejected delivery temperature [K].
+        temperature_k: f64,
     },
 }
 
@@ -2153,12 +2645,39 @@ impl fmt::Display for ContractViolation {
                 "endpoint energy: measured change {measured_change_j} J != receipt \
                  {stored_change_j} J within {tolerance_j} J"
             ),
+            Self::PortDimensions {
+                effort,
+                flow,
+                metric,
+            } => write!(
+                f,
+                "power port dimensions effort {effort:?} * metric {metric:?} * flow {flow:?} do not equal power [W]"
+            ),
             Self::Residual {
                 residual,
                 tolerance,
             } => write!(
                 f,
                 "residual {residual} exceeds the owner's tolerance {tolerance}"
+            ),
+            Self::ResetEnergyIncrease {
+                before_j,
+                after_j,
+                tolerance_j,
+            } => write!(
+                f,
+                "reset increased stored energy from {before_j} J to {after_j} J \
+                 (exceeding tolerance {tolerance_j} J)"
+            ),
+            Self::ResetHeatPort { port } => {
+                write!(
+                    f,
+                    "reset heat port index {port} is not a valid scalar heat port"
+                )
+            }
+            Self::HeatImpulseTemperature { temperature_k } => write!(
+                f,
+                "heat-impulse delivery temperature {temperature_k} K is not positive and finite"
             ),
         }
     }
@@ -2943,6 +3462,7 @@ pub struct StepAudit {
 /// The first [`ContractViolation`] found, in this order: step, vector
 /// lengths, non-finite values, residual, negative production, energy balance,
 /// endpoint energy.
+#[inline]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn audit_step(
     ports: &[PortSpec],
@@ -3073,4 +3593,221 @@ pub fn audit_step(
         balance_defect_j,
         endpoint_defect_j,
     })
+}
+
+/// First-law and passivity summary of one instantaneous (`dt = 0`) reset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResetAudit {
+    /// Stored energy change reported by the reset receipt [J].
+    pub stored_change_j: f64,
+    /// Heat emitted through the reset's declared heat port [J] (`0.0` if none).
+    pub emitted_heat_j: f64,
+    /// `(-emitted_heat_j) - stored_change_j` [J].
+    pub balance_defect_j: f64,
+    /// Measured endpoint change minus the receipt's stored change [J].
+    pub endpoint_defect_j: f64,
+}
+
+/// Check one instantaneous mode-change or impact reset against the contract.
+///
+/// Enforces finiteness, non-negative dissipation and entropy production,
+/// scalar `Carrier::Heat` (`PortRole::EffortIn`) validity when `heat_port` is
+/// declared, passivity (stored energy never increases beyond roundoff),
+/// first-law closure (`stored_change_j + emitted_heat_j == 0`), and agreement
+/// with independently measured endpoint energies. Allocates nothing.
+///
+/// # Errors
+/// Returns the first [`ContractViolation`] found.
+pub fn audit_reset(
+    ports: &[PortSpec],
+    receipt: &ResetReceipt,
+    stored_old_j: f64,
+    stored_new_j: f64,
+) -> Result<ResetAudit, ContractViolation> {
+    let finite = [
+        ("stored_change_j", receipt.stored_change_j.is_finite()),
+        ("dissipated_j", receipt.dissipated_j.is_finite()),
+        (
+            "entropy_generated_j_per_k",
+            receipt.entropy_generated_j_per_k.is_finite(),
+        ),
+        (
+            "energy_tolerance_j",
+            receipt.energy_tolerance_j.is_finite() && receipt.energy_tolerance_j >= 0.0,
+        ),
+        (
+            "stored energy",
+            stored_old_j.is_finite() && stored_new_j.is_finite(),
+        ),
+    ];
+    for (quantity, ok) in finite {
+        if !ok {
+            return Err(ContractViolation::NonFinite { quantity });
+        }
+    }
+    if receipt.dissipated_j < 0.0 {
+        return Err(ContractViolation::NegativeProduction {
+            quantity: "dissipated_j",
+            value: receipt.dissipated_j,
+        });
+    }
+    if receipt.entropy_generated_j_per_k < 0.0 {
+        return Err(ContractViolation::NegativeProduction {
+            quantity: "entropy_generated_j_per_k",
+            value: receipt.entropy_generated_j_per_k,
+        });
+    }
+    let emitted_heat_j = match receipt.heat_port {
+        Some(port) => {
+            let valid = ports.get(port).is_some_and(|spec| {
+                spec.carrier() == Carrier::Heat
+                    && spec.role() == PortRole::EffortIn
+                    && spec.width() == 1
+            });
+            if !valid {
+                return Err(ContractViolation::ResetHeatPort { port });
+            }
+            receipt.dissipated_j
+        }
+        None => 0.0,
+    };
+    let measured_change_j = stored_new_j - stored_old_j;
+    let endpoint_tolerance_j = receipt.energy_tolerance_j
+        + 4.0 * f64::EPSILON * (stored_old_j.abs() + stored_new_j.abs())
+        + f64::MIN_POSITIVE;
+    // Passivity: stored energy must never increase across an impact or mode reset.
+    if !(measured_change_j <= endpoint_tolerance_j)
+        || !(receipt.stored_change_j <= receipt.energy_tolerance_j + f64::MIN_POSITIVE)
+    {
+        return Err(ContractViolation::ResetEnergyIncrease {
+            before_j: stored_old_j,
+            after_j: stored_new_j,
+            tolerance_j: endpoint_tolerance_j,
+        });
+    }
+    let endpoint_defect_j = measured_change_j - receipt.stored_change_j;
+    if !(endpoint_defect_j.abs() <= endpoint_tolerance_j) {
+        return Err(ContractViolation::EndpointEnergy {
+            measured_change_j,
+            stored_change_j: receipt.stored_change_j,
+            tolerance_j: endpoint_tolerance_j,
+        });
+    }
+    let balance_defect_j = -emitted_heat_j - receipt.stored_change_j;
+    if !(balance_defect_j.abs() <= receipt.energy_tolerance_j + f64::MIN_POSITIVE) {
+        return Err(ContractViolation::EnergyBalance {
+            port_energy_in_j: -emitted_heat_j,
+            stored_change_j: receipt.stored_change_j,
+            numerical_loss_j: 0.0,
+            tolerance_j: receipt.energy_tolerance_j,
+        });
+    }
+    Ok(ResetAudit {
+        stored_change_j: receipt.stored_change_j,
+        emitted_heat_j,
+        balance_defect_j,
+        endpoint_defect_j,
+    })
+}
+
+/// Check a thermal receiver's absorption of an instantaneous heat impulse
+/// `heat_j >= 0` [J] on scalar heat port `port`.
+///
+/// Returns the accepted first-law balance defect [J]. Allocates nothing.
+///
+/// # Errors
+/// Returns the first [`ContractViolation`] found.
+pub fn audit_heat_impulse(
+    ports: &[PortSpec],
+    port: usize,
+    heat_j: f64,
+    impulse: &HeatImpulseReceipt,
+    stored_old_j: f64,
+    stored_new_j: f64,
+) -> Result<f64, ContractViolation> {
+    let valid_port = ports.get(port).is_some_and(|spec| {
+        spec.carrier() == Carrier::Heat && spec.role() == PortRole::FlowIn && spec.width() == 1
+    });
+    if !valid_port {
+        return Err(ContractViolation::ResetHeatPort { port });
+    }
+    if !heat_j.is_finite() {
+        return Err(ContractViolation::NonFinite { quantity: "heat_j" });
+    }
+    if heat_j < 0.0 {
+        return Err(ContractViolation::NegativeProduction {
+            quantity: "heat_j",
+            value: heat_j,
+        });
+    }
+    if !(impulse.temperature_k.is_finite() && impulse.temperature_k > 0.0) {
+        return Err(ContractViolation::HeatImpulseTemperature {
+            temperature_k: impulse.temperature_k,
+        });
+    }
+    let receipt = &impulse.receipt;
+    let finite = [
+        ("stored_change_j", receipt.stored_change_j.is_finite()),
+        ("dissipated_j", receipt.dissipated_j.is_finite()),
+        ("numerical_loss_j", receipt.numerical_loss_j.is_finite()),
+        (
+            "entropy_generated_j_per_k",
+            receipt.entropy_generated_j_per_k.is_finite(),
+        ),
+        (
+            "energy_tolerance_j",
+            receipt.energy_tolerance_j.is_finite() && receipt.energy_tolerance_j >= 0.0,
+        ),
+        ("residual", receipt.residual.is_finite()),
+        ("tolerance", receipt.tolerance.is_finite()),
+        (
+            "stored energy",
+            stored_old_j.is_finite() && stored_new_j.is_finite(),
+        ),
+    ];
+    for (quantity, ok) in finite {
+        if !ok {
+            return Err(ContractViolation::NonFinite { quantity });
+        }
+    }
+    if receipt.residual > receipt.tolerance {
+        return Err(ContractViolation::Residual {
+            residual: receipt.residual,
+            tolerance: receipt.tolerance,
+        });
+    }
+    if receipt.dissipated_j < 0.0 {
+        return Err(ContractViolation::NegativeProduction {
+            quantity: "dissipated_j",
+            value: receipt.dissipated_j,
+        });
+    }
+    if receipt.entropy_generated_j_per_k < 0.0 {
+        return Err(ContractViolation::NegativeProduction {
+            quantity: "entropy_generated_j_per_k",
+            value: receipt.entropy_generated_j_per_k,
+        });
+    }
+    let balance_defect_j = heat_j - receipt.stored_change_j - receipt.numerical_loss_j;
+    if !(balance_defect_j.abs() <= receipt.energy_tolerance_j + f64::MIN_POSITIVE) {
+        return Err(ContractViolation::EnergyBalance {
+            port_energy_in_j: heat_j,
+            stored_change_j: receipt.stored_change_j,
+            numerical_loss_j: receipt.numerical_loss_j,
+            tolerance_j: receipt.energy_tolerance_j,
+        });
+    }
+    let measured_change_j = stored_new_j - stored_old_j;
+    let endpoint_tolerance_j = receipt.energy_tolerance_j
+        + 4.0 * f64::EPSILON * (stored_old_j.abs() + stored_new_j.abs())
+        + f64::MIN_POSITIVE;
+    let endpoint_defect_j = measured_change_j - receipt.stored_change_j;
+    if !(endpoint_defect_j.abs() <= endpoint_tolerance_j) {
+        return Err(ContractViolation::EndpointEnergy {
+            measured_change_j,
+            stored_change_j: receipt.stored_change_j,
+            tolerance_j: endpoint_tolerance_j,
+        });
+    }
+    Ok(balance_defect_j)
 }

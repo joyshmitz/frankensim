@@ -12,20 +12,29 @@ description = "Deterministic safe-Rust rigid-body and articulated dynamics"
 layer = "L3"
 
 [dependencies]
+fs-blake3 = { path = "../fs-blake3" }
 fs-contact = { path = "../fs-contact" }
+fs-evidence = { path = "../fs-evidence" }
 fs-exec = { path = "../fs-exec" }
 fs-ga = { path = "../fs-ga" }
+fs-geom = { path = "../fs-geom" }
 fs-la = { path = "../fs-la" }
 fs-math = { path = "../fs-math" }
 fs-modal = { path = "../fs-modal" }
 fs-phs = { path = "../fs-phs" }
 fs-ports = { path = "../fs-ports" }
-fs-solver = { path = "../fs-solver" }
+fs-query = { path = "../fs-query" }
+fs-rand = { path = "../fs-rand" }
+fs-rep-frep = { path = "../fs-rep-frep" }
+fs-simd = { path = "../fs-simd" }
+fs-solver = { path = "../fs-solver", default-features = false }
+fs-sparse = { path = "../fs-sparse" }
 fs-time = { path = "../fs-time" }
 fs-tribo = { path = "../fs-tribo" }
 
 [dev-dependencies]
-fs-evidence = { path = "../fs-evidence" }
+fs-alloc = { path = "../fs-alloc" }
+fs-biomech = { path = "../fs-biomech" }
 fs-material = { path = "../fs-material" }
 fs-matdb = { path = "../fs-matdb" }
 fs-qty = { path = "../fs-qty" }

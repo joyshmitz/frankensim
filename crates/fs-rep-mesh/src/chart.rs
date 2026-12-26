@@ -11,6 +11,11 @@
 //! validated wrapper may upgrade both only after sufficient solid-validity,
 //! orientation, nesting, and self-intersection proofs.
 
+use crate::certified_winding::{
+    CertifiedWindingBudget, CertifiedWindingStats, CertifiedWindingTree, SignVerdict,
+};
+use crate::exact_ray::ExactBvhHit;
+use crate::sah_bvh::{BvhBuildError, BvhHit, BvhTraversalStats, SahBuildBudget, SahCostCertificate};
 use crate::winding::{Soup, WindingOctree};
 use fs_evidence::NumericalCertificate;
 use fs_exec::Cx;
@@ -164,18 +169,18 @@ pub fn ray_triangle_watertight(
 /// A flat median-split AABB BVH over soup triangles (shared design target
 /// with LUMEN's tracer — one implementation, two consumers).
 pub struct Bvh {
-    nodes: Vec<BvhNode>,
+    pub(crate) nodes: Vec<BvhNode>,
     /// Triangle order after building (leaves index into this).
-    order: Vec<u32>,
+    pub(crate) order: Vec<u32>,
 }
 
-struct BvhNode {
-    bounds: Aabb,
+pub(crate) struct BvhNode {
+    pub(crate) bounds: Aabb,
     /// Leaf: (start, count) into `order`; internal: (left child, right
     /// child) with count == 0 marker.
-    a: u32,
-    b: u32,
-    leaf_count: u32,
+    pub(crate) a: u32,
+    pub(crate) b: u32,
+    pub(crate) leaf_count: u32,
 }
 
 impl Bvh {
@@ -267,6 +272,30 @@ impl Bvh {
         let dy = (bounds.min.y - p.y).max(0.0).max(p.y - bounds.max.y);
         let dz = (bounds.min.z - p.z).max(0.0).max(p.z - bounds.max.z);
         dx * dx + dy * dy + dz * dz
+    }
+
+    /// Visit original triangle indices in leaves that meet `bounds`. The
+    /// visitor checks the precise triangle and can terminate early with `Break`.
+    pub fn visit_box<B>(
+        &self,
+        bounds: &Aabb,
+        mut visit: impl FnMut(usize) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        let mut stack = vec![0u32];
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if node.bounds.intersection(bounds).is_none() {
+                continue;
+            }
+            if node.leaf_count == 0 {
+                stack.extend([node.a, node.b]);
+            } else {
+                for i in node.a..node.a + node.leaf_count {
+                    visit(self.order[i as usize] as usize)?;
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
     }
 
     /// Closest distance from `p` to any triangle (branch-and-bound).
@@ -379,6 +408,40 @@ impl MeshChart {
         }
     }
 
+    /// Build using the deterministic 16-bin SAH + cache-oblivious van Emde Boas
+    /// (vEB) BVH layout ([`Bvh::build_sah_veb`]), returning the chart and its
+    /// SAH cost certificate.
+    pub fn new_sah_veb(soup: Soup) -> Result<(Self, SahCostCertificate), BvhBuildError> {
+        Self::new_sah_veb_budgeted(soup, SahBuildBudget::default())
+    }
+
+    /// Budgeted variant of [`Self::new_sah_veb`].
+    pub fn new_sah_veb_budgeted(
+        soup: Soup,
+        budget: SahBuildBudget,
+    ) -> Result<(Self, SahCostCertificate), BvhBuildError> {
+        let (bvh, cert) = Bvh::build_sah_veb_budgeted(&soup, budget)?;
+        let winding = WindingOctree::build(&soup, 2.0);
+        let support = if let Some(&first) = soup.positions.first() {
+            let mut acc = Aabb::new(first, first);
+            for &p in &soup.positions[1..] {
+                acc = acc.union(&Aabb::new(p, p));
+            }
+            acc
+        } else {
+            Aabb::new(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 0.0))
+        };
+        Ok((
+            MeshChart {
+                soup,
+                bvh,
+                winding,
+                support,
+            },
+            cert,
+        ))
+    }
+
     /// The triangle soup.
     #[must_use]
     pub fn soup(&self) -> &Soup {
@@ -389,6 +452,83 @@ impl MeshChart {
     #[must_use]
     pub fn raycast(&self, origin: Point3, dir: Vec3, t_max: f64) -> Option<f64> {
         self.bvh.raycast(&self.soup, origin, dir, t_max)
+    }
+
+    /// Watertight raycast returning both the exact hit witness and BVH
+    /// traversal statistics.
+    #[must_use]
+    pub fn raycast_with_stats(
+        &self,
+        origin: Point3,
+        dir: Vec3,
+        t_max: f64,
+    ) -> (Option<BvhHit>, BvhTraversalStats) {
+        self.bvh.raycast_with_stats(&self.soup, origin, dir, t_max)
+    }
+
+    /// Exact-volume watertight raycast over `[t_min, t_max]` using adaptive
+    /// Shewchuk-expansion fallback (`0` heap allocations for BVH depth `<= 63`).
+    #[must_use]
+    pub fn raycast_exact(
+        &self,
+        origin: Point3,
+        dir: Vec3,
+        t_min: f64,
+        t_max: f64,
+    ) -> Option<BvhHit> {
+        self.bvh.raycast_exact(&self.soup, origin, dir, t_min, t_max)
+    }
+
+    /// Classified exact-volume watertight raycast over `[t_min, t_max]`
+    /// returning hit distance, triangle index, interior/edge/vertex kind, and
+    /// orientation sign.
+    #[must_use]
+    pub fn raycast_exact_classified(
+        &self,
+        origin: Point3,
+        dir: Vec3,
+        t_min: f64,
+        t_max: f64,
+    ) -> Option<ExactBvhHit> {
+        self.bvh
+            .raycast_exact_classified(&self.soup, origin, dir, t_min, t_max)
+    }
+
+    /// Build a reusable outward-rounded hierarchical dipole tree over this
+    /// chart's triangle soup for interval-certified inside/outside queries
+    /// ([`CertifiedWindingTree`]).
+    #[must_use]
+    pub fn certified_winding_tree(&self, leaf_size: usize) -> CertifiedWindingTree {
+        CertifiedWindingTree::build(&self.soup, leaf_size)
+    }
+
+    /// Classify `x` using an already-built [`CertifiedWindingTree`] over this
+    /// chart's triangle soup, returning a rigorously outward-rounded
+    /// [`SignVerdict`] (`CertifiedInside`, `CertifiedOutside`, or fail-closed
+    /// `Indeterminate`) and traversal counters.
+    #[must_use]
+    pub fn classify_point_certified(
+        &self,
+        tree: &CertifiedWindingTree,
+        x: Point3,
+        budget: CertifiedWindingBudget,
+        cx: Option<&Cx<'_>>,
+    ) -> (SignVerdict, CertifiedWindingStats) {
+        tree.classify_sign(&self.soup, x, budget, cx)
+    }
+
+    /// One-shot certified inside/outside classification for a single point.
+    /// Callers issuing multiple queries should build one tree via
+    /// [`Self::certified_winding_tree`] and reuse it across queries.
+    #[must_use]
+    pub fn eval_certified_sign(
+        &self,
+        x: Point3,
+        budget: CertifiedWindingBudget,
+        cx: Option<&Cx<'_>>,
+    ) -> (SignVerdict, CertifiedWindingStats) {
+        let tree = self.certified_winding_tree(budget.leaf_size);
+        self.classify_point_certified(&tree, x, budget, cx)
     }
 }
 
@@ -429,5 +569,115 @@ impl Chart for MeshChart {
 
     fn differentiability(&self) -> Differentiability {
         Differentiability::C0
+    }
+}
+
+#[cfg(test)]
+mod mesh_chart_sah_tests {
+    use super::*;
+    use crate::certified_winding::IndeterminateReason;
+    use fs_alloc::{ArenaConfig, ArenaPool};
+    use fs_exec::{Budget, CancelGate, ExecMode, StreamKey};
+
+    fn unit_cube_soup() -> Soup {
+        let positions = vec![
+            Point3::new(-1.0, -1.0, -1.0),
+            Point3::new(1.0, -1.0, -1.0),
+            Point3::new(1.0, 1.0, -1.0),
+            Point3::new(-1.0, 1.0, -1.0),
+            Point3::new(-1.0, -1.0, 1.0),
+            Point3::new(1.0, -1.0, 1.0),
+            Point3::new(1.0, 1.0, 1.0),
+            Point3::new(-1.0, 1.0, 1.0),
+        ];
+        let triangles = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        Soup {
+            positions,
+            triangles,
+        }
+    }
+
+    #[test]
+    fn mesh_chart_sah_veb_matches_legacy_raycast_and_eval() {
+        let soup = unit_cube_soup();
+        let legacy = MeshChart::new(soup.clone());
+        let (sah, cert) = MeshChart::new_sah_veb(soup).expect("sah MeshChart builds");
+        assert!(cert.node_count > 0 && cert.leaf_count > 0);
+
+        let rays = [
+            (Point3::new(0.0, 0.0, 3.0), Vec3::new(0.0, 0.0, -1.0)),
+            (Point3::new(0.3, -0.4, 3.0), Vec3::new(-0.1, 0.1, -1.0)),
+            (Point3::new(3.0, 0.2, 0.1), Vec3::new(-1.0, 0.0, 0.0)),
+            (Point3::new(2.5, 2.5, 2.5), Vec3::new(0.0, 0.0, 1.0)),
+        ];
+        for (o, d) in rays {
+            let t_leg = legacy.raycast(o, d, 100.0);
+            let t_sah = sah.raycast(o, d, 100.0);
+            let (hit_sah, stats) = sah.raycast_with_stats(o, d, 100.0);
+            assert_eq!(t_leg, t_sah);
+            assert_eq!(t_sah, hit_sah.map(|h| h.t));
+            assert!(stats.node_visits > 0);
+        }
+
+        let gate = CancelGate::new();
+        let pool = ArenaPool::new(ArenaConfig::default());
+        pool.scope(|arena| {
+            let cx = Cx::new(
+                &gate,
+                arena,
+                StreamKey {
+                    seed: 1,
+                    kernel_id: 1,
+                    tile: 0,
+                    iteration: 0,
+                },
+                Budget::INFINITE,
+                ExecMode::Deterministic,
+            );
+            for p in [
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.5, 0.2, -0.3),
+                Point3::new(2.0, 0.0, 0.0),
+                Point3::new(-1.5, 1.2, 0.4),
+            ] {
+                let s_leg = legacy.eval(p, &cx);
+                let s_sah = sah.eval(p, &cx);
+                assert!((s_leg.signed_distance - s_sah.signed_distance).abs() < 1e-14);
+            }
+
+            // Certified dipole winding integration via MeshChart.
+            let budget = CertifiedWindingBudget::default();
+            let tree = sah.certified_winding_tree(budget.leaf_size);
+            let (v_in, _) =
+                sah.classify_point_certified(&tree, Point3::new(0.0, 0.0, 0.0), budget, Some(&cx));
+            assert!(matches!(v_in, SignVerdict::CertifiedInside { .. }), "got {v_in:?}");
+            let (v_out, _) =
+                sah.classify_point_certified(&tree, Point3::new(2.5, 0.0, 0.0), budget, Some(&cx));
+            assert!(matches!(v_out, SignVerdict::CertifiedOutside { .. }), "got {v_out:?}");
+            let (v_surf, _) = sah.eval_certified_sign(Point3::new(1.0, 0.0, 0.0), budget, Some(&cx));
+            assert!(
+                matches!(
+                    v_surf,
+                    SignVerdict::Indeterminate {
+                        reason: IndeterminateReason::OnSurfaceOrOpenBoundary,
+                        ..
+                    }
+                ),
+                "on-surface point must fail closed to Indeterminate, got {v_surf:?}"
+            );
+        });
     }
 }

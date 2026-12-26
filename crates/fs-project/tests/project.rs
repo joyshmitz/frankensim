@@ -338,6 +338,7 @@ fn reference_project() -> ProjectSpec {
             kind: "scalar".to_string(),
             region: None,
         }]),
+        scenario_assembly: None,
     }
 }
 
@@ -2674,18 +2675,30 @@ fn enthalpy_project() -> ProjectSpec {
     project
 }
 
+fn assert_migrated_shipped(source: &str) {
+    let migrated = parse_sexpr_migrating(source).unwrap();
+    assert!(migrated.migration.is_some());
+    assert!(
+        migrated.decoded.findings().is_empty(),
+        "{:?}",
+        migrated.decoded.findings()
+    );
+    assert_eq!(
+        parse_sexpr(&print_sexpr(&migrated.decoded.spec).unwrap())
+            .unwrap()
+            .spec,
+        migrated.decoded.spec
+    );
+}
+
 #[test]
 fn g0_enthalpy_round_trips_explicit_plateau_states_and_sourced_models() {
-    let shipped = parse_sexpr(include_str!(
+    assert_migrated_shipped(include_str!(
         "../../../data/reference-project/cooling-enthalpy.fsim"
-    ))
-    .unwrap();
-    assert!(shipped.findings().is_empty(), "{:?}", shipped.findings());
-    let radiative = parse_sexpr(include_str!(
+    ));
+    assert_migrated_shipped(include_str!(
         "../../../data/reference-project/cooling-enthalpy-radiation.fsim"
-    ))
-    .unwrap();
-    assert!(radiative.findings().is_empty(), "{:?}", radiative.findings());
+    ));
     let project = enthalpy_project();
     assert!(project.validate().is_empty(), "{:?}", project.validate());
     let sexpr = print_sexpr(&project).unwrap();
@@ -3089,11 +3102,9 @@ fn phase_conductivity_project() -> ProjectSpec {
 
 #[test]
 fn g0_phase_conductivity_round_trips_and_binds_the_declared_mass_fraction_law() {
-    let shipped = parse_sexpr(include_str!(
+    assert_migrated_shipped(include_str!(
         "../../../data/reference-project/cooling-enthalpy-phase-conductivity.fsim"
-    ))
-    .unwrap();
-    assert!(shipped.findings().is_empty(), "{:?}", shipped.findings());
+    ));
     let project = phase_conductivity_project();
     assert!(project.validate().is_empty(), "{:?}", project.validate());
     let sexpr = print_sexpr(&project).unwrap();
@@ -3637,4 +3648,374 @@ fn g0_v16_migration_preserves_volume_storage_and_refuses_hidden_coatings() {
     assert!(receipt.verifies(old.as_bytes(), current.as_bytes()));
     let hidden = down(&print_sexpr(&coated_transient_project()).unwrap());
     assert_eq!(parse_sexpr_migrating(&hidden).unwrap_err().code, "fsim-migration-payload");
+}
+
+fn scenario_assembly_project() -> ProjectSpec {
+    use fs_project::{
+        ProjectConfigurationState, ProjectNoteBinding, ProjectParameterAssignment,
+        ProjectPerformanceSection, ScenarioAssemblySection,
+    };
+    use fs_qty::Dims;
+    use fs_scenario::assembly::ReferenceState;
+
+    // Minimal valid SMF format-0 with tempo (500_000 us/quarter) + 1 note on/off ch 0 note 60 vel 80.
+    let smf: [u8; 41] = [
+        b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0, 96,
+        b'M', b'T', b'r', b'k', 0, 0, 0, 19,
+        0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20,
+        0x00, 0x90, 60, 80,
+        0x60, 0x80, 60, 0,
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    let midi_hex: String = smf.iter().map(|b| format!("{b:02x}")).collect();
+    let prior_hex = fs_blake3::hash_bytes(b"v18-test-prior").to_hex();
+
+    let mut spec = reference_project();
+    spec.scenario_assembly = Some(ScenarioAssemblySection {
+        reference_state: ReferenceState::Assembled,
+        gravity: [
+            QtyAny::new(0.0, fs_project::spec::ACCELERATION_DIMS),
+            QtyAny::new(0.0, fs_project::spec::ACCELERATION_DIMS),
+            QtyAny::new(-9.806_65, fs_project::spec::ACCELERATION_DIMS),
+        ],
+        ambient_temperature: QtyAny::new(293.15, fs_project::spec::dims::TEMPERATURE),
+        ambient_pressure: QtyAny::new(101_325.0, fs_project::spec::dims::PRESSURE),
+        relative_humidity: Some(QtyAny::dimensionless(0.45)),
+        fluid_medium: Some("dry-air".to_string()),
+        configurations: vec![ProjectConfigurationState {
+            name: "nominal-load".to_string(),
+            rationale: "baseline declared operating state".to_string(),
+            assignments: vec![ProjectParameterAssignment {
+                entity: "board".to_string(),
+                parameter: "open_fraction".to_string(),
+                value: QtyAny::new(0.5, Dims::NONE),
+            }],
+        }],
+        performance: Some(ProjectPerformanceSection {
+            source: "v18-test-chart".to_string(),
+            control_rate_hz: 100,
+            observation_prior: prior_hex,
+            midi_hex,
+            note_bindings: vec![ProjectNoteBinding {
+                channel: 0,
+                note: 60,
+                configuration: "nominal-load".to_string(),
+            }],
+        }),
+    });
+    spec
+}
+
+#[test]
+fn g0_v18_scenario_assembly_and_performance_round_trip_and_lower() {
+    let spec = scenario_assembly_project();
+    assert!(spec.validate().is_empty(), "violations: {:?}", spec.validate());
+
+    // Canonical s-expression and isomorphic JSON round trips share exact canonical bytes.
+    let sexpr = print_sexpr(&spec).expect("v18 sexpr");
+    assert!(sexpr.contains("(scenario-assembly :reference-state \"assembled\""));
+    let parsed_sexpr = parse_sexpr(&sexpr).expect("parse v18 sexpr");
+    assert_eq!(parsed_sexpr.spec, spec);
+    let json = print_json(&spec).expect("v18 json");
+    let parsed_json = parse_json(&json).expect("parse v18 json");
+    assert_eq!(parsed_json.spec, spec);
+    assert_eq!(parsed_json.canonical, parsed_sexpr.canonical);
+    assert_eq!(parsed_json.canonical, sexpr);
+
+    // Lowering produces valid Scenario + AssemblyInput + frozen v2 AssemblyDescription + Performance.
+    let lowered = spec
+        .lower_to_scenario_assembly()
+        .expect("lower v18 scenario-assembly");
+    assert!(lowered.scenario.validate().is_empty());
+    assert_eq!(
+        lowered.scenario.environment.fluid_medium.as_deref(),
+        Some("dry-air")
+    );
+    assert_eq!(lowered.assembly_input.configurations.len(), 1);
+    let asm_bytes = lowered
+        .assembly_description
+        .to_bytes(fs_scenario::assembly::DEFAULT_ASSEMBLY_BUDGET)
+        .expect("v2 assembly bytes");
+    let asm_roundtrip = fs_scenario::assembly::AssemblyDescription::from_bytes(
+        &asm_bytes,
+        &lowered.scenario,
+        fs_scenario::assembly::DEFAULT_ASSEMBLY_BUDGET,
+    )
+    .expect("round-trip lowered v2 assembly");
+    assert_eq!(asm_roundtrip, lowered.assembly_description);
+    let perf = lowered.performance.expect("lowered performance");
+    assert_eq!(
+        perf.description_hash(),
+        lowered
+            .assembly_description
+            .content_hash(fs_scenario::assembly::DEFAULT_ASSEMBLY_BUDGET)
+            .unwrap()
+    );
+}
+
+#[test]
+fn g0_v18_validation_requires_an_importable_performance() {
+    for bad_smf in [true, false] {
+        let mut spec = scenario_assembly_project();
+        let section = spec.scenario_assembly.as_mut().unwrap();
+        let performance = section.performance.as_mut().unwrap();
+        if bad_smf {
+            // Valid hex, truncated SMF header.
+            performance.midi_hex = "4d546864".into();
+        } else {
+            // The fixture plays middle C, the chart now covers only C sharp.
+            performance.note_bindings[0].note = 61;
+        }
+        let error = spec.lower_to_scenario_assembly().unwrap_err();
+        assert_eq!(error.code, "fsim-assembly-lower-performance");
+        for decoded in [
+            parse_sexpr(&print_sexpr(&spec).unwrap()).unwrap(),
+            parse_json(&print_json(&spec).unwrap()).unwrap(),
+        ] {
+            let findings = decoded.findings();
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].code, error.code);
+            assert_eq!(findings[0].what, error.detail);
+        }
+    }
+    let mut spec = scenario_assembly_project();
+    let section = spec.scenario_assembly.as_mut().unwrap();
+    section.performance.as_mut().unwrap().midi_hex = "00".repeat(65_537);
+    let findings = spec.validate();
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].what.contains("65536 bytes"));
+}
+
+#[test]
+fn g0_v17_migration_preserves_thermal_projects_and_refuses_hidden_scenario_assembly() {
+    let historical = reference_project();
+    let current = print_sexpr(&historical).unwrap();
+    let down = |text: &str| {
+        text.replacen(
+            &format!("(fsim-project :version {FSIM_VERSION}"),
+            "(fsim-project :version 17",
+            1,
+        )
+        .replacen(
+            &format!("(versions :schema {FSIM_VERSION}"),
+            "(versions :schema 17",
+            1,
+        )
+    };
+    let old = down(&current);
+    let migrated = parse_sexpr_migrating(&old).unwrap();
+    assert_eq!(migrated.decoded.spec, historical);
+    let receipt = migrated.migration.unwrap();
+    assert_eq!(
+        (receipt.source_version, receipt.target_version),
+        (17, FSIM_VERSION)
+    );
+    assert_eq!(receipt.rule.label(), "scenario-assembly-v18");
+    assert!(receipt.verifies(old.as_bytes(), current.as_bytes()));
+    let hidden = down(&print_sexpr(&scenario_assembly_project()).unwrap());
+    assert_eq!(
+        parse_sexpr_migrating(&hidden).unwrap_err().code,
+        "fsim-migration-payload"
+    );
+}
+
+#[test]
+fn g0_no_silent_defaults_doctrine_registry_refusal_battery_and_sloppy_repair() {
+    use fs_project::{
+        ADMITTED_DEFAULTS, DefaultReceipt, audit_default_receipts, lookup_default_policy,
+    };
+
+    // 1. Exhaustive closed policy registry checks.
+    assert_eq!(ADMITTED_DEFAULTS.len(), 2);
+    for entry in ADMITTED_DEFAULTS {
+        assert!(!entry.field_pattern.is_empty());
+        assert!(!entry.default_value.is_empty());
+        assert!(!entry.unit.is_empty());
+        assert!(!entry.rationale.is_empty());
+        assert_eq!(entry.schema_version, FSIM_VERSION);
+    }
+    assert!(lookup_default_policy("power.dissipation[region/chip].duty").is_some());
+    assert!(lookup_default_policy("cooling.fans[intake-fan].curve.min-flow").is_some());
+    // Hostile policy probes: unregistered fields, empty wildcard segments, whitespace, nested brackets.
+    for hostile in [
+        "envelope.ambient-lo",
+        "cooling.conduction.interfaces[tim].resistance",
+        "power.dissipation[].duty",
+        "power.dissipation[ ].duty",
+        "power.dissipation[a[b]].duty",
+        "cooling.fans[].curve.min-flow",
+        "materials[al].state",
+    ] {
+        assert!(
+            lookup_default_policy(hostile).is_none(),
+            "hostile default field `{hostile}` must never be admitted"
+        );
+    }
+
+    // 2. Hostile DefaultReceipt mutants fail audit_default_receipts closed.
+    let valid_duty = DefaultReceipt {
+        field: "power.dissipation[region/chip].duty".to_string(),
+        value: "1.0".to_string(),
+        rationale: ADMITTED_DEFAULTS[0].rationale,
+    };
+    assert!(audit_default_receipts(&[]).is_ok());
+    assert!(audit_default_receipts(std::slice::from_ref(&valid_duty)).is_ok());
+
+    let unregistered = DefaultReceipt {
+        field: "envelope.ambient-lo".to_string(),
+        value: "298.15 K".to_string(),
+        rationale: "guessed room temp",
+    };
+    let errs = audit_default_receipts(&[unregistered]).unwrap_err();
+    assert_eq!(errs[0].code, "project-unregistered-default");
+
+    let blank_value = DefaultReceipt {
+        field: valid_duty.field.clone(),
+        value: "   ".to_string(),
+        rationale: valid_duty.rationale,
+    };
+    let errs = audit_default_receipts(&[blank_value]).unwrap_err();
+    assert_eq!(errs[0].code, "project-malformed-default-receipt");
+
+    let forged_rationale = DefaultReceipt {
+        field: valid_duty.field.clone(),
+        value: "1.0".to_string(),
+        rationale: "silent override",
+    };
+    let errs = audit_default_receipts(&[forged_rationale]).unwrap_err();
+    assert_eq!(errs[0].code, "project-malformed-default-receipt");
+
+    // 3. Receipted defaults: strict parser refuses, lenient parser emits auditable receipts,
+    //    and explicit values are NEVER overwritten by defaults (idempotence).
+    let canonical = print_sexpr(&reference_project()).unwrap();
+    let strict_clean = parse_sexpr(&canonical).unwrap();
+    assert!(strict_clean.defaults.is_empty());
+    assert!(strict_clean.canonicalization.is_none());
+    assert!(audit_default_receipts(&strict_clean.defaults).is_ok());
+
+    let omitted_duty = canonical.replacen(" :duty 1.0", "", 1);
+    assert_ne!(omitted_duty, canonical, "reference project must carry explicit :duty 1.0");
+    let strict_err = parse_sexpr(&omitted_duty).unwrap_err();
+    assert_eq!(strict_err.code, "fsim-non-canonical");
+    let lenient = parse_sexpr_lenient(&omitted_duty).unwrap();
+    assert_eq!(lenient.defaults.len(), 1);
+    assert!(lenient.canonicalization.is_some());
+    assert!(audit_default_receipts(&lenient.defaults).is_ok());
+    assert_eq!(lenient.spec, reference_project());
+
+    // Explicit non-default duty is preserved verbatim and produces zero default receipts.
+    let mut explicit_half = reference_project();
+    explicit_half.power.as_mut().unwrap()[0].duty = 0.5;
+    let explicit_text = print_sexpr(&explicit_half).unwrap();
+    let lenient_explicit = parse_sexpr_lenient(&explicit_text).unwrap();
+    assert!(lenient_explicit.defaults.is_empty());
+    assert!((lenient_explicit.spec.power.as_ref().unwrap()[0].duty - 0.5).abs() < 1e-15);
+
+    // 4. Doctrine refusal battery: every Five-Explicits / engineering omission refuses with named
+    //    code + actionable fix hint (never silently defaulted).
+    let check_refused = |label: &str, mutator: fn(&mut ProjectSpec)| {
+        let mut p = reference_project();
+        mutator(&mut p);
+        let findings = p.validate();
+        assert!(
+            !findings.is_empty(),
+            "doctrine case `{label}` must refuse omission/invalidity"
+        );
+        for v in &findings {
+            assert!(!v.code.trim().is_empty(), "{label}: blank violation code");
+            assert!(!v.what.trim().is_empty(), "{label}: blank violation what");
+            assert!(!v.fix.trim().is_empty(), "{label}: blank violation fix");
+        }
+    };
+
+    check_refused("no silent ambient / operating envelope", |p| {
+        p.envelope = None;
+    });
+    check_refused("no implicit zero / missing interface card", |p| {
+        p.interface_cards = Some(Vec::new());
+    });
+    check_refused("no omitted materials section", |p| {
+        p.materials = None;
+    });
+    check_refused("no stateless material binding", |p| {
+        p.materials.as_mut().unwrap()[0].state.clear();
+    });
+    check_refused("no undeclared units doctrine", |p| {
+        p.units = None;
+    });
+    check_refused("no unitless ambient temperature", |p| {
+        p.envelope.as_mut().unwrap().ambient_lo = QtyAny::new(298.15, fs_qty::Dims::NONE);
+    });
+    check_refused("no unitless power dissipation", |p| {
+        p.power.as_mut().unwrap()[0].watts = QtyAny::new(25.0, fs_qty::Dims::NONE);
+    });
+    check_refused("no omitted assignments section", |p| {
+        p.assignments = None;
+    });
+    check_refused("no mesh-index / undeclared geometry assignment target", |p| {
+        p.assignments.as_mut().unwrap()[0].target = "face-index-42".to_string();
+    });
+    check_refused("no omitted requirement limits", |p| {
+        p.requirements = None;
+    });
+    check_refused("no omitted seeds", |p| {
+        p.seeds = None;
+    });
+    check_refused("no omitted budgets", |p| {
+        p.budgets = None;
+    });
+    check_refused("no omitted capabilities", |p| {
+        p.capabilities = None;
+    });
+    check_refused("no omitted versions", |p| {
+        p.versions = None;
+    });
+
+    // 5. Maximally-sloppy project -> collects every violation -> step-by-step repair reaches 0 findings.
+    let mut sloppy = ProjectSpec::default();
+    let initial_violations = sloppy.validate();
+    assert!(
+        initial_violations.len() >= 10,
+        "maximally-sloppy project must surface every missing Five-Explicits and domain section: got {}",
+        initial_violations.len()
+    );
+    let clean_ref = reference_project();
+    let repair_steps: Vec<(&str, fn(&mut ProjectSpec, &ProjectSpec))> = vec![
+        ("metadata", |dst, src| dst.metadata = src.metadata.clone()),
+        ("versions", |dst, src| dst.versions = src.versions.clone()),
+        ("seeds", |dst, src| dst.seeds = src.seeds),
+        ("budgets", |dst, src| dst.budgets = src.budgets.clone()),
+        ("capabilities", |dst, src| {
+            dst.capabilities = src.capabilities.clone()
+        }),
+        ("units", |dst, src| dst.units = src.units.clone()),
+        ("geometry", |dst, src| dst.geometry = src.geometry.clone()),
+        ("assembly", |dst, src| dst.assembly = src.assembly.clone()),
+        ("assignments", |dst, src| {
+            dst.assignments = src.assignments.clone()
+        }),
+        ("materials", |dst, src| dst.materials = src.materials.clone()),
+        ("interface_cards", |dst, src| {
+            dst.interface_cards = src.interface_cards.clone()
+        }),
+        ("power", |dst, src| dst.power = src.power.clone()),
+        ("cooling", |dst, src| dst.cooling = src.cooling.clone()),
+        ("envelope", |dst, src| dst.envelope = src.envelope.clone()),
+        ("requirements", |dst, src| {
+            dst.requirements = src.requirements.clone()
+        }),
+        ("solver", |dst, src| dst.solver = src.solver.clone()),
+        ("outputs", |dst, src| dst.outputs = src.outputs.clone()),
+    ];
+    let mut prev = initial_violations.len();
+    for (step_name, apply) in repair_steps {
+        apply(&mut sloppy, &clean_ref);
+        let now = sloppy.validate().len();
+        assert!(
+            now <= prev,
+            "repair step `{step_name}` must not increase violation count ({prev} -> {now})"
+        );
+        prev = now;
+    }
+    assert_eq!(prev, 0, "fully repaired project must validate with 0 findings");
 }

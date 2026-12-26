@@ -233,7 +233,7 @@ solve), fs-ports and fs-exec.
 - `kirchhoff_carrier_moving_end` — the same channel on free-fixed
   cosines `κ = (k−½)π/L`. `φ(0) ≠ 0`, so the attachment is a
   Dirac port. Fixed-fixed sines stay the one-way bridge.
-- `prestressed_beam_omega` — linear angular frequency of sine mode
+- `prestressed_beam_omega` (re-exported from `fs_modal::pinned_span`) — linear angular frequency of sine mode
   `k` on a uniform pinned-pinned Euler–Bernoulli beam,
   `ω² = κ² (T + EI κ²)/μ`, `κ = kπ/L`. `EI = 0` is the flexible
   taut-string limit; zero or vanishing tension retains the pure-bending
@@ -853,3 +853,18 @@ Its composition-kernel slice is `crates/fs-system/tests/loaded_modal_slice.rs`
   this omits their inertial correction and does not certify broadband
   convergence. No tension-dependent winding slip, axial bridge compliance,
   full finite-strain geometry, or identified material loss is implied.
+- `ModalStructure::with_precision(ModalStepPrecision)` selects declared
+  precision (`F64`, `F32`, or `MixedF32WithF64Accounts`) for the modal bank
+  and routes attachment force/flow/end contractions through `fs_simd::ops()`
+  (`axpy`/`dot` in `F64`, `axpy_f32`/`dot_f32` in `F32`/`Mixed`) using
+  pre-allocated scratch buffers. `F32` and `Mixed` widen `energy_tolerance_j`
+  proportionally to `f32::EPSILON` while recording the actual observed
+  `work_j - heat_j - stored_change_j` into `Receipt::numerical_loss_j` and
+  appending a distinct precision tag to `identity_words`. `PortTangent` stays
+  `PortTangent` checks at `f64` step sizes
+  are not claimed under `F32`/`Mixed`.
+- `ModalStructure` implements `Component::output_input_mask` and
+  `Component::output_nonlinear_mask` (when `ports.len() <= 64`): all outputs
+  depend only on the attachment effort ports `0..attachments` (independent of
+  the `heat` port's temperature), and attachment mean/end flows have constant
+  linear mobility derivatives at fixed `dt_s` while only `heat` is quadratic.

@@ -6,11 +6,12 @@
 // "Start the live drum".
 
 import './live-drum.css';
-import { getContext, resumeContext } from '../audio';
+import { claimPlayback, getContext, registerPlayer, resumeContext } from '../audio';
 import {
   DRUM_PRESETS,
   LiveDrumClient,
-  type DrumCalibration,
+  resolveDrumEngineMode,
+  type DrumTiming,
   type DrumInfo,
   type DrumMonitor,
   type DrumParamPatch,
@@ -19,11 +20,18 @@ import {
   type DrumSnapshot,
   type DrumStats,
 } from './drumClient';
+import {
+  AssemblyDrumClient,
+  type AssemblyDrumSnapshot,
+  type AssemblyDrumStats,
+} from './assemblyDrumClient';
+import { mountAssemblyInputs, type AssemblyInputControls } from './assemblyInputs.mjs';
 import { LiveRefusal } from './liveAudio';
 import { DrumStage, type StageMode, type StageView } from './drumStage';
 
 type PresetName = keyof typeof DRUM_PRESETS;
-type ParamKey = 'batter_tension_n_m' | 'resonant_tension_n_m' | 'radius_m' | 'depth_m' | 'batter_thickness_m' | 'damping_ratio';
+type ParamKey = 'batter_tension_n_m' | 'resonant_tension_n_m' | 'radius_m' | 'depth_m'
+  | 'batter_thickness_m' | 'damping_ratio' | 'striker_density_kg_m3' | 'tip_radius_m';
 
 interface SliderSpec {
   key: ParamKey | 'speed';
@@ -46,11 +54,11 @@ const DRUM_SLIDERS: SliderSpec[] = [
   { key: 'batter_tension_n_m', label: 'Batter tension', min: 800, max: 6000, step: 25, initial: 3000, format: (v) => `${v.toFixed(0)} N/m` },
   { key: 'resonant_tension_n_m', label: 'Resonant tension', min: 400, max: 4000, step: 25, initial: 1500, format: (v) => `${v.toFixed(0)} N/m` },
   {
-    key: 'radius_m', label: 'Head radius', min: 0.1, max: 0.25, step: 0.0005, initial: 0.1703,
+    key: 'radius_m', label: 'Head radius', min: 0.1, max: 0.25, step: 0.0001, initial: 0.1703,
     format: (v) => `${(v * 1000).toFixed(1)} mm · ${((2 * v) / 0.0254).toFixed(1)} in dia.`,
   },
   {
-    key: 'depth_m', label: 'Shell depth', min: 0.06, max: 0.4, step: 0.001, initial: 0.1651,
+    key: 'depth_m', label: 'Shell depth', min: 0.06, max: 0.4, step: 0.0001, initial: 0.1651,
     format: (v) => `${(v * 1000).toFixed(0)} mm · ${(v / 0.0254).toFixed(1)} in`,
   },
   {
@@ -58,6 +66,8 @@ const DRUM_SLIDERS: SliderSpec[] = [
     format: (v) => `${(v * 1000).toFixed(3)} mm · ${(v / 0.0000254).toFixed(1)} mil`,
   },
   { key: 'damping_ratio', label: 'Damping ratio', min: 0.0003, max: 0.01, step: 0.01, initial: 0.001, log: true, format: (v) => `ζ ${v.toPrecision(2)}` },
+  { key: 'striker_density_kg_m3', label: 'Impactor density', min: 300, max: 1200, step: 5, initial: 800, format: (v) => `${v.toFixed(0)} kg/m³` },
+  { key: 'tip_radius_m', label: 'Tip radius', min: 0.001, max: 0.01, step: 0.0001, initial: 0.003, format: (v) => `${(1000 * v).toFixed(1)} mm` },
 ];
 
 const PRESET_TEXT: Record<PresetName, { title: string; band: string; mesh: string }> = {
@@ -125,7 +135,7 @@ function paramValue(params: DrumParams, key: SliderSpec['key']): number {
     case 'damping_ratio':
       return params.batter_damping_ratio;
     default:
-      return params[key];
+      return params[key] ?? Number.NaN;
   }
 }
 
@@ -140,9 +150,13 @@ class LiveDrumSection {
   private readonly stage: DrumStage;
   private readonly stageEl: HTMLElement;
   private client: LiveDrumClient | null = null;
+  private assemblyClient: AssemblyDrumClient | null = null;
+  private assemblyPlayback: GainNode | null = null;
+  private assemblyInputs: AssemblyInputControls | null = null;
   private starting = false;
+  private session = 0;
   private info: DrumInfo | null = null;
-  private calibration: DrumCalibration | null = null;
+  private timing: DrumTiming | null = null;
   private speed = SPEED.initial;
   private aim: [number, number] = [0.06, 0.01];
   private aimVisible = false;
@@ -177,7 +191,51 @@ class LiveDrumSection {
     this.buildModels();
     this.buildHonesty(null);
     this.wire();
+    if (resolveDrumEngineMode() === 'assembly') {
+      this.applyAssemblyModeChrome();
+    }
     this.updateHint();
+  }
+
+  private applyAssemblyModeChrome(): void {
+    setText(q(this.root, '.ld-note-title'), 'A drum assembly solved by the generic FrankenSim runtime.');
+    setText(
+      q(this.root, '.ld-note-text'),
+      'Load drum_strike.fsim and three material packs. The assembly describes the impact, both films, the gas and two microphones.',
+    );
+    setText(q(this.root, '.ld-caption'), 'This drawing is a trigger. Each strike repeats the impact at the location and speed declared in the assembly. The microphones and energy readings come from the simulation. This assembly supplies no mesh animation.');
+    setText(q(this.root, `#${this.id}-help`), 'Press Space or Enter to replay the declared strike. Drag beside the head to rotate the drawing.');
+    setText(q(this.root, '.ld-ledger-note'), 'The ledger reports the change in stored energy, work at the boundaries and dissipation over the simulation window. The assembly has no hand model.');
+    setText(q(this.root, '[data-s="fma"]').previousElementSibling!, 'Precision');
+    setText(q(this.root, '[data-s="modes"]').previousElementSibling!, 'Outputs');
+    for (const part of this.root.querySelectorAll<HTMLElement>('.ld-speed, .ld-fields, .ld-model .field:has(.ld-presets, .ld-rates), section:has(> .ld-atmosphere, > .ld-rail)')) part.hidden = true;
+    q<HTMLElement>(this.root, '.ld-scale-choice').hidden = false;
+    this.setLegacyControlsDisabled(true);
+    this.status('Press Start to load drum_strike.fsim and see its adjustable inputs.');
+  }
+
+  private buildAssemblyHonesty(assembly: AssemblyDrumClient): void {
+    const host = q<HTMLElement>(this.root, '.ld-honesty');
+    host.replaceChildren();
+    const details = el('details', 'evidence');
+    details.append(el('summary', undefined, 'What this generic assembly runtime is — and is not'));
+    const body = el('div', 'evidence-body ld-evidence');
+    const probes = assembly.ready.descriptor.probes.map((p) => `${p.name} (${p.kind}, ${p.unit})`).join(', ');
+    const inputs = assembly.ready.inputs.map((i) => `${i.name} (${i.unit})`).join(', ') || 'none';
+    body.append(
+      el(
+        'p',
+        undefined,
+        `Loaded ${assembly.ready.assemblyUrl} through the generic fs-runtime-wasm binding (precision: ${assembly.ready.precision}, sample rate: ${assembly.ready.sampleRateHz} Hz). Every input port (${inputs}) and probe offset (${probes}) comes dynamically from the assembly's SnapshotDescriptor with zero instrument-specific engine crate.`,
+      ),
+      el(
+        'p',
+        'muted',
+        'The assembly view runs the declared drum_strike.fsim setup (two Mylar heads, N₂ cavity, hickory stick and two baffled pressure receivers). The interactive mesh and geometry, tension, impactor and atmosphere controls require the fs-diaphragm-live view.',
+      ),
+    );
+    details.append(body);
+    host.append(details);
   }
 
   // ------------------------------------------------------------ markup
@@ -206,9 +264,9 @@ class LiveDrumSection {
         <div class="ld-note-body">
           <span class="tag live">Live engine</span>
           <p class="ld-note-title">A drum solved in your browser, while you play it.</p>
-          <p class="small ld-note-text">Starting downloads FrankenSim's drum engine as WebAssembly (about 180&nbsp;kB),
-            meshes and eigen-solves both heads, and measures this device to choose the fastest mechanical rate it can
-            sustain. The drum starts silent and at rest.</p>
+          <p class="small ld-note-text">Starting loads the diaphragm solver, meshes both heads,
+            calculates their vibration modes and measures how fast this device runs them. The drum
+            starts silent and at rest, at the same mechanical rate on every device.</p>
           <button type="button" class="btn live ld-start">Start the live drum</button>
           <p class="small ld-note-status" role="status"></p>
         </div>
@@ -219,6 +277,12 @@ class LiveDrumSection {
       turn it.</p>
     <div class="ld-strokebar">
       <div class="field ld-speed"></div>
+      <label class="field ld-scale-choice" hidden>Playback full scale
+        <select aria-label="Assembly playback scale">
+          <option value="500">500 Pa · headroom</option>
+          <option value="50">50 Pa · original, clips</option>
+        </select>
+      </label>
       <button type="button" class="btn sm ld-strike-btn" disabled>Strike</button>
     </div>
     <p class="small muted ld-caption">The head is the engine's actual finite-element mesh, coloured by signed
@@ -272,6 +336,8 @@ class LiveDrumSection {
         <button type="button" class="btn sm ld-reset" hidden>Reset the voice</button></div>
     </section>
 
+    <section class="panel ld-assembly-inputs" aria-label="Assembly inputs" hidden></section>
+
     <section class="panel" aria-labelledby="${id}-model">
       <div class="panel-head"><h3 id="${id}-model">Model and clock</h3></div>
       <div class="stack ld-model">
@@ -279,9 +345,10 @@ class LiveDrumSection {
           <div class="seg live ld-presets" role="group" aria-label="Head model"></div></div>
         <div class="field"><span class="label"><span>Mechanical rate</span><output class="ld-rate-now"></output></span>
           <div class="seg live ld-rates" role="group" aria-label="Mechanical rate"></div>
-          <div class="ld-rate-row"><button type="button" class="btn sm ghost ld-calibrate" disabled>Auto-calibrate</button>
-            <span class="small muted ld-rate-note">Auto picks the highest rate that runs at least 1.6× faster than
-              real time on this device during a 20 Hz roll.</span></div></div>
+          <div class="ld-rate-row"><button type="button" class="btn sm ghost ld-time" disabled>Measure again</button>
+            <span class="small muted ld-rate-note">Each number is how much faster than real time this device ran that
+              rate during a 20 Hz roll. Below about 1.6× the sound may drop out. The rate changes only when you
+              choose another.</span></div></div>
         <div class="field"><span class="label"><span>Microphone</span></span>
           <div class="seg live ld-monitor" role="group" aria-label="Microphone">
             <button type="button" data-monitor="batter" aria-pressed="true">Batter side<small>0.35 m above</small></button>
@@ -293,18 +360,23 @@ class LiveDrumSection {
 
     <section class="panel" aria-labelledby="${id}-atmosphere">
       <div class="panel-head"><h3 id="${id}-atmosphere">Atmosphere</h3></div>
-      <div class="ld-fields ld-atmosphere">
+      <div class="ld-fields ld-atmosphere ld-gas-material" hidden>
         <div class="field"><label for="${id}-gas-temperature">Temperature · °C</label><input id="${id}-gas-temperature" data-gas="temperature" type="number" value="20" step="1"></div>
         <div class="field"><label for="${id}-gas-pressure">Pressure · kPa</label><input id="${id}-gas-pressure" data-gas="pressure" type="number" value="101.325" min="10" max="200" step="1"></div>
         <div class="field"><label for="${id}-gas-humidity">Relative humidity in air · %</label><input id="${id}-gas-humidity" data-gas="humidity" type="number" value="0" min="0" max="100" step="5"></div>
         <div class="field"><label for="${id}-gas-composition">Gas composition</label><input id="${id}-gas-composition" data-gas="composition" type="text" value="air" spellcheck="false"></div>
         <div class="field"><label for="${id}-gas-basis">Mixture fraction basis</label><select id="${id}-gas-basis" data-gas="basis"><option value="mole">Mole fractions</option><option value="mass">Mass fractions</option></select></div>
       </div>
-      <p class="small muted">Use <code>air</code> with relative humidity, or a mixture such as <code>N2 0.7 O2 0.2 CO2 0.1</code>.
+      <div class="ld-fields ld-atmosphere ld-gas-coefficients" hidden>
+        <div class="field"><label for="${id}-gas-density">Gas density · kg/m³</label><input id="${id}-gas-density" data-gas="density" type="number" min="0" step="any" required></div>
+        <div class="field"><label for="${id}-gas-speed">Speed of sound · m/s</label><input id="${id}-gas-speed" data-gas="speed" type="number" min="0" step="any" required></div>
+      </div>
+      <p class="small muted ld-gas-material" hidden>Use <code>air</code> with relative humidity, or a mixture such as <code>N2 0.7 O2 0.2 CO2 0.1</code>.
         Supported components are N2, O2, Ar, CO2 and H2O; fractions must sum to one. Mixtures are admitted from 0 to 50 °C and 10 to 200 kPa.
         This one atmosphere changes the cavity spring and microphone propagation together.</p>
-      <button type="button" class="btn sm ld-gas-apply">Apply atmosphere</button>
-      <p class="small muted ld-gas-state" role="status">Changing the atmosphere restarts the drum at rest.</p>
+      <p class="small muted ld-gas-coefficients" hidden>This engine uses density and sound speed directly. Both affect the cavity spring. Sound speed also sets the travel time to the microphones.</p>
+      <button type="button" class="btn sm ld-gas-apply" disabled>Apply atmosphere</button>
+      <p class="small muted ld-gas-state" role="status">Start the drum to see its atmosphere settings.</p>
     </section>
 
     <section class="panel" aria-labelledby="${id}-modes">
@@ -335,12 +407,19 @@ class LiveDrumSection {
       const input = el('input');
       input.type = 'range';
       input.id = inputId;
+      // A cached worker may predate the configurable impactor. Wait for
+      // its own parameter record before accepting these fields.
+      if (spec.key === 'striker_density_kg_m3' || spec.key === 'tip_radius_m') {
+        input.disabled = true;
+        input.title = 'Available after the diaphragm solver reports its contact inputs';
+      }
       input.min = String(spec.log ? Math.log10(spec.min) : spec.min);
       input.max = String(spec.log ? Math.log10(spec.max) : spec.max);
       input.step = String(spec.step);
       field.append(label, input);
       this.sliders.set(spec.key, { spec, input, output });
       this.setSlider(spec.key, spec.initial);
+      if (input.disabled) output.value = 'After start';
       input.addEventListener('input', () => {
         const value = this.sliderValue(spec.key);
         this.paintSlider(spec.key);
@@ -361,6 +440,19 @@ class LiveDrumSection {
       gasInput('humidity').disabled = gasInput('composition').value.trim() !== 'air';
     });
     q<HTMLButtonElement>(this.root, '.ld-gas-apply').addEventListener('click', () => {
+      if (!this.info) return;
+      if (!this.info.atmosphere) {
+        const density = gasInput('density').valueAsNumber;
+        const speed = gasInput('speed').valueAsNumber;
+        if (!(density > 0 && speed > 0 && Number.isFinite(density) && Number.isFinite(speed))) {
+          setText(q(this.root, '.ld-gas-state'), 'Enter a positive density and speed of sound. The drum is unchanged.');
+          return;
+        }
+        this.pending.gas_density_kg_m3 = density;
+        this.pending.gas_sound_speed_m_s = speed;
+        this.scheduleRebuild();
+        return;
+      }
       const temperature = gasInput('temperature').valueAsNumber + 273.15;
       const pressure = gasInput('pressure').valueAsNumber * 1000;
       const composition = gasInput('composition').value.trim();
@@ -442,9 +534,9 @@ class LiveDrumSection {
     lists.append(
       column('In the live model', [
         'Both heads as finite-element films: bending and membrane prestress on the actual mesh.',
-        'Their eigenmodes inside the declared window, solved in the browser on every rebuild.',
+        'The browser solves both heads inside the declared frequency window and reuses those modes when only the impactor or air changes.',
         'The sealed air between the heads as one uniform-pressure spring coupling them.',
-        'A rigid stick with the tip mass of a 5A profile, launched at the speed you set, with Hertz contact.',
+        'A rigid stick with the effective tip mass of a 5A profile, launched at the speed you set, with Hertz contact.',
         'Exact zero-order-hold modal stepping with the contact force solved every mechanical step.',
         'Sound pressure from the time-domain Rayleigh integral over each moving head, at a fixed microphone.',
       ], 'in'),
@@ -472,7 +564,7 @@ class LiveDrumSection {
     body.append(
       el('h4', undefined, 'How much the mechanical rate matters'),
       deviation,
-      el('p', 'small muted', 'Relative RMS difference of the batter-side microphone pressure over 0.5 s after a 2 m/s stroke (reference model), measured against the same engine at 768 kHz, the offline reference rate. These measurements use the original reference atmosphere. The live engine now resolves its declared atmosphere through fs-material; changing it also changes the pressure trace.'),
+      el('p', 'small muted', 'Relative RMS difference of the batter-side microphone pressure over 0.5 s after a 2 m/s stroke, measured against the same engine at 768 kHz. These measurements use the original reference atmosphere. Changing the gas changes the pressure trace.'),
     );
 
     const chips = (title: string, cls: string, items: string[]): HTMLElement => {
@@ -487,7 +579,7 @@ class LiveDrumSection {
       chips('Published dimensions', 'pub', [
         '14 × 6.5 in nominal shell', 'films 0.254 / 0.0762 mm (10 / 3 mil)', '5A stick 406.4 mm × Ø 14.2 mm',
       ]),
-      chips('Estimated inputs', 'est', [
+      chips('Original reference estimates', 'est', [
         'clear radius 170.3 mm', 'tensions 3000 / 1500 N/m', 'film E 4 GPa, ν 0.38, 1390 kg/m³', 'damping ratio 0.001',
         'stick tip mass 7.24 g', 'Hertz tip 0.8 GPa, R 3 mm', 'air 1.2 kg/m³, 343 m/s', 'microphones 0.35 m',
       ]),
@@ -503,17 +595,29 @@ class LiveDrumSection {
   private wire(): void {
     q<HTMLButtonElement>(this.root, '.ld-start').addEventListener('click', () => void this.start());
     q<HTMLButtonElement>(this.root, '.ld-strike-btn').addEventListener('click', () => this.strike(this.aim[0], this.aim[1], 'keyboard'));
-    q<HTMLButtonElement>(this.root, '.ld-calibrate').addEventListener('click', () => {
+    q<HTMLButtonElement>(this.root, '.ld-time').addEventListener('click', () => {
       this.enqueue('Measuring this device…', async (client) => {
-        const result = await client.calibrate();
-        this.calibration = result;
+        this.timing = await client.bench();
         this.renderRates();
-        this.status(result.sustained
-          ? `Calibrated: ${result.chosen ? 48 * result.chosen : '?'} kHz runs ${this.factorOf(result.chosen)} real time here.`
-          : `No rate reached ${result.minFactor}× real time here; running the cheapest, ${result.chosen ? 48 * result.chosen : '?'} kHz. Expect dropouts.`);
+        this.status(`Measured: ${this.rateText()} runs ${this.factorOf(this.info?.substeps ?? null)} real time here.${this.advice()}`);
       });
     });
     q<HTMLButtonElement>(this.root, '.ld-reset').addEventListener('click', () => {
+      if (this.assemblyClient) {
+        const assembly = this.assemblyClient;
+        const inputs = q<HTMLElement>(this.root, '.ld-assembly-inputs');
+        inputs.inert = true;
+        void assembly.reset().then(() => {
+          if (this.assemblyClient !== assembly) return;
+          this.assemblyInputs?.resetToDefaults();
+          this.hideRefusal();
+          this.strokePeak = 0;
+          this.stat('peak', '–');
+          this.stage.rest();
+          this.status('The assembly was reset to t = 0 and its inputs returned to their declared defaults.');
+        }).catch((error: unknown) => this.refuse(error)).finally(() => { inputs.inert = false; });
+        return;
+      }
       this.enqueue('Resetting…', async (client) => {
         await client.reset();
         this.hideRefusal();
@@ -542,7 +646,8 @@ class LiveDrumSection {
         const monitor = (button.dataset.monitor as DrumMonitor | undefined) ?? 'batter';
         this.monitor = monitor;
         this.pressOnly('[data-monitor]', button);
-        if (this.client) void this.client.setMonitor(monitor).catch((error: unknown) => this.refuse(error));
+        if (this.assemblyClient) void this.assemblyClient.setMonitor(monitor).catch((error: unknown) => this.refuse(error));
+        else if (this.client) void this.client.setMonitor(monitor).catch((error: unknown) => this.refuse(error));
       });
     }
     for (const button of this.root.querySelectorAll<HTMLButtonElement>('[data-preset]')) {
@@ -555,11 +660,10 @@ class LiveDrumSection {
         }
         this.enqueue(`Rebuilding with the ${PRESET_TEXT[name].title.toLowerCase()} model, then measuring this device…`, async (client) => {
           const ready = await client.configure({ ...DRUM_PRESETS[name] });
-          const result = await client.calibrate();
-          this.calibration = result;
+          this.timing = await client.bench();
           this.renderRates();
           const modes = ready.info.heads[0].modes + ready.info.heads[1].modes;
-          this.status(`Rebuilt in ${ready.buildMs.toFixed(0)} ms (eigen-solve re-ran): ${modes} modes, calibrated to ${result.chosen ? 48 * result.chosen : '?'} kHz.`);
+          this.status(`Rebuilt in ${ready.buildMs.toFixed(0)} ms (eigen-solve re-ran): ${modes} modes at ${this.rateText()}.${this.advice()}`);
         });
       });
     }
@@ -568,16 +672,14 @@ class LiveDrumSection {
         const substeps = Number(button.dataset.substeps) as 1 | 2 | 4 | 8 | 16;
         this.enqueue('Changing the mechanical rate…', async (client) => {
           const ready = await client.setSubsteps(substeps);
-          const factor = this.measuredFactor(substeps);
-          const slow = factor !== null && factor < 1;
-          this.status(`Now ${this.rateText()} (rebuilt in ${ready.buildMs.toFixed(0)} ms, eigen-solve reused).${slow ? ' This rate measured slower than real time here: expect dropouts.' : ''}`);
+          this.status(`Now ${this.rateText()} (rebuilt in ${ready.buildMs.toFixed(0)} ms, eigen-solve reused).${this.advice()}`);
         });
       });
     }
 
     // Keyboard on the stage.
     this.stageEl.addEventListener('keydown', (event) => {
-      if (!this.client) return;
+      if (!this.client && !this.assemblyClient) return;
       const step = event.shiftKey ? 0.0025 : 0.01;
       let moved = false;
       if (event.key === ' ' || event.key === 'Enter') {
@@ -585,6 +687,7 @@ class LiveDrumSection {
         this.strike(this.aim[0], this.aim[1], 'keyboard');
         return;
       }
+      if (this.assemblyClient) return;
       if (event.key === 'ArrowLeft') { this.aim[0] -= step; moved = true; }
       if (event.key === 'ArrowRight') { this.aim[0] += step; moved = true; }
       if (event.key === 'ArrowUp') { this.aim[1] += step; moved = true; }
@@ -605,7 +708,13 @@ class LiveDrumSection {
     });
 
     // Audio interruptions and page lifecycle.
-    const context = (): AudioContext | null => (this.client ? getContext() : null);
+    q<HTMLSelectElement>(this.root, '.ld-scale-choice select').addEventListener('change', () => this.setAssemblyScale());
+    registerPlayer(this.releasePlayback);
+    const panel = this.root.closest('details');
+    panel?.addEventListener('toggle', () => {
+      if (!panel.open) this.stop('The panel was closed. Start again to play.');
+    });
+    const context = (): AudioContext | null => (this.client || this.assemblyClient ? getContext() : null);
     document.addEventListener('visibilitychange', () => {
       const ctx = context();
       if (!document.hidden && ctx && ctx.state !== 'running') void resumeContext().catch(() => this.showResume());
@@ -618,62 +727,134 @@ class LiveDrumSection {
   }
 
   // ------------------------------------------------------------ engine
+  private readonly releasePlayback = (): void => this.stop('Another player started. Start again to play.');
+
+  private setAssemblyScale(): void {
+    if (!this.assemblyClient || !this.assemblyPlayback) return;
+    // The worker's physical trace and normalization stay identical. Both
+    // channels share the same fixed conversion to sound-card full scale.
+    const fullScale = Number(q<HTMLSelectElement>(this.root, '.ld-scale-choice select').value);
+    this.assemblyPlayback.gain.value = this.assemblyClient.ready.fullScalePa / fullScale;
+  }
+
   private async start(): Promise<void> {
-    if (this.client || this.starting) return;
+    if (this.client || this.assemblyClient || this.starting) return;
+    claimPlayback(this.releasePlayback);
+    const session = ++this.session;
     this.starting = true;
+    const useAssembly = resolveDrumEngineMode() === 'assembly';
     const button = q<HTMLButtonElement>(this.root, '.ld-start');
     const note = q<HTMLElement>(this.root, '.ld-note-status');
     button.disabled = true;
     button.textContent = 'Starting…';
-    note.textContent = 'Loading the engine, meshing and eigen-solving both heads, measuring this device…';
+    note.textContent = useAssembly
+      ? 'Loading the generic fs-runtime-wasm binding and drum_strike.fsim assembly…'
+      : 'Loading the engine, meshing and eigen-solving both heads, measuring this device…';
     // Resume inside the gesture, before anything awaits.
     const resumed = resumeContext();
     try {
       const context = await resumed;
+      if (session !== this.session) return;
+      if (useAssembly) {
+        const playback = context.createGain();
+        const assembly = await AssemblyDrumClient.create(context, {
+          destination: playback,
+          monitor: this.monitor,
+          snapshotHz: 60,
+          autoStrike: false,
+        });
+        if (session !== this.session) { assembly.dispose(); return; }
+        this.assemblyClient = assembly;
+        this.assemblyPlayback = playback;
+        this.setAssemblyScale();
+        playback.connect(context.destination);
+        assembly.onSnapshot((snapshot) => this.onAssemblySnapshot(snapshot));
+        assembly.onStats((stats) => this.onAssemblyStats(stats));
+        assembly.onError((error) => this.refuse(error, true));
+        context.addEventListener('statechange', this.onContextState);
+        this.stat('rate', `${assembly.ready.sampleRateHz / 1000}`, 'generic fs-runtime-wasm kernel clock', 'kHz');
+        this.stat('fma', `${assembly.ready.precision}`, 'generic fs-runtime-wasm binding (zero engine crate)');
+        this.stat('rebuild', assembly.ready.buildMs.toFixed(0), 'assembly lower & plan time', 'ms');
+        this.stat('modes', `${assembly.ready.descriptor.probes.length} probes`);
+        this.stageEl.classList.remove('pan-y');
+        q<HTMLElement>(this.root, '.ld-note').hidden = true;
+        for (const b of this.root.querySelectorAll<HTMLButtonElement>('.ld-strike-btn')) b.disabled = false;
+        this.setLegacyControlsDisabled(true);
+        const inputs = q<HTMLElement>(this.root, '.ld-assembly-inputs');
+        this.assemblyInputs = mountAssemblyInputs(inputs, assembly);
+        inputs.hidden = false;
+        this.buildAssemblyHonesty(assembly);
+        this.stage.setStarted(true);
+        this.stage.setAim(this.aim[0], this.aim[1], false);
+        this.stageEl.focus({ preventScroll: true });
+        this.status(`Loaded drum_strike.fsim in ${assembly.ready.buildMs.toFixed(0)} ms (${assembly.ready.precision}, ${assembly.ready.descriptor.probes.length} probes). The assembly fixes the impact speed and position.`);
+        this.announce('Generic assembly drum ready. Press the head, or Space, to strike.', true);
+        return;
+      }
       const client = await LiveDrumClient.create(context, {
-        params: { ...this.pending },
-        autoCalibrate: true,
+        params: { ...DRUM_PRESETS.reference, ...this.info?.params, ...this.pending },
         snapshotHz: 60,
         monitor: this.monitor,
         syncSnapshotsToAudio: true,
       });
+      if (session !== this.session) { client.dispose(); return; }
       this.pending = {};
       this.client = client;
-      this.calibration = client.ready.calibration ?? null;
+      this.timing = client.ready.timing ?? null;
       client.onReady((ready) => this.applyReady(ready));
       client.onSnapshot((snapshot) => this.onSnapshot(snapshot));
       client.onStats((stats) => this.onStats(stats));
-      client.onCalibration((result) => {
-        this.calibration = result;
-        this.renderRates();
-      });
       client.onError((error) => this.refuse(error, true));
       context.addEventListener('statechange', this.onContextState);
       this.applyReady(client.ready);
       this.buildHonesty(client.ready.info);
       this.stageEl.classList.remove('pan-y');
       q<HTMLElement>(this.root, '.ld-note').hidden = true;
-      for (const b of this.root.querySelectorAll<HTMLButtonElement>('.ld-strike-btn, .ld-calibrate, [data-substeps]')) b.disabled = false;
+      for (const b of this.root.querySelectorAll<HTMLButtonElement>('.ld-strike-btn, .ld-time, [data-substeps]')) b.disabled = false;
       this.stage.setStarted(true);
       this.stage.setAim(this.aim[0], this.aim[1], false);
       this.stageEl.focus({ preventScroll: true });
-      this.status(`Built in ${client.ready.buildMs.toFixed(0)} ms: both heads meshed and eigen-solved; running at ${this.rateText()}.`);
+      this.status(`Built in ${client.ready.buildMs.toFixed(0)} ms: both heads meshed and eigen-solved; running at ${this.rateText()}.${this.advice()}`);
       this.announce(`Live drum ready at ${this.rateText()}. Press the head, or Space, to strike.`, true);
     } catch (error) {
+      if (session !== this.session) return;
       const refusal = error instanceof LiveRefusal ? error : null;
       note.textContent = refusal ? `Refused (${refusal.code}): ${refusal.message}` : `Could not start: ${String((error as Error)?.message ?? error)}`;
       button.disabled = false;
       button.textContent = 'Try again';
     } finally {
-      this.starting = false;
+      if (session === this.session) this.starting = false;
     }
   }
 
   private stop(message: string): void {
-    if (!this.client) return;
-    getContext().removeEventListener('statechange', this.onContextState);
-    this.client.dispose();
-    this.client = null;
+    if (!this.client && !this.assemblyClient && !this.starting) return;
+    ++this.session;
+    this.starting = false;
+    window.clearTimeout(this.debounce);
+    this.hideResume();
+    if (this.client || this.assemblyClient) getContext().removeEventListener('statechange', this.onContextState);
+    if (this.client) {
+      this.client.dispose();
+      this.client = null;
+    }
+    if (this.assemblyClient) {
+      this.assemblyInputs?.dispose();
+      this.assemblyInputs = null;
+      const inputs = q<HTMLElement>(this.root, '.ld-assembly-inputs');
+      inputs.hidden = true;
+      inputs.inert = false;
+      this.assemblyClient.dispose();
+      this.assemblyClient = null;
+      this.assemblyPlayback?.disconnect();
+      this.assemblyPlayback = null;
+      if (resolveDrumEngineMode() === 'assembly') {
+        this.applyAssemblyModeChrome();
+      } else {
+        this.setLegacyControlsDisabled(false);
+        this.buildHonesty(null);
+      }
+    }
     this.stage.setStarted(false);
     this.stage.rest();
     this.stageEl.classList.add('pan-y');
@@ -683,17 +864,17 @@ class LiveDrumSection {
     button.disabled = false;
     button.textContent = 'Start the live drum';
     q<HTMLElement>(this.root, '.ld-note-status').textContent = message;
-    for (const b of this.root.querySelectorAll<HTMLButtonElement>('.ld-strike-btn, .ld-calibrate, [data-substeps]')) b.disabled = true;
+    for (const b of this.root.querySelectorAll<HTMLButtonElement>('.ld-strike-btn, .ld-time, [data-substeps]')) b.disabled = true;
   }
 
   private readonly onContextState = (): void => {
-    if (!this.client) return;
+    if (!this.client && !this.assemblyClient) return;
     if (getContext().state === 'running') this.hideResume();
     else this.showResume();
   };
 
   private showResume(): void {
-    if (!this.client || this.root.querySelector('.ld-resume')) return;
+    if ((!this.client && !this.assemblyClient) || this.root.querySelector('.ld-resume')) return;
     const overlay = el('div', 'stage-note ld-resume');
     const body = el('div', 'ld-note-body');
     const button = el('button', 'btn live', 'Resume audio');
@@ -709,20 +890,44 @@ class LiveDrumSection {
   }
 
   private enqueue(message: string, task: (client: LiveDrumClient) => Promise<void>): void {
+    const client = this.client;
+    if (!client) return;
     this.queue = this.queue.then(async () => {
-      const client = this.client;
-      if (!client) return;
+      if (client !== this.client) return;
       this.status(message);
       this.hideRefusal();
       try {
         await task(client);
       } catch (error) {
-        this.refuse(error);
+        if (client === this.client) this.refuse(error);
       }
     });
   }
 
+  private setLegacyControlsDisabled(disabled: boolean): void {
+    for (const slider of this.sliders.values()) {
+      slider.input.disabled = disabled;
+    }
+    for (const elNode of this.root.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>(
+      '[data-preset], [data-gas], .ld-gas-apply, .ld-time, [data-substeps]',
+    )) {
+      elNode.disabled = disabled;
+    }
+    if (!disabled) {
+      const comp = this.root.querySelector<HTMLInputElement>('[data-gas="composition"]');
+      const hum = this.root.querySelector<HTMLInputElement>('[data-gas="humidity"]');
+      if (comp && hum) hum.disabled = comp.value.trim() !== 'air';
+      for (const b of this.root.querySelectorAll<HTMLButtonElement>('.ld-time, [data-substeps]')) {
+        b.disabled = !this.client;
+      }
+    }
+  }
+
   private scheduleRebuild(): void {
+    if (this.assemblyClient) {
+      this.status('Geometry, preset and atmosphere controls apply to fs-diaphragm-live. The assembly view runs the declared drum_strike.fsim setup.');
+      return;
+    }
     if (!this.client) {
       this.status('These values will be used when the drum starts.');
       return;
@@ -751,11 +956,25 @@ class LiveDrumSection {
     this.stage.setAim(this.aim[0], this.aim[1], this.aimVisible);
     // Controls show the instrument that actually exists.
     for (const spec of DRUM_SLIDERS) {
-      if (!(spec.key in this.pending)) this.setSlider(spec.key, paramValue(params, spec.key));
+      const slider = this.sliders.get(spec.key);
+      if (!slider) continue;
+      const value = paramValue(params, spec.key);
+      const { input, output } = slider;
+      input.disabled = !Number.isFinite(value);
+      input.title = input.disabled ? 'This solver version does not expose this input' : '';
+      if (input.disabled) output.value = 'Unavailable';
+      if (!input.disabled && !(spec.key in this.pending)) this.setSlider(spec.key, value);
     }
-    if (info.atmosphere) {
+    const material = !!info.atmosphere && typeof params.gas === 'string';
+    const coefficients = !info.atmosphere && Number.isFinite(params.gas_density_kg_m3)
+      && Number.isFinite(params.gas_sound_speed_m_s);
+    for (const part of this.root.querySelectorAll<HTMLElement>('.ld-gas-material')) part.hidden = !material;
+    for (const part of this.root.querySelectorAll<HTMLElement>('.ld-gas-coefficients')) part.hidden = !coefficients;
+    q<HTMLButtonElement>(this.root, '.ld-gas-apply').disabled = !material && !coefficients;
+    const bulk = (info.cavity.bulk_modulus_pa / 1000).toFixed(2);
+    if (info.atmosphere && typeof params.gas === 'string') {
       const gas = info.atmosphere;
-      setText(q(this.root, '.ld-gas-state'), `${gas.density_kg_m3.toFixed(4)} kg/m³ · ${gas.sound_speed_m_s.toFixed(2)} m/s · cavity bulk modulus ${(info.cavity.bulk_modulus_pa / 1000).toFixed(2)} kPa`);
+      setText(q(this.root, '.ld-gas-state'), `${gas.density_kg_m3.toFixed(4)} kg/m³ · ${gas.sound_speed_m_s.toFixed(2)} m/s · cavity bulk modulus ${bulk} kPa`);
       if (!this.pending.gas) {
         const input = (key: string): HTMLInputElement => q(this.root, `[data-gas="${key}"]`);
         const fields = params.gas.split(/\s+/);
@@ -767,6 +986,14 @@ class LiveDrumSection {
         input('composition').value = mixture ? fields.slice(5).join(' ') : 'air';
         q<HTMLSelectElement>(this.root, '[data-gas="basis"]').value = mixture ? fields[3] ?? 'mole' : 'mole';
       }
+    } else if (coefficients) {
+      if (this.pending.gas_density_kg_m3 === undefined) {
+        q<HTMLInputElement>(this.root, '[data-gas="density"]').value = String(params.gas_density_kg_m3);
+        q<HTMLInputElement>(this.root, '[data-gas="speed"]').value = String(params.gas_sound_speed_m_s);
+      }
+      setText(q(this.root, '.ld-gas-state'), `Cavity bulk modulus ${bulk} kPa`);
+    } else {
+      setText(q(this.root, '.ld-gas-state'), 'This engine has no adjustable atmosphere.');
     }
     const preset = presetOf(params);
     for (const button of this.root.querySelectorAll<HTMLElement>('[data-preset]')) {
@@ -847,13 +1074,18 @@ class LiveDrumSection {
     setText(q(this.root, '.ld-rate-now'), info ? this.rateText() : '');
   }
 
-  private measuredFactor(substeps: number | null): number | null {
-    const result = this.calibration?.results.find((r) => r.substeps === substeps);
-    return result?.measured && result.realtimeFactor !== undefined ? result.realtimeFactor : null;
+  /** What a visitor whose computer is too slow for the running rate can do about it; empty when it holds. */
+  private advice(): string {
+    const running = this.info?.substeps;
+    if (!this.timing || running === undefined) return '';
+    const { holds, minFactor } = this.timing;
+    if (holds !== null && holds >= running) return '';
+    return ` This computer runs that rate at ${this.factorOf(running)}, under the ${minFactor}× that is safe, so the sound may drop out. ${
+      holds === null ? 'None of the rates is safe here.' : `It holds ${48 * holds} kHz: choose that rate if you hear gaps.`}`;
   }
 
   private factorOf(substeps: number | null): string {
-    const result = this.calibration?.results.find((r) => r.substeps === substeps);
+    const result = this.timing?.results.find((r) => r.substeps === substeps);
     if (!result) return '–';
     if (result.measured && result.realtimeFactor !== undefined) return `${result.realtimeFactor.toFixed(1)}×`;
     if (result.predictedRealtimeFactor !== undefined) return `<${Math.max(0.1, result.predictedRealtimeFactor * 1.5).toFixed(1)}×`;
@@ -866,6 +1098,18 @@ class LiveDrumSection {
 
   // ----------------------------------------------------------- playing
   private strike(x: number, y: number, source: 'pointer' | 'keyboard'): void {
+    if (this.assemblyClient) {
+      this.strokePeak = 0;
+      this.stat('peak', '–');
+      const assembly = this.assemblyClient;
+      assembly.strike().then(() => {
+        if (this.assemblyClient === assembly) this.hideRefusal();
+      }).catch((error: unknown) => {
+        if (this.assemblyClient === assembly) this.refuse(error);
+      });
+      if (source === 'keyboard') this.announce('Triggered drum_strike.fsim via generic fs-runtime-wasm.');
+      return;
+    }
     if (!this.client) return;
     this.aim = [x, y];
     this.clampAim();
@@ -946,6 +1190,43 @@ class LiveDrumSection {
     if (stats.mechanicalRateHz) this.stat('rate', `${stats.mechanicalRateHz / 1000}`, undefined, 'kHz');
   }
 
+  private onAssemblySnapshot(s: AssemblyDrumSnapshot): void {
+    const mic = this.monitor === 'resonant' ? s.peakPa[1] : this.monitor === 'split' ? Math.max(s.peakPa[0], s.peakPa[1]) : s.peakPa[0];
+    if (mic > this.strokePeak) this.strokePeak = mic;
+    const now = performance.now();
+    if (now - this.lastDomUpdate < 50) return;
+    this.lastDomUpdate = now;
+    const totals = s.ledger?.totals;
+    if (totals) {
+      const residual = Number(totals.energy_residual_j ?? 0);
+      const storedChange = Number(totals.stored_change_j ?? 0);
+      const dissipated = Number(totals.dissipated_j ?? 0);
+      const boundaryIn = Number(totals.boundary_energy_in_j ?? 0);
+      const scale = Math.max(Math.abs(boundaryIn), Math.abs(storedChange) + Math.abs(dissipated));
+      const pct = (value: number): string => (scale > 0 ? `${Math.max(0, Math.min(100, (Math.abs(value) / scale) * 100)).toFixed(2)}%` : '0%');
+      const bar = this.root.querySelectorAll<HTMLElement>('.ld-ledger .ledger-bar i');
+      bar[0]?.style.setProperty('flex-basis', pct(storedChange));
+      bar[1]?.style.setProperty('flex-basis', pct(dissipated));
+      bar[2]?.style.setProperty('flex-basis', '0%');
+      setText(q(this.root, '[data-k="supplied"]'), joules(boundaryIn));
+      setText(q(this.root, '[data-k="stored"]'), joules(storedChange));
+      setText(q(this.root, '[data-k="dissipated"]'), joules(dissipated));
+      setText(q(this.root, '[data-k="recovered"]'), joules(0));
+      setText(q(this.root, '[data-k="residual"]'), `${residual.toExponential(2)} J`);
+      const colorTag = typeof s.ledger.overall_color === 'string'
+        ? s.ledger.overall_color
+        : s.ledger.overall_color?.color ?? 'unknown';
+      setText(q(this.root, '[data-k="relative"]'), `fs-runtime window ledger (${colorTag})`);
+    }
+    if (this.strokePeak > 0) this.stat('peak', `${this.strokePeak.toFixed(this.strokePeak < 10 ? 1 : 0)}`, undefined, 'Pa');
+  }
+
+  private onAssemblyStats(stats: AssemblyDrumStats): void {
+    this.stat('rtf', stats.realtimeFactor ? `${stats.realtimeFactor.toFixed(1)}×` : '–');
+    this.stat('latency', `${stats.latencyEstimateMs.toFixed(0)}`, 'queue + device output', 'ms');
+    this.stat('underruns', String(stats.underruns), stats.targetRaises > 0 ? `queue raised to ${stats.targetMs.toFixed(0)} ms after dropouts` : undefined);
+  }
+
   private stat(key: string, value: string, title?: string, unit?: string): void {
     const node = this.root.querySelector<HTMLElement>(`[data-s="${key}"]`);
     if (!node) return;
@@ -977,7 +1258,10 @@ class LiveDrumSection {
     if (this.client) {
       this.pending = {};
       const params = this.client.info.params;
-      for (const spec of DRUM_SLIDERS) this.setSlider(spec.key, paramValue(params, spec.key));
+      for (const spec of DRUM_SLIDERS) {
+        const value = paramValue(params, spec.key);
+        if (Number.isFinite(value)) this.setSlider(spec.key, value);
+      }
       const preset = presetOf(params);
       for (const button of this.root.querySelectorAll<HTMLElement>('[data-preset]')) button.setAttribute('aria-pressed', String(button.dataset.preset === preset));
     }
@@ -1028,6 +1312,6 @@ class LiveDrumSection {
  */
 export function mountLiveDrum(root: HTMLElement): void {
   if (root.dataset.liveDrum === 'mounted') return;
-  root.dataset.liveDrum = 'mounted';
   new LiveDrumSection(root);
+  root.dataset.liveDrum = 'mounted';
 }

@@ -81,6 +81,19 @@ fs-exec, fs-evidence, fs-alloc, fs-obs.
   so only the receipt text of its one inward body changed).
 - `shapes` (PUBLIC fixture vocabulary): `cube`, `icosphere`,
   deterministic `corrupt` (dups/degens/flips/hole).
+- `shells::decompose_closed_shells(soup)` (bead `frankensim-a1etx`):
+  deterministically decomposes a polygon soup carrying multiple disjoint solids
+  or touching shells into independent, vertex-compacted, closed,
+  vertex-manifold (`HalfEdgeMesh::from_triangles`), outward-oriented `Soup`
+  bodies. Degenerate faces and same-orientation duplicates are removed while
+  opposite-winding shared walls between touching solids are preserved; shared
+  edges of even valence >= 4 are split by cyclic dihedral-angle pairing around
+  the edge axis (clustering coplanar back-to-back faces within 1e-4 rad with
+  `+` before `-` and requiring strict cyclic `(-, +)` alternation). Any open
+  boundary, odd-valence edge, unbalanced orientation, coplanar same-sign
+  overlap, crossing sector, pinch vertex, or non-positive shell volume fails
+  closed with `ShellDecompositionRefusal` naming the exact count and 3-D
+  endpoint positions (`NonManifoldEdgeDiagnostic`) of every edge at fault.
 - `dual_contour` / `dual_contour_clipped` / `DcOptions` /
   `bracket_certificate` — the SDF→mesh
   converter (plan §7.3 edge 2): uniform-grid dual contouring with
@@ -329,3 +342,186 @@ schema lint and wire validation remain fail-closed.
   does not provide a global Euclidean proximity upper bound. More specialized
   global theorems or fs-ivl triangle evaluation may tighten the same
   certificate surface later.
+
+
+## Deterministic Binned-SAH + Cache-Oblivious van Emde Boas BVH (`sah_bvh`)
+
+- Opt-in constructors `Bvh::build_sah_veb` and `Bvh::build_sah_veb_budgeted`
+  partition triangles with deterministic 4–32-bin Goldsmith–Salmon SAH splits
+  (strict `(axis, bin, tri_id)` tie-breaking), cluster leaf triangles by 30-bit
+  Morton code (`morton30_for_point`), and permute nodes into a recursive
+  half-height cache-oblivious van Emde Boas (vEB) layout over 64-byte nodes.
+- Legacy `Bvh::build` (median-split DFS layout) and its fingerprints remain
+  untouched.
+- `Bvh::raycast_hit` and `Bvh::raycast_with_stats` traverse front-to-back on a
+  fixed stack (`[u32; 64]`, zero heap allocation for depth <= 63) with
+  inclusive `t_enter <= best_t` culling so exact shared-edge/vertex hits
+  resolve identically (`min t`, then `min tri_index`) to brute-force scan.
+- Every build emits `SahCostCertificate` comparing achieved SAH cost against
+  the deterministic median-split baseline and engages a deterministic median
+  fallback when `n < 64` or SAH cost exceeds `0.98 * median_baseline_sah_cost`.
+- Explicit `SahBuildBudget::max_bytes` preflight refuses oversize builds with
+  `BvhBuildError::BudgetExceeded` prior to allocation; non-finite vertices
+  refuse with `BvhBuildError::NonFiniteGeometry`.
+
+
+## Certified Hierarchical Dipole Winding Enclosure (`certified_winding`)
+
+- `CertifiedWindingTree::classify_sign` encloses Van Oosterom–Strackee solid
+  angles in outward-rounded `fs_ivl::Interval` + `fs_ivl::angle::atan2_upper_half_plane`
+  (NIST DLMF 4.24.3, zero `atan2` ULP assumptions) and bounds admissible
+  far-field dipole clusters (`d_lo > beta * R`) with the exact mean-value
+  Jacobian remainder `(A_C / (4*pi)) * (2 * R / (d_lo - R)^3)`.
+- Expands the highest-error cluster first in a deterministic priority queue and
+  emits `SignVerdict::CertifiedInside` / `CertifiedOutside` strictly when
+  `[w_lo, w_hi]` excludes `0.5`, failing closed to `SignVerdict::Indeterminate`
+  on open holes, on-surface points, `Cx` cancellation, or budget exhaustion.
+
+
+## Exact-Volume Watertight Ray-Triangle Intersector & Quantized BVH Inflation (`exact_ray`)
+
+- Opt-in exact-volume Plücker intersector (`ray_triangle_exact_volume`,
+  `ray_triangle_exact_volume_classified`, `ray_triangle_exact_volume_strict_min`,
+  and `Bvh::raycast_exact*`) leaves legacy `ray_triangle_watertight` and
+  `Bvh::raycast` untouched.
+- `signed_volume_exact` / `signed_volume_exact_scaled` canonicalize `(x, y)` and
+  `(z, w)` via lexicographical `f64::total_cmp` prior to arithmetic, guaranteeing
+  bitwise antisymmetry (`V(a, b, o, z, w).to_bits() == (-V(b, a, o, z, w)).to_bits()`)
+  on both the fast non-FMA filter (`8 * f64::EPSILON * scale`) and the stack-only
+  (`[f64; 192]`, 0 heap bytes) Shewchuk non-overlapping expansion fallback using
+  `fs_math::eft::{two_sum, two_prod}` over all 6 triple-product groups.
+- Two-factor independent power-of-two row scaling (`{x, y, o}` and `{z, w}`)
+  composed with per-axis column scaling and exact equal-coordinate cancellation
+  keeps intermediates strictly normal across mismatched extreme scales
+  (`1e150` vs `1e-150`), anisotropic axes (`1e200` vs `1e-200`), and tiny
+  coordinates (`1e-120`); `t = (num_m / denom_m) * 2^(num_exp - denom_exp)`
+  preserves exact ray distances and sign bounds even when raw volumes or `t`
+  would overflow or underflow `f64`, with automatic high-accuracy expansion
+  refinement on heavy-cancellation hits.
+- Non-finite coordinates (`NaN`/`±Inf`) in origin, direction, or triangle vertices
+  are refused immediately (`None` for ray queries, `f64::NAN` for
+  `signed_volume_exact`).
+- **No-claim boundary for coplanar rays:** rays lying in the triangle plane
+  (`ab == 0 && bc == 0 && ca == 0`, including degenerate zero-area triangles) are
+  cleanly refused with `None` rather than dividing `0 / 0`.
+- `encapsulate_decoded_extrema` / `encapsulate_decoded_extrema_per_leaf` (and
+  `Bvh::encapsulate_decoded_extrema*`) widen every leaf AABB to contain its
+  monotone-decoded extrema and propagate widened bounds bottom-up via iterative
+  post-order traversal (valid for both DFS and van Emde Boas layouts).
+- `Bvh::raycast_exact*` pairs exact-volume triangle tests with 128-ULP conservative
+  slab bounds (Ize 2013, dominating the `<= 65`-ULP fast-path `t` envelope) and a
+  fixed `[(u32, f64); 64]` stack (zero heap allocations per query for depth
+  `<= 63`), resolving ties deterministically by minimum `t` then minimum
+  `tri_index`.
+
+
+## KD-Tree Pruned Anisotropic Voronoi Pre-Fracture (`voronoi_cut`)
+
+- Pure safe Rust (`#![deny(unsafe_code)]`, zero `HashMap`/`HashSet`, zero
+  platform `libm` transcendentals — strictly `fs_math::det::{sin_cos, pow, sqrt}`,
+  `fs_math::eft::{two_prod, two_sum}`, `fs_rand` Philox streams, and
+  `fs_ivl::{orient2d, orient3d}`).
+- `VoronoiSites::generate` and `build_voronoi_cell` support `Isotropic`,
+  `AnisotropicGrain` (default `axial_metric_scale = 0.14`),
+  `ThroughPaneRadial` (`metric[thin_axis] = 0.0`, golden-angle phyllotaxis
+  spiral with default `radial_exponent = 1.4`), and `ExplicitSites` (`2..=50_000`
+  sites) over a balanced median-split KD-tree with exact `4 * max_vertex_radius_sq`
+  best-first nearest-neighbor pruning.
+- Hierarchical padded-window subdivision reuses the KD-tree as a bottom-up BVH
+  over actual clipped cell AABBs and clips internal solids exceeding 128
+  triangles against `node.bounds ± 16 * eps` so temporary window caps never
+  survive into final shards.
+- **Volume conservation invariant:** `voronoi_cut` / `voronoi_cut_tagged`
+  verifies fail-closed `|sum(V_i) - V_source| <= 1e-10 * V_source` and emits a
+  `VoronoiCutReceipt` recording volume closure residual, exterior area closure,
+  piece/bond/vertex/triangle counts, shared-corner merges, and window clips.
+- **Exact face-provenance guarantee:** Every `TaggedMesh` triangle carries
+  `source_face: Option<u32>` (`Some(orig_tri_id)` preserved through all plane
+  clips for original exterior surface triangles; `None` strictly for newly
+  created interior cut cap triangles). Shared-area bond extraction sums only
+  interior cut triangles (`source_face.is_none()`) on recorded bisector planes
+  (`i < j`) with `area_m2 > eps * eps`, excluding exterior surface grazing.
+- **`Corners` non-collapse invariant:** Cross-cell vertex unification uses a
+  deterministic `BTreeMap<[i64; 3], Vec<CornerEntry>>` relative to
+  `source_aabb.min` (`bin = eps`, match tolerance `0.001 * bin`, `3 x 3 x 3`
+  neighborhood, safe at `1e9 m` coordinates), sharing exact `Point3` bits across
+  distinct pieces without ever collapsing two distinct vertices inside the same
+  piece or snapping vertices to a grid.
+- **Reusable half-space primitives:** `split_mesh_by_plane`, `clip_mesh_by_plane`,
+  and `subtract_convex_polyhedron` handle general non-convex and hollow closed
+  meshes via exact `fs_ivl::orient3d` coplanar face classification, multi-loop
+  boundary tracing, deterministic Eberly hole-to-outer-loop visibility bridging
+  (`fs_ivl::orient2d`), `triangulate_polygon` / exact ear clipping, and
+  conformal rim T-junction resolution.
+- **Budgets, cancellation, and refusals:** `VoronoiCutBudget` caps sites, output
+  vertices, output triangles, and output bytes; `Cx::checkpoint()` is polled per
+  site, cell, cutting plane, BVH node, and polygon ear loop. Open, non-manifold,
+  disconnected, non-finite, degenerate, non-positive-volume, duplicate-metric-site,
+  over-budget, and (under `DisconnectedPiecePolicy::Refuse`) disconnected-shard
+  inputs refuse structurally via `VoronoiCutError`.
+- **No-claim boundary:** Input validation certifies closed single-component
+  manifold connectivity and positive signed volume via `HalfEdgeMesh`, not
+  source self-intersection freedom (self-intersection certification belongs to
+  `fs-topo`). `voronoi_cut` produces geometric fracture partitions and exact
+  interface areas, not continuum fracture-mechanics failure predictions.
+
+
+## Propagated Oriented Thin-Axis Secondary Slabs & Dual-Winding Thin-Sheet BVH (`sah_bvh::BvhWithSlabs`, `dual_winding`)
+
+- Opt-in `BvhWithSlabs { bvh, slabs }` (`BvhWithSlabs::build_sah_veb`) attaches a
+  parallel `Vec<Option<OrientedSlab>>` side-table to a deterministic SAH+vEB
+  `Bvh`, leaving legacy `Bvh`, `Bvh::build`, `Bvh::build_sah_veb`, and 64-byte
+  `BvhFlatNode` layouts 100% untouched.
+- **Canonical axis & conservative slab padding guarantee:** `OrientedSlab::canonicalize_axis`
+  scales vectors before normalizing and chooses the first component within
+  `0.1%` of maximum magnitude to be strictly positive (preventing `1e-17`
+  near-zero sign flips while keeping `45°` diagonal axes deterministic). Leaf
+  slabs are emitted when `(high - low) < 0.25 * aabb_diag` with outward padding
+  `16 * f64::EPSILON * max(|min|, |max|, max_v(|v · axis|))` so every leaf
+  vertex satisfies `slab.low <= v · slab.axis <= slab.high`. Bottom-up
+  propagation merges collinear child slabs (`|a · b| >= 1 - 1e-12`, widening
+  conservatively for any non-zero angular drift) whenever
+  `merged_width < 0.5 * aabb_extent_along(parent_bounds, axis)`.
+- **Parallel-ray and segment safety:** `OrientedSlab::intersect_ray_interval`
+  handles `|d · axis| == 0` without division by zero and guards endpoint/origin
+  dot-product roundoff conservatively, ensuring bit-identical nearest hits to
+  brute-force triangle scan.
+- **Dual-winding edge-valence preservation invariant (`DualWindingMeshBvh`):**
+  Constructs two completely separate triangle soups and `BvhWithSlabs` trees —
+  `front` `(a, b, c)` and `back` `(a, c, b)` — preserving true manifold
+  internal-edge valence `<= 2` in each half (never valence 4). `EdgeValenceReport`
+  audits both halves deterministically via `BTreeMap`.
+- **Two-sided incident queries:** `raycast_segment_both_sides`,
+  `raycast_segment_both_sides_strict`, and `raycast_ray_both_sides` apply
+  front-face-only culling per side (`((b - a) × (c - a)) · dir < 0`, optionally
+  delegating to `exact_ray::ray_triangle_exact_volume*`) so every hit reports
+  the true struck `Side::Front | Side::Back` and an incident-facing outward unit
+  normal guaranteed `normal · delta <= 0`.
+- **Budgets, cancellation, and refusals:** Both `BvhWithSlabs::build_sah_veb`
+  and `DualWindingMeshBvh::new` poll `Cx::checkpoint()` at triangle/node
+  granularity and preflight `SahBuildBudget::max_bytes` prior to allocation.
+  Non-finite vertices, out-of-bounds indices, and zero-area degenerate triangles
+  (under `DegeneratePolicy::Refuse`) return structured `DualWindingError`
+  refusals without panicking.
+- **No-claim boundary:** `DualWindingMeshBvh` provides geometric two-sided
+  collision acceleration (`Estimate`-class thin-sheet contact/raycast geometry),
+  not closed-solid interior generalized-winding topology.
+
+## Replay-Complete Mesh-to-SDF Conversion Lineage (`frankensim-epic-foundations-huq.10.1`)
+
+- `convert::mesh_to_sdf` commits `Evidence.provenance` under
+  `convert/mesh-to-sdf/v2` to three ordered content digests:
+  1. `mesh_soup_content_digest` (chart name, support AABB, every vertex
+     coordinate in IEEE-754 bits, and every triangle index);
+  2. `mesh_to_sdf_policy_digest` (conversion schema/version, SI units/frame
+     `m/world-cartesian-v1`, `target_h`, `MeshQuality` diagnostic counts,
+     destination `TiledSdf` grid dimensions, realized steps, and achieved
+     error/authority grades); and
+  3. `TiledSdf::content_digest()` over the exact serialized destination grid
+     bytes (`fs-rep-sdf/tiled-sdf-artifact/v1`).
+- Two soups sharing a chart name (`"mesh"`) with different geometry or
+  different `target_h` can never collide on provenance; deterministic replay
+  reproduces identical `TiledSdf::canonical_bytes()` and identical provenance.
+- Winding-sign authority remains capped at `NumericalKind::Estimate` (or
+  `NoClaim`); hashing proves identity and replay completeness only, never
+  mesh topology or sign certification.

@@ -1,3 +1,77 @@
+## Rolling on compressible ground
+
+`compressible_ground` models independent vertical columns under a smooth or
+lugged drum. Probe forces with `load` at integration stages, call `commit` for
+each drum only on an accepted step, then call `finish_step` once. The caller
+owns cancellation between steps. The grid admits at most 2²⁰ columns.
+
+Only compression up to the solids limit changes the unloaded height.
+Additional intrusion gives a reversible reaction. The receipt separates
+irreversible compaction from sliding work at the accepted endpoint. It
+does not account for rate damping, stored energy or integration error.
+The projected area approximation limits steep contact slopes. Resolve
+lug footprints on the grid and keep the axle away from vertical.
+`tests/compressible_ground.rs` checks force, moment, unloading and work.
+There is no lateral soil flow or claim of field calibration.
+
+## Studio/RL telemetry, branching history, and real-time step pacemaker (`telemetry`)
+
+`telemetry` provides backend- and clock-agnostic `#![forbid(unsafe_code)]`, zero-FMA
+simulation diagnostics and playback primitives (MuJoCo Studio M7): `SolverStat`
+(per-iteration constraint telemetry), `WarningKind` / `WarningLedger` (7 canonical
+runtime warning counters with divergence detection), `TimerStage` / `TimerLedger`
+(11 pipeline stage timing buckets), `SimHistory<T>` (`O(1)` byte-budgeted ring buffer
+with negative-offset scrubbing and zero-copy `O(1)` timeline branching), `StepControl`
+(wall-clock-injected real-time pacemaker with speed scaling, frame CPU budget cap,
+resync, pause/single-step, and divergence auto-pause), and `inject_ou_control_noise`
+(deterministic SplitMix64 discrete Ornstein--Uhlenbeck control exploration noise with
+bound clamping). Verified by 3 tests in `crates/fs-mbd/src/telemetry.rs`.
+
+## Free roots in assembled articulated trees
+
+`component::articulated::ArticulatedJointSpec::Free` lowers a root through the
+existing `JointModel::free()` and `ArticulatedTreeComponent` RKMK4 owner. It
+introduces no additional integrator. The root body origin is its centroid and
+its zero transform is identity, so the declared initial world pose appears
+exactly once: seven position coordinates `[x, y, z, qw, qx, qy, qz]`. The six
+velocity coordinates are world linear velocity followed by body angular
+velocity; the latter is obtained by rotating the declared world angular
+velocity into the initial body frame. The helper's coordinates use a stationary
+identity base.
+
+Only roots may be free. Scalar limits, compliance, damping, stiffness, spring
+rest, armature and frictionloss parameters refuse on a free descriptor rather
+than mixing linear and angular units. Existing fixed and scalar child lowering
+is retained. `ArticulatedLinkSpec::{frictionloss, body_gravcomp}` forward dry
+bearing Coulomb friction bounds (`JointModel::with_frictionloss`, rejecting
+negative/non-finite values) and conservative passive gravity compensation
+(`Link::with_gravcomp`) through `build_tree_from_link_specs`.
+Optional body-wrench ports apply torque and force in each link's body frame
+about its link origin; a child link origin need not be its centroid.
+
+## Articulated Moreau--Jean stepper scope (`frankensim-lhv7v.3`)
+
+`moreau_jean::step_articulated_moreau_jean` integrates prescribed-base
+articulated trees on `R^n x SO(3)^k x SE(3)^m` (including `Ball` and `Free`
+joints via `integrate_pos_into`), reusing caller-owned `ArticulatedWorkspace`
+and `FrictionalContactWorkspace` across ABA, midpoint FK, Delassus probing,
+impulse application, and split-impulse passes. It rejects non-finite contact
+kinematics (`point_link_a`, `link_b` arm, `env_point_world`,
+`env_velocity_world`, `surface_velocity_tangent`), shares the passive-capped
+`PenetrationStabilization::Baumgarte` normal-velocity target helper with
+`step_rigid_moreau_jean`, and reports double-double `body_relative_work_j` and
+`surface_drive_work_j` on elliptic anisotropic contacts. It covers `condim` 1
+(`mu = 0.0`) and `condim` 3 (circular/elliptic tangential friction); coupled
+torsional and rolling friction cones (`condim` 4 and 6) live in the single
+canonical `articulated::discrete_metric::step_discrete_metric_primal_into`
+entry point rather than duplicating a second solver inside `moreau_jean`.
+
+The G0/G1 regression target `tests/articulated_tree_component.rs` includes
+rotated pose/twist reconstruction, invalid free descriptors, and a free carrier
+with a prismatic child compared against independent two-mass Newton equations,
+including body-frame loading, internal reaction, gravity and port work. This
+path does not supply contact, collision or closed-loop constraints implicitly.
+
 ## The native rigid body as a composition-kernel Component
 
 `component::RigidBody` wraps `RigidBodyIntegrator::step` behind
@@ -50,9 +124,15 @@ G0, in `crates/fs-system/tests/rigid_body_slice.rs` (run with
   over 4,000 steps, keeps the size of its body angular momentum, and the
   window ledger closes.
 
-No claim: no contact, constraint or collision; no analytic tangent of the port
-map (a kernel loop differences it); the split variants of the integrator are
-not wrapped; fs-mbd now depends on fs-ports for this module only.
+`component::RigidBody` also implements `PortTangent`: translation has exact
+slope `(dt / (2 m)) I_3`, and rotation differentiates the principal-frame
+implicit midpoint angular-momentum equation `L_mid - (dt / 2) (I^-1 L_mid x
+L_mid) = L_0 + (dt / 2) tau` with respect to held body torque (verified by
+`check_port_tangent` across principal-aligned, rotated-principal, single-axis
+and spherical inertia cases).
+
+No claim: no contact, constraint or collision; the split variants of the
+integrator are not wrapped; fs-mbd now depends on fs-ports for this module only.
 
 ## A damped rigid-body network as a composition-kernel Component
 
@@ -270,11 +350,14 @@ first-order feedback); a body torque is held in the body's frame, as for the
 viscous network; a network follows a damping
 law or a shift law, not both, and a shift is one factor per connector (the
 owner's kinetics take one per Kelvin form and one per branch); the owner
-solves bodies and branches as one dense system and
-refuses one that does not fit (at this writing, bodies plus branches above
-21), at the first step and not at construction; no analytic tangent;
-cancellation raised while the owner is inside a step is passed to it but not
-exercised by a test. Inherited from `RigidBody` and `ViscousNetwork` and not
+solves the bodies and the branches' stated axes as one dense system and
+refuses one that does not fit (at this writing, above 128 coordinates: six
+per body and one per nonzero factor row, so with every axis stated, bodies
+plus branches above 21), at the first step and not at construction; no analytic tangent;
+cancellation that a damping or shift law requests when the network asks it,
+after the network's entry poll, is refused by the owner's first poll
+(fs-system's `tests/relaxation_network_slice.rs`); one raised later, between
+the owner's own polls inside a step, is not exercised by a test. Inherited from `RigidBody` and `ViscousNetwork` and not
 checked here: the energy tolerance is sized by the kinetic terms, which a
 reviewer's emulation found too small for a very thin body (inertia ratio
 1e6) whose principal frame is rotated against the body frame.
@@ -2844,9 +2927,13 @@ a dynamic, contact, grasp-stability, or force-closure result.
   receipts plus algebraic impulse balance, floating-point linear-momentum
   change, and paired kinetic/work accounting. It does not infer that the two
   declared points coincide or constitute a physical contact.
-- `Wrench` carries a constant world-frame force and declared-body-frame torque
-  for one step. `Gravity` is a validated uniform world-frame acceleration with
-  a private field and `acceleration_world()` getter.
+- `Wrench` holds a world-frame force and a body-frame torque about the center of
+  mass for one step. `from_world_force_body_torque` accepts these frames
+  directly. `from_world_wrench` and `from_body_wrench` convert same-frame
+  inputs at a supplied body-to-world orientation without shifting the torque
+  reference point. `fs_ga::Wrench` expresses both components in the same frame.
+  `Gravity` is a validated uniform world-frame acceleration with a private field
+  and `acceleration_world()` getter.
 - `RigidBodyIntegrator::step` returns a `StepReceipt` with the before/after
   states and diagnostics. Translation uses the midpoint linear momentum under
   the constant total force. Body angular momentum solves implicit midpoint for
@@ -4231,6 +4318,25 @@ and intermediate restitution, moving-plane work, activation/penetration, and
 actual endpoint limits. Existing articulated impulse and multibody unit tests
 also cover the shared inverse-mass extraction. The broad contact and multibody
 beads remain open for their remaining dynamics and constraint deliverables.
+
+## Compliant point contact against a stationary body
+
+`articulated_contacts::compliant::CompliantPointContact` supplies a continuous
+unilateral Kelvin–Voigt force and a discrete free-body velocity increment.
+The latter uses a fixed contact arm in the principal body frame. For a unit
+direction `d`, the inverse point mass is
+`w = 1/m + (r × d) · I⁻¹(r × d)`. With penetration δ, outward speed v,
+timestep h, stiffness k and damping c, the normal impulse is
+`max(0, h (k δ - (c + h k) v) / (1 + h (c + h k) w))` for δ > 0.
+Open contacts carry no load.
+
+After the normal update, sliding impulse opposes the new slip and has
+magnitude `μ Jn s / (s + s_reg + μ Jn w_t)` for slip speed s and inverse
+mass w_t along slip. This split preserves the friction bound and cannot
+reverse that scalar slip. G0 checks the normal momentum balance and release.
+The update is deterministic in input order. It does not solve multiple
+simultaneous contacts or certify nonpenetration or energy balance for a
+composed timestep.
 
 ## Simultaneous articulated contact response
 
@@ -10490,6 +10596,22 @@ prevents large unobservable histories from contaminating a tiny history through
 independently rounded dense transition columns. Cross storage and loss vanish
 by the original constitutive equations, including under nonzero actuation.
 
+A factor row that is exactly zero (every entry +-0; a row of 1e-300 is
+stated) exerts nothing and observes nothing, so its amplitude obeys
+a' = -a/tau alone and never enters the dense system. It advances by the same
+cached decay coefficient, and its heat a0^2 (1 - exp(-2h/tau))/2 joins its
+connector's, an infinite rate included. The dense system holds six
+coordinates per body and one per stated row, and the planned bytes, terms and
+256-coordinate ceiling count those: 2 bodies with 13 x-only branches plan
+413362646 terms per half step, not 16327580316. With every row stated, the
+matrices and results are bit-identical to before. With zero rows they agree
+with the full dense evolution to rounding, not bit for bit: within 1e-12 of
+each quantity's largest value, against f64 goldens taken before the change
+(`tests/internal_viscous_network/relaxation/reduction.rs`, the fs-system
+relaxation slice and the fs-couple `rigid_damping_heat` relaxation tests).
+State words and identities are unchanged, so a checkpoint saved before
+resumes; its later steps may differ in the last bits.
+
 Accepted fixed-geometry receipts expose complete body and memory endpoints,
 per-link positive heat and signed drive work, memory storage change, native
 kinetic change and independent native impulse work. Both native work accounts
@@ -10767,3 +10889,197 @@ groups remain uncompiled and unexecuted under the workspace resource limits.
 The normal remains fixed and original transverse marker-collinearity admission
 is retained. This owner does not provide arbitrary finite attitudes, rolling,
 material-marker migration, detached trajectories or moving thermal faces.
+
+## Commercial kitchen multi-agent spatial-contact flow (KM6.4)
+
+`kitchen_flow` provides a deterministic, pure-safe-Rust multi-agent crew,
+rolling `20.5" x 26"` (`521 x 660 mm`) speed-rack, and dynamic appliance
+door-swing spatial-contact flow engine with zero hardcoded `yield_sec`
+formulas and zero aisle-width lookups.
+
+- **Collision & broad-phase contract:** Cooks are modeled as floor-plane
+  capsules (`r ~ 0.24 m`), rolling speed racks as exact `Obb2D` bodies obeying
+  non-holonomic caster turning radii (`R_min`) and pan-load rolling inertia,
+  and hinged/sliding doors (`OvenDoor`, `CombiDoor`, `WalkInDoor`,
+  `ReachInDoor`) as swept circular arcs (`angle(t) = theta_0 + s * u(t) *
+  theta_max`) with exact sagitta enclosure. Every simulation tick runs
+  `fs-contact::broad_phase::sweep_candidates` and audits exact narrow-phase
+  clearance (`max_penetration_mm < 1.0`, hard-refusing violations).
+- **Bidirectional `KM4.2` thermal coupling:** Door opening trajectories
+  `u(t) in [0, 1]` are held open whenever aisle/apron congestion obstructs the
+  physical `26"` sheet-pan extraction zone or door-closing swing arc, feeding
+  realized `u(t)` dwell directly into exact Gosney–Olama (`C_d = 0.663`)
+  doorway counterflow infiltration (`J` and `BTU`).
+- **Max-plus critical-path analytics & replay:** Realized station transit,
+  wait, yield, doorway conflict, and process intervals feed into exact
+  max-plus tropical critical-path analysis (`makespan_lo`/`makespan_hi`,
+  `p50`/`p95` dock-out ticks, slack, bottleneck, Karp cycle mean). Canonical
+  zero-`serde` RFC 8259 JSON emission produces `fldt.catering.sim_replay.v1`
+  with FIPS 180-4 SHA-256 (`r2_replay_sha256`) and Pass-P9 structured numeric
+  congestion-contour JSON (strictly zero raw SVG/HTML, zero video bytes, zero
+  PII, and Law V-L16 OEM denylist enforced).
+- **No-claim boundaries:** Upper-body reach/carry lumbar torque proxies are
+  explicitly tagged `Color::Estimated` (`PreOperationalDesignScreen/
+  NoClinicalOrOshaCertification`); no clinical injury or OSHA compliance claim
+  is made. Transcendentals route exclusively through `fs_math::det` with zero
+  `unsafe` and zero external runtime dependencies. Focused tests live in
+  `crates/fs-mbd/tests/kitchen_spatial_flow.rs` and
+  `crates/fs-cli/tests/kitchen_spatial_replay.rs`.
+
+## Articulated commercial kitchen staff IK, tool manipulation & zero-collision locomotion (KM10.6)
+
+`kitchen_human` extends `kitchen_flow` with dimension-exact `p05`/`p50`/`p95`
+anthropometric 29-bone articulated staff kinematics, coordinated two-handed
+culinary tool manipulation, bidirectional 1-to-1 physics signal coupling,
+continuous 3D multi-capsule zero-collision locomotion, and the backward-compatible
+byte-free `fldt.catering.sim_replay.v2` canonical wire codec:
+
+- **Anthropometric & Blender rig parity:** Bone names (`CANONICAL_BONE_NAMES`,
+  29 articulated bones), segment lengths, swept collision capsules, and NASA-STD-3000
+  / ISO 7250 joint ROM bounds (`JointRomLimits::CANONICAL`) match
+  `assets/kitchens/specs/anthropometrics.tsv` and
+  `assets/kitchens/staff/staff_rig_manifest.json` (`chef_rig_{p05,p50,p95}.glb`,
+  synthetic generic heads only, zero real faces/biometric PII).
+- **Whole-body IK, foot-lock gait, gaze & CoM balance:** Analytic + damped-least-squares
+  whole-body IK guarantees `0` joint-ROM violations, stance-foot floor locking
+  (`z_foot = 0.0 ± 0.001 m`, stance foot-skate `< 5 mm`), finite bounded joint
+  angular velocities (`<= 8.0 rad/s`), dynamic neck/head gaze tracking of the active
+  work target, and whole-body projected Center-of-Mass balance strictly inside the
+  bipedal support polygon during leans over griddles, fryers, and deep steam kettles.
+- **Two-handed culinary manipulation & safety margins:** Enforces `pinch_grip_R`
+  knife driving (`slice_xi`) with `claw_grip_L` offset `>= 25 mm` behind the blade
+  plane, left-hand skillet stabilization during right-hand stir (`stir_rpm`) / pour
+  (`pour_u`), automatic symmetric dual-hand hold for heavy loads (`> 5 kg` stockpots
+  & full hotel pans), dual-hand lock on `20.5" x 26"` speed-rack rear uprights with
+  non-holonomic caster steering, and mandatory `>= 120 mm` forearm clearance around
+  active deep-fryer oil vats and open flames (`LowerLiftFryBasket` `basket_z`,
+  `OpenCloseDoor` circular hinge arc `door_u`).
+- **Hard zero-collision & wire invariants:** Every tick runs `fs-contact` broad-phase
+  plus exact 3D multi-capsule, held-object OBB, dynamic door-arc, and rolling
+  speed-rack checks enforcing `max_penetration_mm < 1.0` across `36"`/`38"`/`48"`
+  aisles (`verify_external_trajectory_clearance` hard-refuses overlapping paths).
+  Canonical zero-`serde` `fldt.catering.sim_replay.v2` encodes quantized `i16`
+  smallest-three skeletal quaternions (`< 0.0005 rad` geodesic accuracy) and seals
+  the payload with a pure-Rust trailing BLAKE3 digest + FIPS 180-4 SHA-256 while
+  enforcing Law V-L16 OEM denylist, zero-PII, and zero-video-bytes gates.
+- **No-claim boundaries:** Lumbar (`L5/S1`) and shoulder ergonomic torque proxies
+  are strictly tagged `Color::Estimated` (`PreOperationalDesignScreen/
+  NoClinicalOrOshaCertification`); no clinical injury or OSHA compliance claim is
+  made. All transcendentals route strictly through `fs_math::det` with zero `unsafe`
+  and zero external runtime dependencies. Focused tests live in
+  `crates/fs-mbd/tests/kitchen_human_motion.rs` and
+  `tools/blender_kitchen/tests/test_staff_rig.py`.
+
+## Rotational mechanism Components: `CompliantGearMesh`, `BacklashMesh`, and `DryClutch` (`frankensim-rc-1109-root-3gc12.10.3`)
+
+`fs_mbd::component::mechanisms` (`src/component/mechanisms.rs`) moves rotational
+gear compliance, finite-gap backlash, and finite-capacity dry shaft clutch
+elements out of `fs-time::lie::gyrostat::rotors` into Layer `L3` `fs-mbd` as
+zero-allocation `fs_ports::Component` v1 elements:
+
+- **`CompliantGearMesh`** (`GearMeshState`, ports `shaft_a`, `shaft_b` `FlowIn`
+  `RotationalTorqueAngularVelocity` + `heat` `EffortIn`): reciprocal signed-ratio
+  elastic/viscous gear mesh (`Class::ExactLinear` when undamped, `Class::Smooth`
+  with linear-core `output_nonlinear_mask` on torque ports when damped), exact
+  stored strain energy and heat-port dissipation closure (`numerical_loss_j = 0.0`),
+  analytical `PortTangent` (`jvp`/`vjp`), literal `StateIdentityCharterV2`,
+  `observed_order = 1.999490`.
+- **`BacklashMesh`** (`BacklashMeshState`, `BacklashFlankSpec`): reciprocal
+  finite-gap asymmetric tooth compliance (`[-half_gap, +half_gap]` deadband)
+  with compression-only flank dashpots (elastic unloading, zero tooth attraction),
+  exact discrete-gradient energy closure even across deadband-to-flank impact
+  crossings, exact analytical `PortTangent`, literal `StateIdentityCharterV2`,
+  `observed_order = 2.002223`.
+- **`DryClutch`** (stateless `()`, ports `shaft_a`, `shaft_b` `FlowIn` +
+  `clamp_torque` `SignalIn` + `heat` `EffortIn`): reciprocal finite-capacity dry
+  shaft friction clutch using `fs_math::det::tanh(slip / slip_scale_rad_s)`,
+  exact angular-momentum conservation and universal slip-heat routing to `heat`,
+  exact analytical `PortTangent`, literal `StateIdentityCharterV2`,
+  `observed_order = 2.000357`.
+- Verified in `crates/fs-system/tests/mechanism_components.rs` (3/3 pass, 0 warm
+  allocs across all three components, registered in
+  `data/validation/component_oracles.json`).
+
+## Moreau--Jean Nonsmooth Contact Lane, Painleve Classification & Energy Partition (`frankensim-ext-contact-nonsmooth-lane-oh0i`, `e2.contact_nonsmooth`)
+
+- `fs_mbd::moreau_jean` pairs the `theta`-midpoint non-associated Signorini--Coulomb
+  stepper (`step_rigid_moreau_jean_cx`, `step_articulated_moreau_jean`), explicit
+  `PenetrationStabilization` (refusing deep penetration beyond `max_penetration_m`),
+  Newton-restitution pairwise energy-injection anomaly flags (PO-21), the classical
+  Painleve rigid-rod classifier (`classify_painleve_rod` distinguishing unique
+  liftoff/sliding, inconsistent nonexistence, and indeterminate nonuniqueness with
+  exact uniform-rod threshold `mu_c(atan(2)) = 4/3`), and explicit contact-dissipation
+  partitioning (`partition_contact_dissipation` routing only the declared heat share
+  to thermal).
+- Explicit NO-CLAIM (`MOREAU_JEAN_ADJOINT_NO_CLAIM`): the nonsmooth Moreau--Jean lane
+  begins without a classical adjoint (use the smooth IPC lane or generalized sensitivities).
+- Canonical E2 release gate: `crates/fs-mbd/tests/contact_nonsmooth_e2.rs` registered
+  via `tests/e2e/new_domains/contributions/oh0i/e2.toml`.
+
+## Rigid Multibody Core & Three Validated Integrator Lanes (`frankensim-ext-mbd-core-vqqt`, `e2.mbd_core`)
+
+- `fs_mbd::mbd_core` provides deterministic PGA motor double-cover canonicalization
+  (`canonicalize_pga_motor`, enforcing `M ~ -M` sign and reporting unit defect),
+  certified outward-rounded spatial inertia assembly (`assemble_certified_inertia_from_moments`,
+  composing neutral `fs_query::GeometricMoments` with uniform density enclosures without
+  geometry importing materials), the load-bearing distinction between residual-only
+  `ConstraintResidualReceipt` (`certifies_manifold_distance == false`) and outward-rounded
+  Krawczyk-certified `ConstraintStateEnclosure` (`certify_rod_manifold_enclosure`), canonical
+  `ProjectionReceipt` accounting (`project_point_plane_with_receipt`), Lane 2 Generalized-alpha
+  GGL Stabilized Index-2 holonomic DAE integration (`simulate_pendulum_generalized_alpha_ggl`
+  with exact AGM complete elliptic integral period oracle `exact_pendulum_period_s`), and
+  Lane 3 discrete Lagrange--d'Alembert nonholonomic integration
+  (`simulate_chaplygin_sleigh_lagrange_dalembert` with ideal zero-work receipts, friction-cone
+  feasibility, LEDGERED `IdealNoSlip -> SlipTransition` events, Frobenius positional-reduction
+  refusal, and explicit non-symplectic no-claim `NONHOLONOMIC_NO_SYMPLECTIC_CLAIM`).
+- Canonical E2 release gate: `crates/fs-mbd/tests/mbd_core_e2.rs` registered via
+  `tests/e2e/new_domains/contributions/vqqt/e2.toml`.
+
+## Rotordynamics: Campbell, Stability Thresholds & Floquet Multipliers (`frankensim-ext-mbd-rotordynamics-lfwd`, `e3.rotordynamics`)
+
+- `fs_mbd::rotordynamics` (`RotorBearingModel`, `synchronous_critical_speed_brackets`,
+  `stability_transition_brackets`, `harmonic_response`) and `fs_mbd::rotordynamics::periodic`
+  (`periodic_floquet`) provide full-mass SPD / skew-gyroscopic operating-point poles,
+  multiplicity-aware synchronous Campbell crossing isolation without brittle mode pairing,
+  cross-coupled bearing stability transition bisection, 5-term harmonic power closure, and
+  period-map Floquet monodromy multipliers with explicit non-certified-enclosure boundaries.
+- Canonical E3 release gate: `crates/fs-mbd/tests/rotordynamics_e3.rs` registered via
+  `tests/e2e/new_domains/contributions/lfwd/e3.toml`.
+
+
+## Virtual 6-DOF bond-graph equilibrium & combined-stress rupture (`assembly::bond_equilibrium`, `frankensim-physika-uplift-root-0vyf4.7`)
+
+- `fs_mbd::assembly::bond_equilibrium` (`#![deny(unsafe_code)]`, deterministic `BTreeMap`/`BinaryHeap` ordering, `fs_math::det::sqrt`) computes internal 6-DOF bond impulses `(F_e, M_e)` and combined-stress utilizations over intact rigid clusters with zero pre-fracture sag:
+  - $O(V + E)$ XOR-linked degree-1 leaf-peeling static condensation with canonical orientation signs (`sign = +1` on `bond.a`, `-1` on `bond.b`), eliminating matrix cancellation on trees and long slender cantilevers.
+  - Stiffness-centroid moment shifting (`p_ref_i = sum k_e p_anchor / sum k_e`) and cached minimum-degree $6\times 6$ block $LDL^T$ factorization (`CachedClusterEquilibrium`) with explicit zero-angular-row projection at coincident pins and `BondEquilibriumError::IllConditionedNetwork` refusals for disconnected or singular networks.
+  - Exact D'Alembert + Euler gyroscopic + centrifugal inertial relief on free clusters (canceling uniform free fall identically to zero, handling collinear singular group inertia via 3x3 spectral pseudoinverse) and optional Davis--Yin multi-bearing support redistribution via `fs_contact::support_balance`.
+  - Inertia-inferred rectangular bending tension offset by axial compression `max(0, 6 ||m_hat x n|| / h(u) - c)` combined with transverse shear and circular-section torsion `2 tau_twist^2 / r_{g,polar}^2` scaled by material-card `shear_to_tensile_ratio`.
+- **Zero-alloc warm path & budgets:** Caller-owned `BondEquilibriumWorkspace` allocates `0` bytes on warm substeps; `max_nodes`, `max_bonds`, and `max_fill_links` enforce bounded memory (`RULE 1.1`); `Cx::checkpoint()` is polled every 16 elimination steps.
+- **No-claim boundary (`NumericalKind::Estimate`):** Small-displacement brittle linear-elastic bond-graph equilibrium; does not model visible pre-fracture compliance/sag, plastic hinges, or cyclic fatigue.
+
+
+## Zero-sag clustered rigid-assembly brittle fracture Component v1 (`assembly::clustered_fracture`, `frankensim-physika-uplift-root-0vyf4.8`)
+
+- `fs_mbd::assembly::clustered_fracture::ClusteredFracture` (`#![forbid(unsafe_code)]`) implements the frozen `fs_ports::component::Component` v1 contract (`Class::NonSmooth`, literal `StateIdentityCharterV2`, `stored_energy_j`, `stored_mass_kg`, `encode_state`/`decode_state`, `identity_words`) composing `CachedClusterEquilibrium` (`.7`), Davis--Yin multi-bearing support redistribution (`.6`), `RigidAssembly`, and `AssemblyPartition`:
+  - **Zero pre-impact sag:** intact connected components integrate as single rigid bodies (or remain strictly static when anchored by any live ground bond), requiring zero internal constraint solver iterations while bonded.
+  - **Exact rigid velocity-field inheritance on rupture:** dirty clusters split via `AssemblyPartition::release` with zero fictitious separation work, inheriting $\mathbf{v}_{\text{child}} = \mathbf{v}_p + \boldsymbol{\omega}_p \times \mathbf{r}_{\text{child}}$ and $\boldsymbol{\omega}_{\text{child}} = \boldsymbol{\omega}_p$, immediately releasing intra-cluster collision-suppression pairs, and recording `(step_seq, failed_bond_ids, dirty_roots)` in `split_log`.
+  - **First-Law & Second-Law closure:** `stored_energy_j` sums cluster mechanical energy (kinetic + gravitational potential, continuous across unpinning) plus intact bond fracture-surface energy $\sum G_c A_e$; ruptured surface energy exits through `Carrier::Heat` port `fracture_heat` with non-negative `dissipated_j` and `entropy_generated_j_per_k`. Nonzero `G_c` refuses construction if `include_heat_port == false`.
+  - **Energy- & momentum-budgeted pinned-release entrainment (`compute_pinned_release_entrainment`):** merges dynamic-dynamic striker contact exchanges via Union-Find and clamps entrainment impulses so detached fragments never exceed the kinetic energy or momentum surrendered by dynamic striker clusters; prescribed kinematic striker work is explicitly booked.
+  - **Zero warm-step allocations & checkpoint identity:** pre-allocated `ClusteredFractureState` transient scratch (excluded from `PartialEq` and snapshots) caches `CachedClusterEquilibrium` per topology epoch for `0` heap allocations on warm `propose` calls; `identity_words` binds piece masses/inertias, rest poses, BLAKE3 hashes of cited material card IDs, gravity, and bond strength/area/surface-energy cards.
+- **No-claim boundary:** Rigid-cluster brittle fracture rung (`FidelityRungKind::Lumped`); elastic compliance, ductility, and continuum crack propagation escalate to `fs-solid::cohesive`.
+
+## Opt-in Moreau--Jean post-stabilization thin-sheet anti-tunneling hook (`moreau_jean::step_rigid_moreau_jean_with_thin_sheets_cx`, `frankensim-physika-uplift-root-0vyf4.5`)
+
+- `fs_mbd::moreau_jean::step_rigid_moreau_jean_with_thin_sheets_cx` wraps `step_rigid_moreau_jean_cx` with an explicit opt-in post-`SplitImpulse` leaf-center crossing sweep via `fs_contact::thin_sheet_recovery::recover_thin_sheet_crossings`:
+  - **Zero-overhead fast path:** Scenes with empty `static_sheets` and `moving_panels` bypass leaf sweeping completely.
+  - **Explicit First-Law energy & sleep accounting:** Any kinetic energy removed/imparted by normal-velocity stripping (`thin_sheet.total_kinetic_delta_j`) and gravitational potential energy shifted by pose recovery (`thin_sheet.total_potential_delta_j`) are explicitly booked in `RigidMoreauJeanThinSheetOutput` so `combined_energy_residual_j` closes to `<= 1e-12 J`, and sleeping bodies swept by moving kinematic panels wake deterministically in `sleeping_after`.
+  - **No-claim boundary (`NumericalKind::Estimate`):** Post-step geometric containment guard (`thin_sheet.authority == NumericalKind::Estimate`), not a certified spacetime non-intersection theorem; retry-pure and cancellation-atomic via `Cx`.
+
+## Scale-Free Principal-Inertia Conditioning, Locked-Axis Sub-Models & Step-Invariant Exponential Damping (`frankensim-physika-uplift-root-0vyf4.4`)
+
+- `fs_mbd::MassProperties` remains strictly symmetric positive-definite (`I_min > 0`) for 3D solid volumes.
+- `fs_mbd::principal_inverse_inertia_conditioned` checks scale-free relative conditioning (`I_min > 32 * f64::EPSILON * I_max`), admitting micro-scale bodies (down to `1e-18 kg·m^2` and below) without any dimensional absolute cutoff while refusing ill-conditioned/singular tensors with `DynamicsError::InvalidPrincipalInertia`.
+- `fs_mbd::LockedAxisMassProperties` provides an explicit opt-in mass wrapper for degenerate point-mass or collinear-line sub-models, locking singular principal axes to exact `0.0` inverse inertia rather than inventing fictitious unit-sphere inertia.
+- `fs_mbd::{step_invariant_damping_rate, apply_step_invariant_damping}` compose `fs_math::det::ln` (with a 4-term Maclaurin expansion below `1e-8` to eliminate `1 - c` cancellation) and `fs_math::decay::decayed_fraction` so 1-second velocity decay `v(1.0) = v_0 * (1 - c)` is invariant across arbitrary substep counts (e.g. `10`, `60`, `480` Hz to `< 1e-13`).
+- `MoreauJeanConfig::auto_inertia_scale` honors `config.contact.inertia_trace_floor` (`MujocoMinVal` default; `ScaleFreePositive` opt-in for micro-scale watch/MEMS islands) across both rigid and articulated Moreau--Jean paths.
+

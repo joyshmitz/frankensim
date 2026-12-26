@@ -4,6 +4,42 @@ Bead: frankensim-wf-root-guzez.5.12.1 (E4.5-i, Wright Flyer program).
 Spec: COMPREHENSIVE_PLAN §5.3 (ROUND 6 steady state). Evidence:
 prop-geometry-v1 (E1.6) under the frozen registry.
 
+## Spatial disk wash for shared component connections
+
+`slipstream::{AxialSlipstream, incident_matrix}` prepares a fixed-geometry
+map from any number of disk-induced velocities to three-dimensional
+material-relative incident velocities at receiver points. Every disk declares
+its center, unit positive-thrust axis, radius and axial half-extent in radii.
+The radial gate uses both transverse coordinates in the actual disk plane.
+The coefficient is `1-x/hypot(x,1)` for normalized axial distance `x`, inside
+`radial < 1` and `abs(x) < axial_extent_radii`, and zero at/outside the boundary.
+Positive `x` is upstream. An extent of two selects the current Flyer's
+finite-window law; that cutoff is a model truncation, not wake transport.
+The upstream expression is rationalized to preserve weak induction.
+
+The matrix has `3*n_samples` rows and `n_disks` columns, in sample/x-y-z order.
+Each column multiplies its rotor's **disk** induction `v_i`; no extra factor
+of two is applied. Different radii and canted disks are supported. Invalid
+geometry, nonunit axes, empty maps and unrepresentable coordinates refuse
+with `slipstream-invalid`. Preparation is synchronous, O(samples times disks),
+and allocates the immutable matrix; a changed relative geometry needs a new map.
+
+The shared composition uses existing `AffineSignal` and `signal_map`: select
+lane two of each `RotorComponent::loads` into one scalar affine input, then
+route the affine vector output to `LiftingSurfaceComponent::incident`. Sample
+the first bound-vortex midpoint of each strip, using the same geometry origin
+and frame as the disks. Fixed-geometry signal derivatives and identity come
+from the existing affine owner. `tests/slipstream.rs` checks the retained axial
+law, support boundaries, rotated/translated/scaled geometry, unequal-source
+superposition, vector layout, invalid input and weak upstream induction.
+
+This connection is one-way and carries no power: it supplies neither wake
+depletion nor a coupled rotor/wake/wing energy theorem. Dynamic rotor `loads[2]`
+publishes endpoint induction, so same-window midpoint wing sampling is first
+order in that signal; the full rotor owner still uses kernel-probed tangents.
+Support boundaries are discontinuous in geometry. Swirl, contraction, skewed
+wake transport, shape derivatives and full Flyer migration are not claimed.
+
 ## Purpose and layer
 
 L3 (sibling of fs-wing; NEITHER depends on the other — fs-flyer owns the
@@ -484,3 +520,194 @@ with 8192 midpoint azimuth samples, check frame covariance and exact zero-field
 parity, and exercise late refusals. This interface does not itself provide wake
 transport, conservation of the external flow field, spanwise section force,
 reversed-flow physics, or a whole-wake energy balance.
+
+## Propeller section tables at local Reynolds number
+
+`RotorInput` supplies the original radial geometry and the section lift/drag
+law to the existing blade force owner. Passing an ordinary `Rotor` keeps the
+original Estimated analytic model and its arithmetic. `PreparedRotorSections`
+binds that same geometry to immutable `fs-airfoil::table::CoefficientTable`
+lift and drag residuals and a positive dynamic viscosity in Pa s. The binding
+admits only `SurfaceKind::Prop`, the `cl-residual` and `cd-residual` channels,
+native convention/provenance records, valid spline storage and native shape
+constraints. Native shared-face continuity uses absolute tolerance `1e-10`.
+Preparation neither fits nor changes the supplied coefficients.
+
+At every nonlinear station trial, each table is evaluated at
+`[alpha, log10(rho |U_relative| chord / mu), 0]`, using the same density,
+blade-relative velocity and chord as the original blade dynamic pressure.
+Self-induction therefore affects both the incidence and the section Reynolds
+number. The two residuals are added to the existing attached/separated analytic
+blend. These are residual tables relative to that declared baseline, not
+absolute coefficient tables. Native global airfoil and strict fitted-domain
+admission remain active; a singleton secondary spline axis retains its native
+meaning of no dependence. There is no extrapolation, clipping, fallback to a
+different section law or returned partial rotor when a query fails. Lift must
+be finite and profile drag finite and nonnegative before force projection.
+
+The source tables remain available with their original dossier and convention
+metadata. One binding uses one viscosity and one section dataset over the
+rotor's radial geometry. Roughness or specimen condition can be identified by
+the supplied source record; no roughness correction, data calibration or
+historical propeller validation is inferred. The original station momentum
+closure, iteration budget, quadrature and shaft/wake/profile power accounting
+remain unchanged. Manufactured table tests exercise actual Reynolds-dependent
+forces and strict admission; existing rotor goldens cover the analytic path.
+
+The same binding is consumed by steady BEMT, `UniformAxialInflow::evaluate`,
+all oblique force evaluations (uniform, first harmonic and spatial incident
+variation), and `swirl::bemt_solve`. The uniform wake evaluates the current
+stored induction, without substituting a steady root. Oblique sections use
+their local incident flow, carrier tilt and harmonic self-induction in the
+same two-dimensional velocity used by dynamic pressure; the declared ignored
+spanwise component does not enter section Reynolds number. Swirling sections
+use `hypot(V+w, Omega*r-u)` at every axial/angular momentum trial. Geometry
+preparation through `section_offsets` accepts the same input binding.
+
+Four additional native G0/G1 tests in `tests/section_tables/flow_paths.rs`
+independently reconstruct uniform-wake loads and acceleration, oblique force,
+hub moment and separate incident/induced/profile work, and swirling axial and
+angular momentum with every original power channel. The oblique oracle uses
+2048 midpoint azimuths and the declared manufactured residual directly. A
+fitted-domain violation at an outer section refuses across the force APIs.
+These checks establish propagation of the selected section law through the
+existing flow models, without adding a new wake closure or calibration claim.
+
+## Component v1 wrapper (`component` feature, `3gc12.11.20.4`)
+
+Under the opt-in `component` feature (`dep:fs-exec`, `dep:fs-ports`),
+`fs_airscrew::component::RotorComponent<R: RotorInput = Rotor>` exposes the
+native rotor laws behind frozen `fs_ports::Component` v1 (`Class::Smooth`,
+explicit `StateIdentityCharterV2`, deterministic 2-word state codec, zero
+warm-step heap allocations on the success path):
+
+- **Ports (5):** `shaft` (`RotationalTorqueAngularVelocity`, `FlowIn`, width 1:
+  receives `-Omega`, returns `-Q` so power entering the rotor is `+Q*Omega`),
+  `mount` (`MechanicalForceVelocity`, `FlowIn`, width 1: receives `-v_axial`,
+  returns `+T`), `wind` (`MechanicalForceVelocity`, `FlowIn`, width 1: receives
+  `+v_wind`, returns `-T`, with `V_rel = v_axial + v_wind >= 0`), `heat`
+  (`Heat`, `EffortIn`, width 1: receives `T_amb > 0`, returns `-P_diss`), and
+  `loads` (`SignalOut`, width 3: `[T, Q, v_i]`). `output_input_mask` returns
+  `0b0111` for every output port (`heat` temperature enters entropy accounting
+  only).
+- **Inertia ownership:** Blade and hub rotational inertia are intentionally
+  absent; attach a kernel rotational `Mass` to `shaft`.
+- **Modes & closure:** `RotorInflowMode::DynamicInflow` stores Carpenter–Fridovich
+  uniform induction `v_i` with apparent-air-mass kinetic energy
+  `0.5 * m_a * v_i^2` (`m_a = (8/3) * rho * R^3`) and advances the coupled
+  blade-wake implicit midpoint balance to machine tolerance by bracketed
+  Illinois regula falsi (order 2). `RotorInflowMode::QuasiSteady` stores zero
+  energy and calls `StationProblem::solve` directly with the same warm-start as
+  `bemt_solve` (0-ULP load identity, zero heap allocation). Both modes satisfy
+  `P_diss = Q*Omega - T*V_rel - dE/dt >= 0` (refusing negative dissipation
+  beyond roundoff) and emit `S_gen = dt * P_diss / T_amb`.
+- **`PortTangent` omission:** Intentionally omitted in v1 because generic
+  `RotorInput` providers (including residual spline tables and stalled local
+  brackets) do not expose analytic section partials `(dcl/dalpha, dcd/dalpha,
+  dcl/dRe, dcd/dRe)`. Stopped rotor in nonzero forward axial flow
+  (`Omega == 0, V_rel > 0`) evaluates the exact axial-only blade-element
+  momentum limit (`phi = pi/2`, `alpha = beta - pi/2`, `dT = -B q c cd <= 0`,
+  start-up torque `dQ = B q c cl r`, continuous as `Omega -> 0+`), delegating
+  incidence and Reynolds admission to the section law (narrow attached-only
+  polars refuse with `station-section-domain`; excessive solidity refuses at
+  `a > 0.4`). Exact zero local flow gives zero loads without querying an
+  undefined incidence or Reynolds number; nonzero stored wake still loads
+  stationary blades in still ambient air. Reversed blade spin (`Omega < 0`),
+  reversed incident relative flow (`V_rel < 0`), excessive braking induction
+  (`a > 0.4`), and non-positive ambient temperature return typed refusals.
+- **Public stationary-flow evaluation:** `UniformAxialInflow::evaluate` admits
+  `Omega == 0` through the identical section-force owner and retains the
+  signed wake momentum, storage, shaft-work, and heat balance. No spin floor
+  or fitted drag blend is introduced. The nondimensional `bemt_solve` API
+  still requires positive spin because its advance ratio and coefficients
+  divide by shaft frequency. Shaft friction, clutch behavior, and reversed
+  spin remain separate owners or unsupported regimes.
+- **Native coupled blade/wake step:** `UniformAxialInflow::step_rotor` advances
+  actual section loads and uniform induction together, using the same bounded
+  implicit-midpoint solve as `RotorComponent`. Axial incident velocity, shaft
+  speed, geometry, and air density are held over the step; blade thrust and
+  torque are evaluated at the solved midpoint induction. The returned
+  `CoupledRotorStep` includes those loads and an `InflowStep` with endpoint and
+  midpoint induction, momentum impulses, stored wake energy, induced work,
+  transport work, and residuals. This is a second-order step for those held
+  inputs; shaft inertia and complete system coupling remain separate owners.
+  `step_rotor_checkpointed` preserves the caller's typed cancellation error
+  and checkpoints the bounded nonlinear search. A narrow bracket alone is
+  not acceptance: its best force residual must also satisfy the solve
+  tolerance. Both native evaluation and stepping honor the `RotorInput` hub
+  radius in radial integration instead of silently substituting the default
+  hub. The component delegates to this owner and retains its mechanical-port,
+  heat, entropy, and state-codec contracts.
+- **Validated oracle:** Registered in `data/validation/component_oracles.json`
+  (`closed_form`, hover thrust step vs analytic `tanh` coupled to a rotational
+  `Mass` on `fs_system::System`, expected order 2).
+
+
+## Reciprocal uniform-wake power connection
+
+The existing five-port rotor component remains the default.
+`RotorComponent::dynamic_inflow_with_wake` appends a sixth power port,
+`wake` (`MechanicalForceVelocity`, `EffortIn`, width1). It receives a finite
+signed generalized force `e` [N] into the uniform wake coordinate and returns
+the **midpoint** induced velocity `v_i_mid` [m/s]. The diagnostic `loads[2]`
+continues to return the **endpoint** induced velocity, preserving its original
+meaning and the existing five-port layout.
+
+The native methods `UniformAxialInflow::step_rotor_with_load` and
+`step_rotor_with_load_checkpointed` solve the blade/wake balance with that force
+held over the step:
+
+    m_a * (v_i_new - v_i_old) / dt
+        = T_blade(v_i_mid) + e - 2*rho*A*v_i_mid*(V_rel + v_i_mid)
+
+Actual section evaluation still supplies blade thrust and shaft torque.
+The receiver force is not folded into either reported blade load.
+`InflowStep::external_impulse_ns = e*dt` and
+`InflowStep::external_work_j = e*v_i_mid*dt` are separate from the blade thrust
+impulse and induced work. Momentum and energy residuals include both sources.
+The original zero-load stepping APIs preserve their arithmetic and cancellation
+checkpoints. Existing normal-flow and section admission rules remain in force.
+
+The component's work balance is
+
+    P_diss = Q*Omega - T_blade*V_rel + e*v_i_mid - dE_wake/dt >= 0.
+
+Its wake-port dependency is declared alongside the three mechanical flow inputs
+(`output_input_mask = 0b100111`). The heat temperature still affects only entropy.
+
+For a geometry matrix `A` mapping one or more disk inductions to receiver strip
+velocities, use the kernel's ordinary `power_map_members` with each rotor column
+of `-A`, from each rotor's `wake` port to a receiving wing's power `incident`
+port. A receiver returning `-F_strip` then supplies `e = A^T F_strip` back to
+the wake, while receiving `incident = A v_i_mid`. The mapped powers cancel:
+`sum(e*v_i_mid) - sum(F_strip·incident) = 0`. This is a reciprocal reduced
+uniform-wake model with shared time sampling; it does not introduce another
+wake or flight integrator. The existing signal-only wash remains available for
+prescribed one-way forcing.
+
+This port is available only for dynamic uniform inflow. No reactive annular
+quasi-steady wake, swirl, moving wake geometry, or extension of the admitted
+flow domain is claimed. Tests in `wake_load.rs` exercise the native force/work
+balance and analytic loaded-disk solutions; component cases exercise signed
+receiver loads, midpoint power, unchanged zero-load outputs, conformance,
+cancellation through the native owner, and warm zero allocations.
+
+
+## Universal Open-Loop Force Build-Up & Coupled Geared/Passive Propulsion (`section_blend`, `open_loop`, `propulsion`)
+
+- `section_blend` hosts the generic attached thin-airfoil to separated
+  flat-plate section closure (`section_lift`, `section_profile_drag`,
+  `section_quarter_chord_moment`) shared across lifting-surface and
+  propeller-airframe coupling.
+- `open_loop` hosts the generic multi-surface twin-propeller `OpenLoopDesign`
+  force build-up (`ForceBuildup`, `PlaneCirculatoryLoads`) and damped-Newton
+  fixed-control trim continuation (`TrimResult`), consuming caller-supplied
+  geometry, `ShaftDrive`, `DragLedger`, and `GasState` with zero aircraft-preset
+  constants. `distributed_lateral_loads` assembles roll and yaw moments from an
+  already accepted build-up, without a second aerodynamic solve.
+- `propulsion` (with submodules `drive`, `dynamic`, `dynamic::{blade_wash,
+  first_harmonic, unsteady}`, `passive`, `passive::{dynamic, wake}`,
+  `surfaces`, `swirl`, `swirl::wake`, `unsteady`, `unsteady::gust`) couples
+  two-way wing/BEMT aerodynamic loads onto `fs-mbd::rigid_spine::rotors` geared
+  and passive six-DOF assemblies without silent clamping on stopped/reversed
+  rotors or reversed axial inflow.

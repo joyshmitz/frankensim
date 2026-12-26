@@ -45,6 +45,87 @@ oracle, all four formats, original FMA bits, RHS tails, inert NaN padding,
 shape/overflow refusals, zero-work huge RHS counts, wide-row and padded-block
 polling, cancellation at every observed checkpoint, and panic atomicity.
 
+### Cooperative sparse assembly
+
+`Coo::assemble_with_checkpoint(SparseBuildLimits, checkpoint)` constructs a
+complete canonical CSR with fallible allocation, checked storage/work sizes,
+and caller-supplied interruption. Stable counting passes serve populated index
+ranges; wide sparse shapes use a stable merge sort whose scratch scales with
+staged entries, never the declared column range. Ordinary `Coo::assemble()`
+shares this ordering and retains its infallible interface. Both preserve the
+original insertion-order duplicate sums, stored zeros and IEEE value behavior.
+A few-entry matrix may have `usize::MAX` columns; CSR still requires a
+representable row-pointer table.
+
+`SparseBuildLimits` bounds charged work and simultaneously requested new vector
+payload bytes, including scratch and output. Construction admits conservative
+work and sort storage before allocation, then exact distinct-entry output
+storage after sorting. Borrowed input, allocator overhead and excess allocator
+capacity are excluded. `SparseBuildError` distinguishes geometry/size overflow,
+work and memory refusals, reservation failure and the unchanged callback error.
+`BUILD_CHECKPOINT_WORK` bounds traversal, copy and arithmetic gaps to 256 local
+work units, including long duplicate runs, sort merges and empty rows.
+
+The source remains unchanged on interruption or callback unwinding; only a
+complete matrix is returned after the final checkpoint. Allocation/deallocation
+latency, executor memory authority, task draining and root-invocation publication
+are outside this local API. This advances `frankensim-epic-bedrock-6ys.21.3`;
+it does not close the broader sparse Cx migration. The focused
+`checked_assembly::tests` compare independent stable-sort construction bits,
+wide sparse shapes, resource boundaries and every observed interruption point.
+
+### Cooperative sparse format conversion
+
+`Bsr` and `Sell` expose `from_csr_with_checkpoint` and
+`to_csr_with_checkpoint` with the same `SparseBuildLimits` and typed failures
+as COO assembly. All source matrices remain unchanged. Complete structures
+and maps are returned only after a final checkpoint, with original column
+order, explicit zeros, signed-zero and NaN payload bits intact.
+
+BSR discovers block columns by bounded stable merges and in-place duplicate
+compaction, without a column-sized table or quadratic insertion shifts. Its
+sort and binary-search work bounds precede the associated allocations. Exact
+block padding, the occupancy mask and retained index capacity count toward
+storage admission. Reverse conversion polls even through empty padding;
+only occupied slots become CSR entries.
+
+SELL stably orders rows within each declared sorting window, preserving the
+original row order on ties. Bounded merge sorting, metadata initialization,
+padding initialization and entry copies all poll. The exact padded layout is
+admitted before allocating values and column indices. Reverse conversion uses
+flat output buffers and the inverse row placement, avoiding per-row vectors
+and ignoring unused padding. Ordinary `Sell::to_csr` shares that flat path.
+
+Focused BSR/SELL tests compare the existing layouts and independent expected
+row order, exercise huge sparse column dimensions, empty axes, asymmetric
+blocks and ragged slices, refuse padding/storage/work limits, and interrupt
+every observed construction checkpoint. The assembly API's local authority
+and allocation-latency boundaries also apply to these conversions.
+
+### Cooperative tiled FEM finalization
+
+`assemble_banded_tiles_with_checkpoint` consumes borrowed row-banded tile
+views and returns canonical CSR through the same local limits and typed
+refusals as checked COO construction. It validates the complete row partition,
+tile band counts, triplet array lengths and index ranges. Empty bands are
+allowed. Row bucketing visits tiles and their entries in input order; bounded
+stable column sorting and duplicate reduction preserve that order, stored
+zeros and IEEE value behavior. No flat COO copy or column-sized table is used.
+
+Storage admission includes both row tables, staged buckets and indices,
+one reusable largest-row sort buffer, and exact distinct-entry output.
+The scatter cursors become the final CSR row pointers. Conservative work is
+admitted before row/bucket allocation, and all traversal, initialization,
+sorting and reduction phases poll, including empty rows and empty bands.
+Borrowed tiles stay unchanged on refusal or callback unwinding; the complete
+matrix is returned only after its final checkpoint. Finalization runs on the
+calling thread; tile producers can remain parallel. Allocation latency and
+executor/root-publication authority remain outside this local API.
+
+Four focused tests cover literal numerical layouts, tile-order-sensitive
+sums and IEEE bits, malformed ingestion, work/storage boundaries, overflow,
+empty work, every observed interruption point and callback-unwind atomicity.
+
 ## Public types and semantics
 - `Coo` — triplet staging; duplicates ACCUMULATE (FEM element-assembly
   contract). `assemble()` produces canonical CSR.
@@ -59,7 +140,8 @@ polling, cancellation at every observed checkpoint, and panic atomicity.
   `identity`, `get`.
 - `Bsr` — block CSR with fixed r×c blocks for FEM vector unknowns.
   `from_csr` requires divisible dimensions (padding is a modeling decision,
-  never invented by a conversion). `to_csr` drops exact-zero fill.
+  never invented by a conversion). `to_csr` drops only unoccupied padding,
+  preserving explicitly stored zeros.
 - `Sell` — SELL-C-σ, stable-sorted by descending row length within σ-row
   windows, lane-fastest layout. Stores TRUE per-row lengths; pad slots exist
   physically but are never read. `Sell::from_csr` returns `Result` and refuses
@@ -158,15 +240,16 @@ cycle; this retained capacity is included in numeric-payload admission. Each
 call applies the permutation in place, visits the original block-then-panel
 fused reductions and original 1x1/2x2 diagonal arithmetic, then restores the
 original variable order. Independent callers own separate output slices.
-The original allocating `solve` remains available and unchanged.
+The allocating `solve` keeps its gathered arithmetic and reuses one front
+buffer across the forward and backward sweeps of each call.
 
 These entries are synchronous, like the original owner. They do not add
 mid-solve cancellation, a throughput target, or a cross-ISA qualification.
 The existing residual and RHS-scale fixtures now compare allocating, portable
 in-place, dispatched in-place and caller-output results bitwise, including
 indefinite/delayed pivots. Empty and disconnected factors are covered.
-Native execution of the added paths remains pending; earlier green runs do
-not qualify these new entries.
+The native x86-64 unit suite passed on FMA and portable dispatch hosts,
+including these solve paths.
 
 ## Invariants
 IRP M1.5-W1 extends the direct owner with `DirectOrdering::NestedDissection`
@@ -476,3 +559,31 @@ admission, not elapsed-time, process-RSS, interval-positivity or spectral
 completeness certificates. The native tests cover Sᵀ A S, full inverse parity,
 permutations, positive-block refusal, cancellation, work/fill refusal and
 portable/dispatched bit identity.
+
+## Sharded canonical CSR products and bulk SoA COO staging
+
+`Csr::spmv_sharded` partitions canonical CSR rows into nnz-balanced contiguous
+shards via `Csr::shard_bounds`, writes disjoint `y` slices with `split_at_mut`
+(zero staging allocation), and dispatches each shard through the registered
+AVX2/FMA capsule so results are bit-identical to `Csr::spmv` at every worker
+count. `Csr::spmv_sharded`, `CsrCompact::spmv_sharded`,
+`Sell::spmv_chunked_sharded`, and `Coo::assemble_parallel` fast-path
+single-worker requests directly onto their serial kernels with zero thread
+spawn. `Coo::assemble_parallel` and `assemble_banded_tiles` (consuming
+per-tile `TripletBand` buffers with zero flat-COO copy) bucket entries per row
+in linear time and stably sort each row by column so duplicate accumulation is
+bit-identical to `Coo::assemble`. `Coo::extend_soa` appends pre-validated SoA
+triplet slices in exact insertion order for tiled assemblers, and
+`CsrCompact::spmv_abs` / `Sell::spmv_abs` expose the entrywise absolute-term
+action and longest stored row length matching canonical CSR.
+
+`assemble_banded_tiles` validates the complete band partition before spawning
+workers, then assigns contiguous band ranges to at most the host's available
+parallelism and the matrix row count (with a minimum of one). A single worker
+runs on the calling thread; empty bands share these bounded worker ranges.
+Workers retain tile/insertion order within each band and their results join in
+band order, preserving CSR structure, signed zeros and duplicate-sum bits.
+Tests cover extreme band-count scheduling without creating those bands, plus
+actual empty bands and order-sensitive duplicate chains. This bounds worker
+creation; it does not add cancellation or byte-budget authority to this
+ordinary infallible API.

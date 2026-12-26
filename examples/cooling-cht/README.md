@@ -213,9 +213,28 @@ check, not a validation of the turbulence model.
 
 ## Examples
 
+- `compact-board.json` places two illustrative two-resistor packages on a
+  shared board in a 0.1 m/s air stream. Copy the scene to a fresh directory
+  and run `frankensim --json cooling-cht compact-board.json > board.report.json`
+  there. Open `board.report.json` and `board.vtr` together in
+  [Observatory](../../apps/observatory/README.md#can-an-idle-chip-warm-up-after-power-shuts-off).
+  U1 draws 20 mW through the 10 s step. The schedule falls linearly to zero
+  at 10.25 s, the first unpowered step. U2 draws no electrical power.
+  At 25 s its negative `board_w` means it receives heat from the board.
+  For each junction, `power_w - case_w - board_w` gives the rate of change
+  of stored energy in watts. Each has a heat capacity of 0.5 J/K.
 - `heatsink-duct.json`: the ducted plate-fin heatsink of
   `crates/fs-lbm/examples/heatsink_cht.rs` at 1 mm voxels (2 W chip,
   0.25 m/s air at 300 K).
+- `fin-study.json` uses the small duct from the CLI fin-count test.
+  Run `frankensim --json cooling-cht examples/cooling-cht/fin-study.json`
+  from the repository root. The study tries 2–5 fins and inlet speeds of
+  0.25, 0.5 and 0.75 m/s. It minimizes total inflow subject to a 330 K
+  maximum on the 0.2 W chip. At 1 mm resolution, some fin gaps contain
+  no fluid cell. The solver refuses those designs. The study reports
+  the best feasible sampled point or `null` if none qualify.
+  [Observatory](../../apps/observatory/README.md#choose-a-fin-design-for-a-chip-temperature-limit)
+  also collects the 3D field of each completed design.
 - `vented-heatsink-natural.json`: a vertical plate-fin heatsink (three 2 mm
   fins) in a 30 x 20 x 60 mm column open at the bottom and top, cooled by
   natural convection only, at 2 mm voxels. Measured (debug build, 315 s):
@@ -227,10 +246,18 @@ check, not a validation of the turbulence model.
   voxels: a 50 % perforated vent grille behind the open x- face, an axial
   fan (40 Pa shut-off, 6 l/s free delivery) in an ABS baffle, an orthotropic
   FR4 board with a 3 W and a 2 W package, a porous card array, an open
-  exhaust, and LVEL turbulence. Measured (debug build, 529 s): 420 SIMPLEC
-  iterations, fan operating point 3.65e-3 m^3/s at 19.6 Pa (on its curve),
-  peak eddy viscosity 86 x molecular, packages at 394.3 K and 372.5 K,
-  energy balance 9e-14.
+  exhaust, and LVEL turbulence. Computed (debug build): 378 SIMPLEC
+  iterations, fan operating point 3.64e-3 m^3/s at 19.7 Pa (on its curve),
+  peak eddy viscosity 87 x molecular, packages at 381.0 K and 364.2 K,
+  energy balance 4e-17.
+  The board conducts 15 W/(m K) along and 0.62 W/(m K) through its plane, as
+  boards with two 34 um copper planes do: 14.5 to 15.9 W/(m K) along it was
+  measured on three of them, and 0.62 follows from the same author's formula
+  for the other direction ([card](../../data/matdb/seed-v1/printed-wiring-board-graebner-1995/manifest.tsv)).
+  Those boards were 1.5 mm thick and at room temperature; this one is 2.5 mm
+  thick, because that is one voxel, and at about 348 K. Until 2026-12-23 the
+  scene had 20 and 0.3 without a source, which made the hotter package 13 K
+  hotter.
 - `stl-heatsink-duct.json`: the Journey A body `../heatsink-fan/heatsink.stl`
   (80 x 60 mm base, four 6 mm fins) in a 100 mm duct along its fin channels
   at 2 mm voxels, with a 3 W, 20 x 20 mm die under the middle fins, at

@@ -26,6 +26,7 @@
   --magnet: #c99bff;
   --air: #93dbe9;
   --mic: #a6ea7a;
+  --arc: #6ce8ff;
   --neutral: #d8d2c4;
   --font-ui: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-display: "Fraunces Variable", "Fraunces", Georgia, serif;
@@ -55,6 +56,7 @@
 [data-tone="magnet"] { --tone: var(--magnet); }
 [data-tone="air"] { --tone: var(--air); }
 [data-tone="mic"] { --tone: var(--mic); }
+[data-tone="arc"] { --tone: var(--arc); }
 [data-tone="gold"] { --tone: var(--gold); }
 [data-tone="ok"] { --tone: var(--ok); }
 [data-tone="danger"] { --tone: var(--danger); }
@@ -1615,6 +1617,82 @@ select {
   color: var(--text-2);
 }
 
+.origin-disclosure {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.origin-disclosure summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--text-2);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.origin-disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.origin-disclosure summary::after {
+  content: "+";
+  font-family: var(--font-mono);
+  color: var(--gold);
+}
+
+.origin-disclosure[open] summary::after {
+  content: "−";
+}
+
+.origin-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 11px;
+}
+
+.origin-table th,
+.origin-table td {
+  padding: 5px 4px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+
+.origin-table thead th {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.origin-table tbody th {
+  font-weight: 540;
+  color: var(--text);
+}
+
+.origin-table td {
+  color: var(--text-2);
+}
+
+.origin-table td:last-child {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.origin-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
 td[data-state="hot"],
 td[data-state="molten"] {
   color: #ff8a52 !important;
@@ -2482,4 +2560,78 @@ html.is-compact #coach {
   .chip.active {
     outline: 2px solid CanvasText;
   }
+}
+
+/* Generic fs-runtime-wasm (.fsim) engine switcher & assembly mode disclosure */
+.engine-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.engine-pill:hover {
+  background: rgba(231, 196, 122, 0.16);
+  border-color: rgba(231, 196, 122, 0.55);
+  color: var(--gold-strong);
+}
+
+html.is-assembly-engine .engine-pill {
+  border-color: rgba(124, 224, 166, 0.45);
+  background: rgba(124, 224, 166, 0.12);
+  color: #a9f0c5;
+}
+
+.assembly-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-color: rgba(124, 224, 166, 0.28);
+}
+
+.assembly-card.hidden {
+  display: none;
+}
+
+.assembly-summary,
+.assembly-origin {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--text-2);
+}
+
+.assembly-summary code,
+.assembly-origin code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.assembly-origin {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+#lbl-assembly-regime {
+  font-size: 11.5px;
+  align-self: center;
+}
+
+html.is-assembly-engine #panel-bench .panel-intro,
+html.is-assembly-engine #panel-bench .subtool,
+html.is-assembly-engine #tool-rail .tool-btn:not([data-tool="inspect"]) {
+  opacity: 0.42;
 }

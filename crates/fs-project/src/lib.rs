@@ -17,6 +17,7 @@ pub mod bind;
 pub mod decision;
 pub mod fansystem;
 pub mod interface_state;
+pub mod kitchen_compile;
 pub mod migration;
 pub mod spec;
 pub mod study;
@@ -63,7 +64,11 @@ pub const STUDY_FSIM_VERSION: u32 = 1;
 /// projects migrate with no enclosure, preserving every ambient reservoir.
 /// Version 17 adds optional, explicitly sourced areal heat capacities on
 /// original thermal boundaries. Older projects acquire no coating storage.
-pub const FSIM_VERSION: u32 = 17;
+/// Version 18 adds the optional `(scenario-assembly ...)` section lowering
+/// directly to `fs_scenario::Scenario`, `AssemblyInput` / frozen v2
+/// `AssemblyDescription`, and optional `Performance`. Older projects retain
+/// their thermal-only payloads without inventing assembly or performance data.
+pub const FSIM_VERSION: u32 = 18;
 
 pub use assignment::{
     ConductionInterfaceLimits, ConductionInterfaceResolution, ConductionSourceFace,
@@ -90,20 +95,23 @@ pub use migration::{
     parse_sexpr_migrating,
 };
 pub use spec::{
-    ConductionEnclosure, EnclosureRadiatingSurface, EnclosureViewFactorEvidence,
-    AirflowLeakage, Budgets, ConductionRadiation, ConductionRegion, ConductionSetup,
-    ConductionTransient, ConsequenceClass, Cooling, DecisionGate, DefaultReceipt, EntityDecl,
-    Envelope, Fan, FanCurveDecl, FanCurvePoint, FanToleranceBasis, GeometryArtifact,
-    GeometryAssignment, InterfaceCardBinding, InterfaceState, MaterialBinding, MaterialTolerance,
-    Metadata, OutputRequest, PerfectContactBinding, PowerDissipation, ProjectSpec,
-    RadiatingSurface, RadiationEmissivityResponse, RadiationSpatialModel, RequirementDirection, RequirementSeverity, RequirementSource,
-    RequirementSourceKind, RequirementSourceReview, SafetyFactorPolicy, Seeds, SolverSettings,
-    SurfaceOffset, ThermalBoundary, ThermalBoundaryCondition, ThermalLimit, TransientEnthalpy,
-    TransientBoundarySchedule, TransientBoundaryStep, TransientBoundaryTarget,
-    TransientEnthalpyKnot, TransientInitialTemperature, TransientPhaseConductivity, TransientPowerStep,
+    ADMITTED_DEFAULTS, AirflowLeakage, Budgets, ConductionEnclosure, ConductionRadiation,
+    ConductionRegion, ConductionSetup, ConductionTransient, ConsequenceClass, Cooling,
+    DecisionGate, DefaultPolicyEntry, DefaultReceipt, EnclosureRadiatingSurface,
+    EnclosureViewFactorEvidence, EntityDecl, Envelope, Fan, FanCurveDecl, FanCurvePoint,
+    FanToleranceBasis, GeometryArtifact, GeometryAssignment, InterfaceCardBinding, InterfaceState,
+    LoweredProjectAssembly, MaterialBinding, MaterialTolerance, Metadata, OutputRequest,
+    PerfectContactBinding, PowerDissipation, ProjectConfigurationState, ProjectNoteBinding,
+    ProjectParameterAssignment, ProjectPerformanceSection, ProjectSpec, RadiatingSurface,
+    RadiationEmissivityResponse, RadiationSpatialModel, RequirementDirection, RequirementSeverity,
+    RequirementSource, RequirementSourceKind, RequirementSourceReview, SafetyFactorPolicy,
+    ScenarioAssemblySection, Seeds, SolverSettings, SurfaceOffset, ThermalBoundary,
+    ThermalBoundaryCondition, ThermalLimit, TransientBoundarySchedule, TransientBoundaryStep,
+    TransientBoundaryTarget, TransientEnthalpy, TransientEnthalpyKnot,
+    TransientInitialTemperature, TransientPhaseConductivity, TransientPowerStep,
     TransientRegionCapacity, TransientRegionEnthalpy, TransientRegionPower,
-    TransientSurfaceCapacity, UnitsDoctrine, Vent,
-    Versions, requirement_source_reviews,
+    TransientSurfaceCapacity, UnitsDoctrine, Vent, Versions, audit_default_receipts,
+    lookup_default_policy, requirement_source_reviews,
 };
 pub use study::{
     StudyBudgets, StudyConstraints, StudyDomain, StudyHole, StudyObjective, StudyOptimizer,

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Native lip-valve renders of the Bb trumpet description, valves up (pexfp.254, lane P5).
+# Native lip-valve renders of the Bb trumpet description (open series + 2nd-valve A5; pexfp.254, lane P5).
 # Run on ts1. The binary must contain `music_render lip` (the brass_loop::performance owner):
 #   SHA12=<sha12 whose snapshot holds these files> BIN_SHA12=<sha12 of a music_render with `lip`> \
 #     data/instruments/descriptions/trumpet/render.sh
 #
-# Composition: trumpet-open.head (bore, lip, microphone, each number with its source) plus a canonical
-# gesture schedule written below: the player's mouth pressure and lip pre-stress. VALVES UP ONLY: the
-# bore file is straightened, so only the open harmonics are valid. There is no pitch, note or frequency
-# anywhere in an input: the note is the lock the loop finds between the lip and the bore.
+# Composition: trumpet-open.head (open harmonics: Bb3, F4, Bb4, D5) and trumpet-v2-a5.head (2nd-valve
+# depressed +84.36 mm loop for 8th-partial A5 via compose_v2_a5) plus canonical gesture schedules written
+# below: the player's mouth pressure and lip pre-stress. There is no pitch, note or frequency anywhere in
+# an input: the note is the lock the loop finds between the lip and the bore.
 #
 #  * sweep-pNNN: lip pre-stress ramps 0.7 -> 3.5 at a held mouth pressure (default 14 kPa). A diagnostic, not a note: it records
 #    which regime the bore + lip speaks as the lip tightens.
@@ -53,7 +53,16 @@ SHA12=${SHA12:?set SHA12 to the pushed sha12 whose snapshot holds these files}
 BIN_SHA12=${BIN_SHA12:-$SHA12}
 BIN=${BIN:-/data/tmp/wa-inst/bin/$BIN_SHA12/music_render}
 SNAP=${SNAP:-/data/tmp/wa-inst/snap/$SHA12/frankensim}
+PACKS=${PACKS:-/data/tmp/wa-inst/packs}
 OUT=${OUT:-/data/tmp/wa-inst/renders/trumpet/$SHA12}
+
+GAS=()
+if [ -d "$PACKS" ]; then
+  for sp in N2 O2 Ar CO2 H2O; do
+    GAS+=(--gas-component "$PACKS/$sp.species.pack" "$PACKS/$sp.nasa9.pack" "$PACKS/$sp.transport.pack")
+  done
+  GAS+=(--gas-water H2O --gas-phase frozen)
+fi
 DIR=data/instruments/descriptions/trumpet
 RATE=${RATE:-48000}
 RAMP_TENSIONS=${RAMP_TENSIONS-"1e0 1.25e0 1.5e0 1.75e0 2e0 2.5e0"}
@@ -132,12 +141,12 @@ compose_attack() {
   } > "$file"
 }
 
-# At most 8 renders at once (lane budget on the shared ts1 host).
-MAX_JOBS=8
+# At most MAX_JOBS renders at once (default 6, obeying RULE 1.1 <= 8 cores).
+MAX_JOBS=${MAX_JOBS:-6}
 render() {
   local name=$1
   while [ "$(jobs -rp | wc -l)" -ge "$MAX_JOBS" ]; do wait -n || true; done
-  { "$BIN" lip "$OUT/$name.performance" "$OUT/$name.wav" > "$OUT/$name.log" 2>&1 \
+  { "$BIN" lip "$OUT/$name.performance" "$OUT/$name.wav" ${GAS[@]+"${GAS[@]}"} > "$OUT/$name.log" 2>&1 \
       && echo "rendered $name" || echo "FAILED $name (see $OUT/$name.log)"; } &
 }
 
@@ -153,5 +162,48 @@ for hold in $HOLDS; do
   compose_attack "$OUT/$name.performance" "$HOLD_SECONDS" "$tension" "$attack" "$sustain"
   render "$name"
 done
+# Full-stack Bach 180S37 holds (Pass 3 wins on G3, Bb3, E4, F4): uses the same full physics stack
+# as trumpet-v2-a5.head (modal_baffle, breath bore_gas, observer_gas, constriction_noise, q=1.4,
+# inelastic rim stop, 5.83 mm ML bore, 61.12 mm #37 bell) with open (0.49500 m), 2nd-valve
+# (0.57936 m), or 1+2-valve (0.76340 m) cylinder length and a crisp 25 ms tongued brass attack.
+# Format: "note:cyl-len:valve-desc:pre-stress:attack-Pa:sustain-Pa"
+FULL_STACK_HOLDS=${FULL_STACK_HOLDS-"G3:7.6340000e-01:1+2-valve_+268.4mm_loop_(total_1.6871m):7.8e-1:1e4:4.802e3 Bb3:4.9500000e-01:open_valves_(total_1.4187m):9.2e-1:1.1e4:5.71e3 E4:5.7936000e-01:2nd-valve_+84.36mm_loop_(total_1.5031m):1.27e0:1.3e4:8.08e3 F4:4.9500000e-01:open_valves_(total_1.4187m):1.39e0:1.4e4:8.56e3"}
+compose_full_stack() {
+  local file=$1 cyl=$2 vdesc=$3 tension=$4 attack=$5 sustain=$6
+  local vlabel="${vdesc//_/ }"
+  {
+    printf 'frankensim-lip-performance-v1\naudio %d %d\n' "$RATE" $((RATE * 7 / 2))
+    sed -e "s/cylinder 5\.8300000e-03 5\.7936000e-01/cylinder 5.8300000e-03 ${cyl}/" \
+        -e "s/^bore_source .*/bore_source Tournemenne and Chabassier (2019) openwind Tr_co_MP baseline + Bach 180S37 ML 5.83 mm valve bore, ${vlabel}, + 61.12 mm (#37) bell rim/" \
+        "$DIR/trumpet-v2-a5.head"
+    printf 'schedule\nfrankensim-gesture-schedule-v1\ncontrol_rate_hz\t700\ntracks\t2\n'
+    printf 'track\tblow\tblowing-pressure\ninitial\tpressure-pa\t0e0\nevents\t2\n'
+    printf 'event\t0e0\t2.5e-2\tpressure-pa\t%s\n' "$attack"
+    printf 'event\t1.5e-1\t1.5e-1\tpressure-pa\t%s\n' "$sustain"
+    printf 'track\tlip\tpre-stress\ninitial\tmultiplier\t%s\nevents\t0\n' "$tension"
+  } > "$file"
+}
+for fhold in $FULL_STACK_HOLDS; do
+  IFS=: read -r fnote fcyl fvdesc ftension fattack fsustain <<< "$fhold"
+  fname="hold-full-${fnote}"
+  compose_full_stack "$OUT/$fname.performance" "$fcyl" "$fvdesc" "$ftension" "$fattack" "$fsustain"
+  render "$fname"
+done
+# Second-valve A5 (8th partial, 880 Hz): uses trumpet-v2-a5.head (1.5031 m, passive p8 = 838.0 Hz)
+# with pre-stress 3.58 (f_lip = 848.5 Hz, just above p8) and F&T sustain 21.56 kPa (25 kPa attack).
+compose_v2_a5() {
+  local file=$1 seconds=$2
+  {
+    printf 'frankensim-lip-performance-v1\naudio %d %d\n' "$RATE" $((RATE * seconds))
+    cat "$DIR/trumpet-v2-a5.head"
+    printf 'schedule\nfrankensim-gesture-schedule-v1\ncontrol_rate_hz\t700\ntracks\t2\n'
+    printf 'track\tblow\tblowing-pressure\ninitial\tpressure-pa\t0e0\nevents\t2\n'
+    printf 'event\t0e0\t4e-2\tpressure-pa\t2.5e4\n'
+    printf 'event\t1.8e-1\t1.5e-1\tpressure-pa\t2.156e4\n'
+    printf 'track\tlip\tpre-stress\ninitial\tmultiplier\t3.58e0\nevents\t0\n'
+  } > "$file"
+}
+compose_v2_a5 "$OUT/hold-v2-A5-t3.58e0.performance" "$HOLD_SECONDS"
+render "hold-v2-A5-t3.58e0"
 wait
 ls -l "$OUT"/*.wav

@@ -44,13 +44,19 @@
 //! everything sequential; repeat runs bitwise (inherited and tested
 //! downstream through fs-modal).
 
+pub mod grid;
 pub mod loading;
+/// One-way pressure observation of a vibrating plane in a homogeneous fluid.
+pub mod radiation;
+/// Tiled parallel shell assembly over `fs_exec::TilePool`.
+pub mod parallel;
 /// Source-bound signed surface stress and streaming fatigue on native DKT plates.
 pub mod fatigue;
 /// Retained plane-stress plastic histories on the original DKT bending field.
 pub mod plastic;
 pub mod viscosity;
 pub mod shell;
+pub use parallel::{SHELL_TILE, assembly_workers, with_assembly_workers};
 mod edge_cubic;
 mod dkt_kinetic;
 mod stiffener_mass;
@@ -1043,10 +1049,16 @@ pub fn dkt_stiffness(
     let (curvature, twice_area) = dkt_curvature_quadrature(x, y, element)?;
     let area = 0.5 * twice_area;
     let mut k = [0.0f64; 81];
+    // For symmetric D the two entries of BᵀDB are the same integral.
+    // Independent accumulation can cancel to zero on only one side, so
+    // the sparse matrix loses its transpose entry. The public kernel also
+    // accepts general D, for which both contractions are necessary.
+    let symmetric = d[1] == d[3] && d[2] == d[6] && d[5] == d[7];
     for b in &curvature {
         let w = area / 3.0;
         for r in 0..9 {
-            for c in 0..9 {
+            let first = if symmetric { r } else { 0 };
+            for c in first..9 {
                 let mut acc = 0.0;
                 for p in 0..3 {
                     for q in 0..3 {
@@ -1054,6 +1066,13 @@ pub fn dkt_stiffness(
                     }
                 }
                 k[r * 9 + c] += w * acc;
+            }
+        }
+    }
+    if symmetric {
+        for r in 1..9 {
+            for c in 0..r {
+                k[r * 9 + c] = k[c * 9 + r];
             }
         }
     }
@@ -1602,6 +1621,81 @@ pub fn modes(
     Ok(fs_modal::slice_window(&model.k, &model.m, window, opts)?)
 }
 
+/// Fraction of each mode's elastic energy in one additive stiffness component.
+/// For a mass-normalized mode of `total`, the two half factors cancel and the
+/// fraction is φᵀ K_part φ / λ. For example, assemble a skin without ribs or
+/// applied tension to isolate loss in the skin. Only the total inertia enters.
+///
+/// The caller supplies modes of this assembly and a positive semidefinite
+/// part in the same coordinates. The per-mode check cannot certify that
+/// decomposition or resolve cross terms between nearly degenerate modes.
+///
+/// # Errors
+/// Refuses mismatched reductions, nonpositive frequencies, non-unit modal
+/// masses, and nonfinite or out-of-range fractions. No fraction is clipped.
+pub fn modal_stiffness_shares(
+    total: &PlateModel,
+    part: &PlateModel,
+    modes: &[ModePair],
+) -> Result<Vec<f64>, PlateError> {
+    let n = total.free;
+    if n == 0
+        || part.free != n
+        || total.dof_map != part.dof_map
+        || [&total.m, &total.k, &part.k]
+            .iter()
+            .any(|a| a.nrows() != n || a.ncols() != n)
+    {
+        return Err(PlateError::BadConstraint {
+            what: "stiffness component must use the same reduced plate coordinates",
+        });
+    }
+    let mut product = vec![0.0; n];
+    // Identical forms give unity even when the Ritz value differs by
+    // roundoff from a second evaluation of the full quadratic form.
+    let whole = total.k == part.k;
+    modes
+        .iter()
+        .map(|mode| {
+            if mode.phi.len() != n || !mode.lambda.is_finite() || mode.lambda <= 0.0 {
+                return Err(PlateError::BadConstraint {
+                    what: "expected a positive-frequency mode of the full plate",
+                });
+            }
+            let mut quadratic = |operator: &Csr| {
+                operator.spmv(&mode.phi, &mut product);
+                mode.phi
+                    .iter()
+                    .zip(&product)
+                    .map(|(a, b)| a * b)
+                    .sum::<f64>()
+            };
+            let mass = quadratic(&total.m);
+            if !mass.is_finite() || (mass - 1.0).abs() > f64::EPSILON.sqrt() {
+                return Err(PlateError::BadConstraint {
+                    what: "component energy requires modes normalized to the total mass",
+                });
+            }
+            let energy = quadratic(&part.k);
+            if whole {
+                if !energy.is_finite() || energy <= 0.0 {
+                    return Err(PlateError::BadSection {
+                        what: "positive-frequency mode requires positive elastic energy",
+                    });
+                }
+                return Ok(1.0);
+            }
+            let share = energy / mode.lambda;
+            if !(0.0..=1.0).contains(&share) {
+                return Err(PlateError::BadSection {
+                    what: "modal stiffness fraction outside [0, 1]",
+                });
+            }
+            Ok(share)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1964,6 +2058,23 @@ mod tests {
     }
 
     #[test]
+    fn dkt_preserves_unpaired_constitutive_terms() {
+        let x = [0.1, 1.3, 0.4];
+        let y = [-0.2, 0.1, 0.9];
+        let mut d = [0.0; 9];
+        d[1] = 1.0;
+        let (k, _) = dkt_stiffness(&x, &y, &d, 0).unwrap();
+        d.swap(1, 3);
+        let (kt, _) = dkt_stiffness(&x, &y, &d, 0).unwrap();
+        assert_ne!(k, kt);
+        for r in 0..9 {
+            for c in 0..9 {
+                assert_eq!(k[r * 9 + c], kt[c * 9 + r]);
+            }
+        }
+    }
+
+    #[test]
     fn element_rigid_body_and_constant_curvature_patch_tests() {
         // Deliberately irregular triangle.
         let x = [0.1, 1.3, 0.4];
@@ -1974,8 +2085,11 @@ mod tests {
         // Symmetry.
         for r in 0..9 {
             for c in 0..9 {
-                let s = (ke[r * 9 + c] - ke[c * 9 + r]).abs();
-                assert!(s < 1e-6 * ke[0].abs().max(1.0), "K symmetry at ({r},{c})");
+                assert_eq!(
+                    ke[r * 9 + c].to_bits(),
+                    ke[c * 9 + r].to_bits(),
+                    "K symmetry at ({r},{c})"
+                );
             }
         }
         // Rigid-body motions: w = 1; w = x (wx = 1); w = y (wy = 1) — zero
@@ -2554,9 +2668,9 @@ mod tests {
             eccentricity: f64::midpoint(h, bd),
             density: rho,
         };
-        // Two mesh densities; the coarse node grid is a subset of the fine
-        // one (24 = 2·12), so MAC pairing works on shared nodal w samples.
-        let (nx_c, nx_f) = (12usize, 24usize);
+        // Three mesh densities (12, 18, 24); 24 = 2*12 so MAC pairing works on
+        // shared nodal w samples, and 18 verifies monotonic refinement.
+        let (nx_c, nx_m, nx_f) = (12usize, 18usize, 24usize);
         let window = {
             let lo = 2.0 * std::f64::consts::PI * 400.0;
             let hi = 2.0 * std::f64::consts::PI * 1700.0;
@@ -2589,15 +2703,30 @@ mod tests {
                 .iter()
                 .map(|m| m.lambda.sqrt() / (2.0 * std::f64::consts::PI))
                 .collect();
-            let shapes = rep
-                .modes
-                .iter()
-                .map(|m| sample_w(&model, &m.phi, nx, nx, nx / nx_c))
-                .collect();
+            let shapes = if nx % nx_c == 0 {
+                rep.modes
+                    .iter()
+                    .map(|m| sample_w(&model, &m.phi, nx, nx, nx / nx_c))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (freqs, shapes)
         };
         let (freq_c, shape_c) = run(nx_c);
+        let (freq_m, _) = run(nx_m);
         let (freq_f, shape_f) = run(nx_f);
+        for m in 0..5 {
+            let d_cm = (freq_m[m] - freq_c[m]).abs();
+            let d_mf = (freq_f[m] - freq_m[m]).abs();
+            assert!(
+                d_mf < d_cm,
+                "mode {m} must refine monotonically across 12/18/24: c={:.2}, m={:.2}, f={:.2}",
+                freq_c[m],
+                freq_m[m],
+                freq_f[m]
+            );
+        }
         // MAC pairing table: pair each of the first five fine-mesh modes
         // with its best coarse-mesh partner. The pairing must be
         // order-preserving (no mode crossing between densities) and strong
@@ -2628,11 +2757,10 @@ mod tests {
             last_pair = Some(best);
             let rel_theory = (freq_f[m] - oh_theory[m]).abs() / oh_theory[m];
             let rel_exp = (freq_f[m] - oh_experiment[m]).abs() / oh_experiment[m];
-            // Authored acceptance: 8% of the Olson–Hazell THEORY column.
-            // The model boundary earns the envelope: bending-only DKT with
-            // a full-composite parallel-axis rib (no membrane DOFs) plus
-            // lumped translational rib mass — the classical eccentric-beam
-            // idealization, not the papers' in-plane-coupled elements.
+            // Asserted Level-C acceptance against BOTH the Olson-Hazell theory
+            // column and the published holographic experiment column (bead
+            // frankensim-rc-1109-root-3gc12.14.3): 8% covers experimental
+            // uncertainty plus bending-only DKT eccentric-rib model-form offset.
             assert!(
                 rel_theory < 0.08,
                 "mode {m}: {:.1} Hz vs Olson–Hazell theory {:.1} Hz ({:.1}%)",
@@ -2640,16 +2768,24 @@ mod tests {
                 oh_theory[m],
                 100.0 * rel_theory
             );
+            assert!(
+                rel_exp < 0.08,
+                "mode {m}: {:.1} Hz vs Olson–Hazell experiment {:.1} Hz ({:.1}%)",
+                freq_f[m],
+                oh_experiment[m],
+                100.0 * rel_exp
+            );
             {
                 use core::fmt::Write as _;
                 write!(
                     rows,
-                    "{}{{\"mode\":{},\"freq_hz\":{:.1},\"coarse_hz\":{:.1},\"mac\":{:.4},\
+                    "{}{{\"mode\":{},\"freq_hz\":{:.1},\"medium_hz\":{:.1},\"coarse_hz\":{:.1},\"mac\":{:.4},\
                      \"oh_theory_hz\":{:.1},\"oh_experiment_hz\":{:.1},\
                      \"rel_err_theory\":{:.4},\"rel_err_experiment\":{:.4}}}",
                     if m == 0 { "" } else { "," },
                     m + 1,
                     freq_f[m],
+                    freq_m[m],
                     freq_c[best],
                     best_mac,
                     oh_theory[m],

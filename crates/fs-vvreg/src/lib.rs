@@ -38,12 +38,24 @@ mod seed;
 /// (music bead 3ez8g.1.1).
 pub mod acoustic;
 
+/// Committed instrument grade ledger and per-family held-out note split
+/// validation (bead `frankensim-rc-1109-root-3gc12.12.4`).
+pub mod grade_ledger;
+
 /// Adversarial thermal validation cases and honesty-first assessment.
 pub mod adversarial;
+
+/// Level-D blind held-out protocol with preregistration and typestate one-way
+/// unlock enforcement (bead `frankensim-extreal-program-f85xj.4.9`).
+pub mod blind_protocol;
 
 /// Versioned, evidence-bearing validation datasets with fail-closed partition
 /// and context-of-use queries.
 pub mod corpus;
+
+/// Retained Level-C published-experiment validation receipts and known-red
+/// comparison registry (bead `frankensim-rc-1109-root-3gc12.14.3`).
+pub mod level_c_receipts;
 
 /// Purpose-typed corpus access, transitive calibration taint, and versioned
 /// repartition receipts.
@@ -70,6 +82,10 @@ pub mod wf_level_a;
 /// Level-B thermal cross-code frozen references with fail-closed
 /// spec-echo and mesh-parity binding.
 pub mod thermal_level_b;
+
+/// Level-B convection cross-code refinement ladders (D3Q19 LBM + FV vs
+/// `fs-convection` cards) with fail-closed manifest verification.
+pub mod convection_level_b;
 
 /// Versioned standards-edition, source-lineage, and derived-rule manifest.
 pub mod standards;

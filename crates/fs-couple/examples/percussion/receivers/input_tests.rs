@@ -69,7 +69,7 @@ fn option_and_actual_commands_reject_conflicts_before_instrument_construction() 
         "--microphone-spec".into(),FILE.into()]).unwrap_err().to_string();
     assert!(error.contains("supplies every receiver"),"{error}");
     let error=crate::hihat::run(vec!["hihat-mic".into(),"missing-instrument.fshh".into(),
-        "--microphone-spec".into(),FILE.into(),"--microphone-right".into(),"0,0,0.1".into()]).unwrap_err().to_string();
+        "--microphone-spec".into(),FILE.into(),"--microphone-right".into(),"0,0,0.1".into()],None).unwrap_err().to_string();
     assert!(error.contains("supplies every receiver"),"must refuse conflict before reading missing instrument: {error}");
 }
 
@@ -89,7 +89,7 @@ fn file_selected_near_microphones_render_real_bem_fields_with_one_mechanical_clo
         body.potential=BodyPotential::Linear(vec![1000.0]);
         let system=ImpactSystem::new(vec![body],vec![],vec![],vec![],
             crate::config((frames*SUBSTEPS) as u64,MECHANICAL_DT)).unwrap();
-        Experiment{flexible_sticks:[None,None],mute:None,system:Mechanics::Reference(system),
+        Experiment{structural_mode_count:1,flexible_sticks:[None,None],mute:None,system:Mechanics::Reference(system),
             force:vec![0.0],stick_weight:1.0,second_stick:None,observer_a:vec![100.0],observer_b:vec![0.0],
             pressure:None,acoustics:Some(boundary),air:None,ambient:crate::ambient::Ambient::reference(),head_materials:[None,None]}
     };

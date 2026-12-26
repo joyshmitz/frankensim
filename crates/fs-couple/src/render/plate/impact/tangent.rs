@@ -12,11 +12,22 @@ pub(super) struct SharedStorage<T>(pub Rc<T>);
 impl<T: Storage> Storage for SharedStorage<T> {
     fn hamiltonian(&self,x:&[f64])->f64 { self.0.hamiltonian(x) }
     fn gradient(&self,x:&[f64],out:&mut[f64]) { self.0.gradient(x,out); }
+    fn continuous_tangent(&self) -> Option<&dyn fs_phs::ContinuousStorageTangent> {
+        self.0.continuous_tangent()
+    }
+    fn discrete_gradient_rule(&self) -> Option<&dyn fs_phs::ConstitutiveDiscreteGradient> {
+        self.0.discrete_gradient_rule()
+    }
     fn quadratic_part(&self)->Option<fs_phs::linear_exact::QuadraticPart> {
         self.0.quadratic_part()
     }
     fn midpoint_energy_remainder(&self,a:&[f64],b:&[f64],mid:&[f64])->Option<f64> {
         self.0.midpoint_energy_remainder(a,b,mid)
+    }
+}
+impl fs_phs::ContinuousStorageTangent for MechanicalStorage {
+    fn apply(&self, state: &[f64], direction: &[f64], out: &mut [f64]) -> bool {
+        self.hessian_vector(state, direction, out)
     }
 }
 impl BodyPotential {
@@ -45,8 +56,24 @@ impl MechanicalStorage {
         if x.len()!=expected || direction.len()!=expected || out.len()!=expected
             || x.iter().chain(direction).any(|v|!v.is_finite()) {return false;}
         out.fill(0.0);
+        let canonical = 2 * self.modes;
+        for i in 0..self.modes { out[2*i+1] = direction[2*i+1]; }
+        let felt_stiffness = |pad: &super::Pad, h: &fs_material::fiber::WoolFeltState| {
+            pad.spec.area_m2 / pad.spec.thickness_m
+                * pad.spec.law.tangent(pad.strain(x, self.modes), h)
+        };
+        // The initialized volume springs have finite coefficients. With
+        // every displacement and creep direction equal to +0, their
+        // directional strain is zero and the kinetic result is complete.
+        // Evaluate each live felt tangent so a bad trial still refuses.
+        if direction[..canonical].iter().step_by(2).chain(&direction[canonical..])
+            .all(|d| d.to_bits() == 0)
+        {
+            let history = self.histories.borrow();
+            return self.pads.iter().zip(history.iter()).all(|(p, h)| felt_stiffness(p, h).is_finite());
+        }
         let (mut q,mut d,mut hd)=([0.0;MAX_IMPACT_MODES],[0.0;MAX_IMPACT_MODES],[0.0;MAX_IMPACT_MODES]);
-        for i in 0..self.modes {q[i]=x[2*i];d[i]=direction[2*i];out[2*i+1]=direction[2*i+1];}
+        for i in 0..self.modes {q[i]=x[2*i];d[i]=direction[2*i];}
         // Mechanical potentials do not depend on momentum. Skip whole bodies
         // with a zero directional displacement, not tiny nonzero couplings.
         let mut offset=0;
@@ -69,8 +96,7 @@ impl MechanicalStorage {
                 dc-=direction[2*self.modes+pad.creep_start+i]/branch.stiffness_n_m.sqrt();
             }
             // fs-material owns both loading and conditioned unloading tangent.
-            let df=pad.spec.area_m2/pad.spec.thickness_m
-                *pad.spec.law.tangent(pad.strain(x,self.modes),h)*dc;
+            let df=felt_stiffness(pad,h)*dc;
             for (i,b) in pad.spec.weights.iter().enumerate() {hd[i]+=df*b;}
             for (i,branch) in pad.spec.creep.iter().enumerate() {
                 let index=2*self.modes+pad.creep_start+i;

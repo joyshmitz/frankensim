@@ -1,29 +1,17 @@
 //! Geometry-first grand-piano composition of existing FrankenSim owners.
 //! `cargo run --release -p fs-couple --example grand_piano -- --preset steinway-d --render piano.wav`
 //! Source-derived geometry is approximate, not a measured specimen digital twin.
-mod geometry;
-pub(crate) mod linear;
-mod board;
-mod board_geometry;
-mod crowned_board;
-mod steinway_d;
-mod steinway_scale;
+include!("../../blocks/impact_strings/assembly.rs");
 // --felt-pack-hammers. The default felt cards remain the steinway_scale ones.
 #[allow(dead_code)]
-mod hammer_felt;
-mod stretch_tuning;
-mod performance;
+#[path = "../../blocks/impact_strings/hammer_felt.rs"] mod hammer_felt;
+#[path = "../../blocks/impact_strings/stretch_tuning.rs"] mod stretch_tuning;
 use performance::midi;
-mod felt;
-pub(crate) mod engine;
-mod microphone;
-mod pressure_basis;
-pub(crate) mod audio;
-mod wav_output;
-mod hammer_materials;
-mod string_sections;
-mod string_polarization;
-mod cavity;
+#[path = "../../blocks/impact_strings/pressure_basis.rs"] mod pressure_basis;
+#[path = "../../blocks/impact_strings/wav_output.rs"] mod wav_output;
+#[path = "../../blocks/impact_strings/string_sections.rs"] mod string_sections;
+#[path = "../../blocks/impact_strings/string_polarization.rs"] mod string_polarization;
+#[path = "../../blocks/impact_strings/cavity.rs"] mod cavity;
 #[path = "../../src/bin/music_render/json.rs"]
 mod json;
 use json::json_string;
@@ -35,8 +23,7 @@ mod thermochemical;
 #[allow(dead_code)]
 #[path = "../../src/render/schedule/reed/field_input/tests/support.rs"]
 mod thermochemical_support;
-mod rayleigh_loading;
-mod ambient;
+#[path = "../../blocks/impact_strings/rayleigh_loading.rs"] mod rayleigh_loading;
 
 const USAGE: &str = "grand_piano [--render piano.wav] [--scale strings.csv]
     [--preset steinway-d] [--board board.csv | --board-geometry panel.fsb|panel.fss]
@@ -51,7 +38,7 @@ const USAGE: &str = "grand_piano [--render piano.wav] [--scale strings.csv]
     [--string-polarization bridge-frames.fspp]
     [--cavity enclosure.fspc] [--gas-record air.gas]
     [--gas-component SPECIES.pack NASA9.pack TRANSPORT.pack ... --gas-water none|ID --gas-phase frozen|liquid-water]
-    [--rayleigh-loading sides,min_hz,max_hz,samples]
+    [--rayleigh-loading sides,min_hz,max_hz,samples[,relative]]
     [--radiation-ports 1..128]
     [--concert-pitch 430..450 | --stretch-tuning 430..450 | --raw-tensions]
     [--mesh-divisions 4..32] [--dump-geometry panel.fsb] [--dump-obj soundboard.obj]
@@ -119,11 +106,10 @@ The optional FSB stiffener-mass row accepts lumped, consistent-hermite or
 consistent-eccentric. The last adds the supplied bending rotary and offset
 centroid inertia to Hermite translation; it does not infer torsional polar inertia.
 These opt-in corrections have not passed a perceptual similarity gate.
---acoustic-refinement-levels uniformly subdivides flat radiating triangles for
-Rayleigh integration, evaluating the same P1 or edge-cubic displacement field
-at every new point. It preserves the structural mesh, modes and bridge mechanics.
-Level 0 is unchanged; the 120000-point receiver budget still applies.
-Crowned fields and diagnostic-volume output are excluded.
+--acoustic-refinement-levels subdivides the Rayleigh integration triangles for
+flat P1, edge-cubic and projected crowned boards, including loaded equilibria.
+Every point samples the original displacement field. Levels 0..3 share the
+120000-point receiver budget. This option requires geometric pressure output.
 It uses Chabassier/Durufle's wrapped-string MODEL table (84 notes plus four
 estimated extensions), separate per-key hammer force and relaxation cards, and
 published shank geometry reduced to rigid rotation plus one bending coordinate.
@@ -229,7 +215,7 @@ Crowned structures retain 3-D motion, grain and eccentric ribs/bridges; their
 radiation is a projected flat-baffle approximation, not 3-D exterior BEM.
 Crown is reference geometry, not solved downbearing; see CROWNED_BOARD.md.
 The explicit frequency band ordinarily admits at most 128 board modes.
---board-reduction SPEC explicitly permits up to 512 source modes on a flat or crowned board.
+--board-reduction SPEC admits 512 source modes, or 1024 with octave-pod, on a flat or crowned board.
 SPEC is max_modes,keep_low_modes,Hz,... or
 adaptive,max_modes,keep_low_modes,tolerance,Hz,... (0 < tolerance < 1).
 It retains at most max_modes (1..128), including keep_low_modes exact low modes. Static and damped responses at 1..16 increasing target frequencies guide
@@ -246,6 +232,8 @@ SPEC pod,max_modes,keep_low_modes,count,top_hz instead keeps the leading proper
 orthogonal decomposition of every port's static and count (2..16) damped responses
 log-spaced from the first unprotected source mode to top_hz, which may exceed
 --board-band-hz: string partials drive the slice there too. See BOARD_REDUCTION.md.
+octave-pod,max_modes,keep_low_modes,count,top_hz reserves a direction per resolved
+source octave driven by the bridges, then fills the remaining rank by snapshot energy.
 Full projected wood damping, bridge motion and the
 radiating field stay in the same basis.
 For supplied downbearing, reduction uses the solved equilibrium tangent modes.
@@ -293,6 +281,8 @@ resonators that resolve the board's own travel time (spacing c/6D, D its largest
 extent); training samples must be that close, so 90-2400 Hz on the concert
 grand's 2.36 m board needs at least 193 samples. It is coupled on the mechanics clock. Supplied wood damping is
 treated as intrinsic; the front microphone remains a one-side observation.
+Append ,relative to require at most 2% complex and resistance error at each
+sampled frequency of a complete board load. All fits report these local errors.
 Two-sided loading excludes a sealed --cavity below the board. Crowned shells,
 diagnostic-volume output and unsupported work/rate/fit budgets refuse.
 Absent this option, pressure observation has no air backreaction. See
@@ -587,6 +577,7 @@ impl Options {
             if !geometric || options.render.is_none() || options.diagnostic_volume {
                 return Err("--rayleigh-loading requires a flat geometric pressure --render".into());
             }
+            load.validate_projection(options.radiation_ports)?;
             load.validate_clock(options.sample_rate, options.sample_rate * options.substeps as u32)?;
             if load.sides == 2 && options.cavity.is_some() {
                 return Err("two-sided Rayleigh loading conflicts with a sealed cavity below the board; use one exterior side".into());
@@ -610,7 +601,7 @@ impl Options {
         }
         if options.acoustic_refinement_levels > 3 || (seen.contains("--acoustic-refinement-levels")
             && (!geometric || options.render.is_none() || options.diagnostic_volume)) {
-            return Err("--acoustic-refinement-levels requires a flat P1 or edge-cubic geometric pressure render and levels 0..3".into());
+            return Err("--acoustic-refinement-levels requires a geometric pressure render and levels 0..3".into());
         }
         if options.equilibrate_board_mass && !geometric {
             return Err("--equilibrate-board-mass requires a flat geometric board".into());
@@ -852,7 +843,7 @@ fn prepare_instrument_with_admitted_materials(scale: Vec<geometry::Course>, mode
             },
         };
         engine::Instrument::new_with_string_damping(scale, modes, options.sample_rate,
-            options.substeps, options.modes, true, materials, Some(engine::ShankGeometry::published()),
+            options.substeps, options.modes, true, materials, Some(steinway_scale::link_geometry()),
             footprints.as_ref(), secondary, options.rt0425_string_damping)
     } else if let Some(materials) = imported {
         engine::Instrument::new_with_transverse_contact_geometry(scale, modes, options.sample_rate,
@@ -899,37 +890,33 @@ fn prepare_geometric_board_with_reduction(text: &str, keys: &[u8], band_hz: f64,
     acoustic_refinement_levels: usize, retain_motion: bool,
     reduction: Option<&board_geometry::ritz::RitzOptions>) -> Result<board_geometry::PreparedBoard, String> {
     prepare_geometric_board_with_source_ports(text, keys, band_hz, equilibrate_mass,
-        consistent_mass, edge_cubic_mass, acoustic_refinement_levels, retain_motion, reduction, None)
+        consistent_mass, edge_cubic_mass, acoustic_refinement_levels, retain_motion, reduction, None, &[])
 }
 #[allow(clippy::too_many_arguments)]
 fn prepare_geometric_board_with_source_ports(text: &str, keys: &[u8], band_hz: f64,
     equilibrate_mass: bool, consistent_mass: bool, edge_cubic_mass: bool,
     acoustic_refinement_levels: usize, retain_motion: bool,
     reduction: Option<&board_geometry::ritz::RitzOptions>,
-    frames: Option<&[board_geometry::motion::SourceBridgeFrame]>) -> Result<board_geometry::PreparedBoard, String> {
-    if let Some(reduction) = reduction {
-        if crowned_board::is_crowned(text) {
-            if equilibrate_mass || consistent_mass || edge_cubic_mass || acoustic_refinement_levels != 0 {
-                return Err("flat-board mass controls require a flat geometric board".into());
-            }
-            return crowned_board::CrownedBoard::read(text)?
-                .prepare_reduced_with_ports(keys, band_hz, retain_motion, reduction, frames);
-        }
-        return board_geometry::BoardGeometry::read(text)?
-            .with_acoustic_refinement(acoustic_refinement_levels)?
-            .prepare_reduced_with_ports(keys, band_hz, retain_motion, equilibrate_mass,
-                consistent_mass, edge_cubic_mass, reduction, frames);
-    }
+    frames: Option<&[board_geometry::motion::SourceBridgeFrame]>,
+    wave_keys: &[u8]) -> Result<board_geometry::PreparedBoard, String> {
     if crowned_board::is_crowned(text) {
-        if equilibrate_mass || consistent_mass || edge_cubic_mass || acoustic_refinement_levels != 0 {
+        if equilibrate_mass || consistent_mass || edge_cubic_mass {
             return Err("flat-board mass controls require a flat geometric board".into());
         }
-        let geometry = crowned_board::CrownedBoard::read(text)?;
-        if retain_motion { geometry.prepare_with_motion(keys, band_hz) }
+        let geometry = crowned_board::CrownedBoard::read(text)?
+            .with_acoustic_refinement(acoustic_refinement_levels)?;
+        if let Some(reduction) = reduction {
+            geometry.prepare_reduced_with_ports(keys, band_hz, retain_motion, reduction, frames)
+        } else if retain_motion { geometry.prepare_with_motion(keys, band_hz) }
         else { geometry.prepare(keys, band_hz) }
     } else {
         let geometry=board_geometry::BoardGeometry::read(text)?
             .with_acoustic_refinement(acoustic_refinement_levels)?;
+        if let Some(reduction) = reduction {
+            let geometry = if frames.is_none() { geometry.with_axial_reduction_keys(wave_keys)? } else { geometry };
+            return geometry.prepare_reduced_with_ports(keys, band_hz, retain_motion, equilibrate_mass,
+                consistent_mass, edge_cubic_mass, reduction, frames);
+        }
         if retain_motion && edge_cubic_mass { geometry.prepare_with_motion_edge_cubic_transverse_mass(keys,band_hz,equilibrate_mass) }
         else if retain_motion && consistent_mass { geometry.prepare_with_motion_consistent_transverse_mass(keys,band_hz,equilibrate_mass) }
         else if retain_motion && equilibrate_mass { geometry.prepare_with_motion_mass_equilibrated(keys,band_hz) }
@@ -1204,8 +1191,8 @@ fn render_with_cavity(path: &str, scale: Vec<geometry::Course>, modes: &[linear:
     let mut trace_frame = 0;
     stream.set_horizon(u64::from(count));
     let start = std::time::Instant::now();
-    for block in pressure.chunks_mut(256*channels) {
-        if bridge_velocity.is_some() || modal_pressure.is_some() {
+    if bridge_velocity.is_some() || modal_pressure.is_some() {
+        for block in pressure.chunks_mut(256*channels) {
             for frame in block.chunks_mut(channels) {
                 stream.render_interleaved_block(frame).map_err(|e| e.to_string())?;
                 if let (Some(row), Some(velocity)) = (&bridge_row, &mut bridge_velocity) {
@@ -1225,9 +1212,9 @@ fn render_with_cavity(path: &str, scale: Vec<geometry::Course>, modes: &[linear:
                 }
                 trace_frame += 1;
             }
-        } else {
-            stream.render_interleaved_block(block).map_err(|e| e.to_string())?;
         }
+    } else {
+        stream.render_interleaved_block(&mut pressure).map_err(|e| e.to_string())?;
     }
     let elapsed = start.elapsed().as_secs_f64();
     let peak = pressure.iter().fold(0.0_f64, |a, p| a.max(p.abs()));
@@ -1384,7 +1371,7 @@ fn run_with(args: &[String]) -> Result<(), String> {
             options.board_band_hz, options.equilibrate_board_mass, options.consistent_board_mass,
             options.edge_cubic_board_mass, options.acoustic_refinement_levels,
             polarization.is_some() || cavity.is_some() || want_slopes || want_axial,
-            options.board_reduction.as_ref(), source_ports.as_deref())?;
+            options.board_reduction.as_ref(), source_ports.as_deref(), &axial_keys)?;
         let projected = polarization.as_ref().map(|spec|
             spec.project(&scale, &prepared.modes, prepared.motion.as_ref())).transpose()?;
         let cavity = cavity.as_ref().map(|spec| spec.project(&prepared)).transpose()?;
@@ -1493,56 +1480,56 @@ fn main() {
 }
 
 /// The command line, for a host that compiles these sources as a module and installs an accelerator
-/// first (apps/instrument-lab/render-gpu-piano).
+/// first (crates/fs-modal-accelerator).
 #[allow(dead_code)]
 pub(crate) fn cli_main(args: &[String]) -> Result<(), String> { run_with(args) }
 
 #[cfg(test)]
-#[path = "rayleigh_loading_render_tests.rs"]
+#[path = "../../blocks/impact_strings/rayleigh_loading_render_tests.rs"]
 mod rayleigh_loading_render_tests;
 
 #[cfg(test)]
-#[path = "wav_output_render_tests.rs"]
+#[path = "../../blocks/impact_strings/wav_output_render_tests.rs"]
 mod wav_output_render_tests;
 
 #[cfg(test)]
-#[path = "ambient_render_tests.rs"]
+#[path = "../../blocks/impact_strings/ambient_render_tests.rs"]
 mod ambient_render_tests;
 
 #[cfg(test)]
-#[path = "cavity_render_tests.rs"]
+#[path = "../../blocks/impact_strings/cavity_render_tests.rs"]
 mod cavity_render_tests;
 
 #[cfg(test)]
-#[path = "board_reduction_render_tests.rs"]
+#[path = "../../blocks/impact_strings/board_reduction_render_tests.rs"]
 mod board_reduction_render_tests;
 
 #[cfg(test)]
-#[path = "string_polarization_render_tests.rs"]
+#[path = "../../blocks/impact_strings/string_polarization_render_tests.rs"]
 mod string_polarization_render_tests;
 
 #[cfg(test)]
-#[path = "string_stretching_render_tests.rs"]
+#[path = "../../blocks/impact_strings/string_stretching_render_tests.rs"]
 mod string_stretching_render_tests;
 
 #[cfg(test)]
-#[path = "longitudinal_render_tests.rs"]
+#[path = "../../blocks/impact_strings/longitudinal_render_tests.rs"]
 mod longitudinal_render_tests;
 
 #[cfg(test)]
-#[path = "felt_damper_render_tests.rs"]
+#[path = "../../blocks/impact_strings/felt_damper_render_tests.rs"]
 mod felt_damper_render_tests;
 
 #[cfg(test)]
-#[path = "hammer_footprint_render_tests.rs"]
+#[path = "../../blocks/impact_strings/hammer_footprint_render_tests.rs"]
 mod footprint_render_tests;
 
 #[cfg(test)]
-#[path = "hammer_profile_render_tests.rs"]
+#[path = "../../blocks/impact_strings/hammer_profile_render_tests.rs"]
 mod hammer_profile_render_tests;
 
 #[cfg(test)]
-#[path = "crowned_render_tests.rs"]
+#[path = "../../blocks/impact_strings/crowned_render_tests.rs"]
 mod crowned_render_tests;
 
 #[cfg(test)]
@@ -2388,5 +2375,5 @@ mod render_tests {
 }
 
 #[cfg(test)]
-#[path = "string_render_tests.rs"]
+#[path = "../../blocks/impact_strings/string_render_tests.rs"]
 mod string_render_tests;

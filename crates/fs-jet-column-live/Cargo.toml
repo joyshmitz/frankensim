@@ -1,0 +1,35 @@
+[package]
+name = "fs-jet-column-live"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Moving slot jet coupled to a vented elastic duct and retarded pressure receivers"
+
+[package.metadata.frankensim]
+layer = "L3"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+# Leaf modules have full-workspace tests. Exercise this binding through
+# the public buffer API in integration tests.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+fs-biomech = { path = "../fs-biomech" }
+fs-control = { path = "../fs-control" }
+fs-math = { path = "../fs-math" }
+random = { package = "fs-rand", path = "../fs-rand" }
+
+[features]
+live-noise = []
+
+[profile.release]
+# One Wasm voice per instance. Cross-module inlining in the substep loop.
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

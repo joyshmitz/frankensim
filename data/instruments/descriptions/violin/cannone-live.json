@@ -1,0 +1,88 @@
+{
+  "provenance": "Il Cannone Concert, BWV 1004. Scan registration, uniform ebony pivoting at the tailgut. The brass sleeve mass and position are fitted choices (bar 99), not measurements. Return factors and spreading are loss assumptions.",
+  "bridge": [[-0.01701,-0.051375,-0.106262937],[-0.00526,-0.054375,-0.106262937],[0.00599,-0.053125,-0.106262937],[0.01724,-0.049375,-0.106262937]],
+  "nut": [[-0.00393,-0.00935,0.214],[0.00195,-0.00864,0.2219],[0.00759,-0.00805,0.2221],[0.01254,-0.00685,0.2219]],
+  "radii": [0.00040275,0.000399,0.0003405,0.000132],
+  "bow_offsets_m": [0.01690406,0.00529954,-0.00557650,-0.01690406],
+  "board_m": 0.328,
+  "nut_spacing_m": 0.0057,
+  "clearance_slope": 0.014,
+  "tailpiece": {"length_m": 0.105, "volume_m3": 0.0000137065, "density_kg_m3": 1210},
+  "max_normal_load_n": 2.3,
+  "supports": {
+    "source": "Jaw and shoulder contact centres from the posed study in scan axes. The specimen has no player or chin rest. Assumed circular footprints, bulk density and Poisson ratio. Parallel shear wave speeds for masseter and trapezius in healthy volunteers from https://pmc.ncbi.nlm.nih.gov/articles/PMC5886310/ serve as proxies in a passive isotropic half-space. They do not measure the assembled support through skin or clothing.",
+    "density_kg_m3": 1000, "poisson": 0.49,
+    "jaw": {"centre_m": [-0.0344,-0.0149,-0.2235], "radius_m": 0.016, "speed_m_s": 2.45},
+    "shoulder": {"centre_m": [0.0217,0.0324,-0.2132], "radius_m": 0.024, "speed_m_s": 3.20}
+  },
+  "hold": {
+    "source": "Ablitzer et al., Table III, bow B1 https://dael.euracoustics.org/bin/EAA/aaua_dl?document_id=65217#page=8. Mass and balance only. The mounting, grip and opposition describe a study posture. The heel and winding dimensions follow the bow in luthier.ts.",
+    "mass_kg": 0.06079, "balance_m": 0.253, "heel_m": 0.051,
+    "bounce": {
+      "source": "Study inertia about the thumb. Some Physical Properties of the Modern Violin Bow, section 4, https://knutsacoustics.com/files/some-bow-properties-cism.pdf#page=6 gives 0.0053 kg m² as a representative value for 60 g with a 190 mm balance arm. The player chooses the ready height and recovery time scale.",
+      "flexure": "Same study, section 4.1. Askenfelt's 0.77 N for 1 mm of central deflection on a tensioned student bow gives a small-motion secant of 770 N/m. Assume a finished stick Q of 160 within the reported 80 to 250, with 20 times the damping in the hand. Section 4.4 supplies the example 12% starting distance on the low string. These are representative inputs from different bows.",
+      "inertia_kg_m2": 0.0053, "lift_m": 0.0025, "return_s": 0.036,
+      "midspan_n_m": 770, "held_q": 8
+    },
+    "tilt_degrees": 30, "thumb_m": 0.010, "moment_limit_nm": 0.72,
+    "sweep_speed_mps": 2.25, "wrist_extension_m": 0.04,
+    "sites_m": [0.055,0.026,0.004,-0.023],
+    "contact": "Fingers 1 to 3 curl over the cane. The little fingertip balances the handle on top of the stick. See Simon Fischer on the first finger (https://www.simonfischeronline.com/uploads/5/7/7/9/57796211/145bow_hold.pdf) and the little finger (https://www.simonfischeronline.com/uploads/5/7/7/9/57796211/musicians_hand_chapter-2.pdf#page=11). Span, height, lever arms, angles and preloads are playing choices.",
+    "base_degrees": [-4,-6,-5], "bearing_degrees": [33,41,44,0],
+    "little_span_drop_m": [0.051,0.020],
+    "cane_height_m": [0.0195,0.0212,0.0223,0.0233],
+    "cane_radius_m": [0.0049,0.0052,0.0052,0.0042],
+    "preload_n": [0.38,0.78,0.52,0.48],
+    "thumb_rest_n": 0.45, "opposition": 0.35,
+    "support_m": [[0.076,0.030],[0.080,0.049]]
+  },
+  "recital_fingers": {
+    "base_degrees": [-8,-10,-8], "bearing_degrees": [40,48,51,0],
+    "source": "A more curved hold on the same stick for the planned chord sweeps. The live player starts with a shallower curl for the first low attack."
+  },
+  "ring_seconds": 12,
+  "midi": {
+    "calibration": "UNCALIBRATED. All entries are operating choices for the live player. Times refer to the 48 kHz output clock.",
+    "key": "55–88, G3 to E6. Choose the highest available string that can reach the stop, with held fingers occupying strings in chords.",
+    "velocity": "64 restores the slider settings. Below it a shared bow slows linearly toward 0.075 m/s and weight toward 0.6 times the resting load. The independent draws retain a 0.13 m/s minimum. Above 64 approach 0.6 m/s and 1.3 times the resting load.",
+    "release_velocity": "The leading key takes 0–30 ms longer to lift for a slower release. A replacement note can interrupt it.",
+    "pressure": "Channel and key aftertouch add up to half the bow load. Limit combined pressure to 0.5–1.5 times the study load.",
+    "bend": "Move the stop within one octave, crossing strings as needed. Two semitones on an ordinary channel, MPE members start at 48. RPN 0 changes the range.",
+    "CC1_33": "Add wrist vibrato up to full excursion.",
+    "CC2_34": "Breath takes over the effort commanded by key velocity.",
+    "CC11_43": "Scale effort by expression before deriving draw speed and load.",
+    "CC64": "Hold from half travel. Below halfway, reduce the leading release velocity by twice the pedal fraction.",
+    "CC66": "Hold only keys caught at pedal-down.",
+    "CC67": "Reduce weight continuously by up to 35 percent.",
+    "CC68": "Request a connected bow while the pedal is down.",
+    "CC74": "Choose the ribbon station from 42 to 20 mm from the bridge. The neutral value returns control to the arm.",
+    "CC92": "In Melody or Solo with One bow, 1–127 requests 5–13 strokes per second on the next attack. Change the rate during tremolo. Zero restores the panel choice. CC 68 takes priority on a new strike.",
+    "MPE": "Shared MIDI zones supply member and manager controls. The latest key directs the single bow. A port that plays no notes can supply pedals or breath. CC 120 or CC 123 on a manager ends the zone. All off keeps the negotiated zones and bend ranges."
+  },
+  "player": {
+    "source": "Authored motor commands for a study player, with assumed reach and grip, not measurements of Paganini or Perlman. References describe the gestures. Durations, travel and forces are playing choices in fs-sliding-spans, not fitted audio.",
+    "legato": "Overlap while the arm continues. Re-striking a held pitch requests a fresh draw. CC 68 connects successive keys.",
+    "detache": "Alternate strokes within the available ribbon. Schoonderwaldt, bowing gestures, https://viennatalk.mdw.ac.at/papers/Pap_01_11_Schoonderwaldt.pdf",
+    "martele": "Catch at rest, relax the index as the grip accelerates and brake after the draw. Simon Fischer, Martele, https://www.simonfischeronline.com/uploads/5/7/7/9/57796211/156_martel%C3%A9.pdf",
+    "staccato": "A sequence of short stopped strokes in the same direction until the next one needs more room.",
+    "spiccato": "Release the bow from above the string on each fresh note. Reverse between notes and draw into contact during the drop. The grip balances the bow on contact and catches it on the way back up. The tensioned hair and string supply the reaction.",
+    "tremolo": "Measured bowed tremolo, five to thirteen short draws per second of playing time. The left finger holds while the arm turns. Starts at eight, equivalent to sixteenth notes at 120 bpm.",
+    "portato": "A small pulse of the bow hand for each fresh finger while drawing in one direction until the available hair runs out. For portato and measured bowed tremolo see https://www.vsl.co.at/academy/strings/violin.",
+    "release": "After the last key in One bow, keep the stopping finger down for the first 165 ms of the bow lift. Ease the flexor load off over 190 ms. After 3 s of rest bring the fingers back with 0.15 N of load. A new note interrupts the gesture. These timings and forces are playing choices. The supports and the moving pads determine how the strings decay within the twelve-second budget."
+  },
+  "band": {
+    "source": "Pitteroff and Woodhouse, Acustica (1998), horsehair card. Each half is a separate unbonded bundle. Viscosity and Q use the Concert reduction.",
+    "length_m": 0.65, "width_m": 0.01,
+    "strip_mass_kg": 0.00225, "density_kg_m3": 1100, "strip_tension_n": 30,
+    "fibres_per_strip": 100, "young_pa": 9e9, "viscosity_pa_s": 1146268.288196476,
+    "quality": 20, "modes": 64
+  },
+  "afterlength_m": 0.055,
+  "sleeve": {"string": 0, "distance": 0.034, "mass": 0.00022015405392517928},
+  "return": {"tail": 0.998, "nut": 0.997, "pad": 0.989, "spreading": 0.13},
+  "body_modes": 178,
+  "graduated": {
+    "body_modes": 276, "cavity_hz": 6200,
+    "source": "Il Cannone scan, tapered bridge and moving neck. The plate densities and graduation ranges follow the 1704 Betts CT study, with assumed zoning on the Guarneri outline. See data/instruments/phrases/bwv1004.md."
+  }
+}

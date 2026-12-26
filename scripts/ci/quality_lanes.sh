@@ -12,6 +12,9 @@
 #      its rounding mechanisms.
 #   4. FS-WASM STANDALONE: the nested fs-wasm workspace (native unit
 #      tests; the browser build itself stays a wasm-pack lane).
+#   5. PERCUSSION AUDIO: fast descriptor, reference and bench regression tests;
+#      physical renders remain an explicit, bounded per-piece lane.
+#   6. INSTRUMENT DESCRIPTIONS: string and flue cards and gesture schedules.
 #
 # Every lane writes its COMPLETE log and a provisional JSONL verdict to a
 # unique run directory. The terminal seal binds all preceding rows to root +
@@ -191,6 +194,26 @@ if [[ "$CONFIRMED_HEAD" != "$HEAD_SHA" \
   exit 1
 fi
 PROVENANCE_STATE="provisional"
+
+# ---- Percussion measurements and acceptance refusals (no physical renders) ----
+PERCUSSION_TEST_LOG="$LOG_DIR/percussion-audio-tests.log"
+if bash scripts/ci/percussion_audio.sh --tests-only >"$PERCUSSION_TEST_LOG" 2>&1; then
+  row "percussion-audio-tests" "pass" \
+    "descriptor, reference and bench regressions; no acoustic qualification" "$PERCUSSION_TEST_LOG"
+else
+  row "percussion-audio-tests" "fail" \
+    "percussion benchmark tests failed or exceeded their time budget" "$PERCUSSION_TEST_LOG"
+  FAILURES=$((FAILURES + 1))
+fi
+
+DESCRIPTION_LOG="$LOG_DIR/instrument-descriptions.log"
+if (cd apps/instrument-lab/tools && python3 -B -S -m unittest -v \
+    test_string_instrument_description test_flue_instrument_description test_performance_cli) >"$DESCRIPTION_LOG" 2>&1; then
+  row "instrument-descriptions" "pass" "string and flue performance cards" "$DESCRIPTION_LOG"
+else
+  row "instrument-descriptions" "fail" "instrument description tests failed" "$DESCRIPTION_LOG"
+  FAILURES=$((FAILURES + 1))
+fi
 
 # ---- Lane set derived from cargo metadata (all required-feature targets) ----
 LANES_FILE="$LOG_DIR/gated_lanes.tsv"
@@ -404,6 +427,26 @@ if [[ -f "crates/fs-flyer-wasm/Cargo.toml" ]]; then
   fi
 fi
 
+# ---- kitchen-lab engine-run wasm32 guard (bead frankensim-jm0o9.2.4): engine-run
+# compiles fs-cli's kitchen files unchanged through #[path], so a native edit can
+# break the browser build. Runs inside engine-run so its own .cargo/config.toml
+# applies, with its committed lock. The native half (crates, crate:: paths, no
+# clock, thread or cfg switch) is crates/fs-cli/tests/kitchen_browser_guards.rs. ----
+KITCHEN_W32_LOG="$LOG_DIR/kitchen-engine-run-wasm32.log"
+if [[ -f "apps/kitchen-lab/engine-run/Cargo.toml" ]]; then
+  if ! rustup target list --installed 2>/dev/null | grep -q '^wasm32-unknown-unknown$'; then
+    printf '%s\n' "required Rust target wasm32-unknown-unknown is not installed" >"$KITCHEN_W32_LOG"
+    row "kitchen-engine-run-wasm32" "fail" "wasm32-unknown-unknown target missing" "$KITCHEN_W32_LOG"
+    FAILURES=$((FAILURES + 1))
+  elif (cd apps/kitchen-lab/engine-run && env CARGO_TARGET_DIR="$QUALITY_TARGET_DIR" \
+      cargo check --locked --target wasm32-unknown-unknown) >"$KITCHEN_W32_LOG" 2>&1; then
+    row "kitchen-engine-run-wasm32" "pass" "kitchen modules check clean on wasm32" "$KITCHEN_W32_LOG"
+  else
+    row "kitchen-engine-run-wasm32" "fail" "kitchen browser build broken on wasm32 — see full log" "$KITCHEN_W32_LOG"
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+
 # ---- fs-flyer-wasm: Wright Flyer browser boundary (bead wf-root-guzez.1.3) ----
 # Same standalone-workspace doctrine as fs-wasm: native tests + a nested-lock
 # drift gate (a build that mutates the reviewed lock fails the lane).
@@ -529,6 +572,21 @@ root = pathlib.Path(".")
 patterns = (
     ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
     "constellation.lock", "scripts/ci/*.sh", "xtask/src/**/*.rs",
+    "apps/instrument-lab/tools/*percussion*.py",
+    "apps/instrument-lab/tools/*instrument_description.py",
+    "apps/instrument-lab/tools/test_performance_cli.py",
+    "apps/instrument-lab/tools/render_material_strings.py",
+    "apps/instrument-lab/tools/wind_phrase.py",
+    "data/instruments/descriptions/*/*.tsv", "data/instruments/descriptions/*/*.performance",
+    "data/instruments/descriptions/guitar/esteso-*", "data/instruments/descriptions/guitar/render.sh",
+    "data/instruments/geometry/tinwhistle-clare-d-davies2006/*.tsv",
+    "data/instruments/geometry/violin-cannone-guarneri-1743-esrf2026/shell-assembly-h6.tsv",
+    "data/instruments/geometry/guitar-esteso-1964-zimmer2024/shell-assembly-h12-bridge.tsv",
+    "crates/fs-couple/examples/material_strings/cannone-h6.assembly",
+    "crates/fs-couple/examples/material_strings/packs/*.fsmatpk",
+    "apps/instrument-lab/tools/instrgrade/kitdecay.py",
+    "data/instruments/percussion-*.json",
+    "crates/fs-couple/examples/percussion/estimated*",
     "tools/oracle/Cargo.toml", "tools/oracle/Cargo.lock",
     "tools/oracle/README.md", "tools/oracle/src/**/*.rs",
     "tools/cert-kernel/Cargo.toml", "tools/cert-kernel/Cargo.lock",
@@ -611,7 +669,7 @@ if [[ "$SNAPSHOT_AFTER" == "$SNAPSHOT_BEFORE" \
 fi
 
 python3 - "$HEAD_SHA" "$DIRTY" "$SNAPSHOT_BEFORE" "$SNAPSHOT_AFTER" \
-  "$CONSTELLATION_LOCK_HASH" "$((LANE_COUNT + 11))" "$FAILURES" "$LOG_DIR" <<'PY' | tee -a "$VERDICTS"
+  "$CONSTELLATION_LOCK_HASH" "$((LANE_COUNT + 13))" "$FAILURES" "$LOG_DIR" <<'PY' | tee -a "$VERDICTS"
 import json
 import sys
 

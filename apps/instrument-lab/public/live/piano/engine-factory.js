@@ -2,7 +2,28 @@
 // This chooses an existing WASM constructor, never a JavaScript audio resampler.
 import { gasSourcePacket } from '../gas-sources.js';
 
+// The embedded bank selector must never replace a prepared instrument.
+export function hasPreparation(options) {
+  return ['scaleCsv', 'stretchTuning', 'gas', 'gasSources', 'stringMaterials',
+    'stringStretching', 'damperSpecification', 'plainSteelWaves'].some(k => options[k] !== undefined);
+}
+
+// Rust reads the board format. Preserve the visible bytes of typed-array subviews.
+export function suppliedBoard(options) {
+  if (options.boardBytes === undefined) return null;
+  if (options.boardCoordinates !== undefined && options.boardCoordinates !== 0) {
+    throw new RangeError('boardBytes supplies the complete board; omit boardCoordinates or use 0');
+  }
+  const bytes = options.boardBytes instanceof ArrayBuffer ? new Uint8Array(options.boardBytes) : options.boardBytes;
+  if (!(bytes instanceof Uint8Array) || !(bytes.buffer instanceof ArrayBuffer)
+      || !bytes.byteLength || bytes.byteLength > 64 * 1024 * 1024) {
+    throw new RangeError('boardBytes must be a nonempty board file of at most 64 MiB');
+  }
+  return bytes;
+}
+
 export function createPianoEngine(Engine, sampleRate, options = {}, bytes = null) {
+  bytes = suppliedBoard(options) ?? bytes;
   const substeps = options.substeps === undefined ? 1 : Number(options.substeps);
   if (![1, 2, 4].includes(substeps) || !Number.isInteger(sampleRate)
       || sampleRate < 8000 || sampleRate * substeps > 192000) {
@@ -20,16 +41,91 @@ export function createPianoEngine(Engine, sampleRate, options = {}, bytes = null
   const limits = [budget(options.courseModeBudget, 'courseModeBudget'),
     budget(options.maxDynamicModes, 'maxDynamicModes'), Number(options.fullScalePa) || 0];
   const coords = Number(options.boardCoordinates) || 0;
+  if (options.receiversM !== undefined) {
+    const { receiversM, scaleCsv, publishedFelt, ...rest } = options;
+    if (substeps !== 1 || hasPreparation(rest))
+      throw new RangeError('paired piano output needs a single-rate board and standard atmosphere and materials');
+    if (!Array.isArray(receiversM) || receiversM.length !== 6 ||
+        !Array.from(receiversM).every(Number.isFinite) ||
+        (publishedFelt !== undefined && typeof publishedFelt !== 'boolean'))
+      throw new TypeError('expected two receiver positions in metres and an optional felt switch');
+    if (scaleCsv !== undefined && (typeof scaleCsv !== 'string' || !scaleCsv.trim()
+        || new TextEncoder().encode(scaleCsv).length > 256 * 1024))
+      throw new RangeError('scaleCsv requires nonempty text of at most 256 KiB');
+    const band = options.silentBankHz === undefined ? 600 : options.silentBankHz;
+    if (!Number.isFinite(band) || band < 0 || band > 600)
+      throw new RangeError('silentBankHz must be in [0, 600] Hz');
+    if (!bytes && (!Number.isInteger(coords) || coords < 0 || (coords > 16 && coords !== 32)))
+      throw new RangeError('paired receivers require an admitted board');
+    if (typeof Engine.spaced !== 'function')
+      throw new Error('the selected piano WASM does not support two receivers');
+    const engine = Engine.spaced(sampleRate, bytes ?? new Uint8Array(), bytes || coords === 32 ? 0 : coords,
+      ...limits, band, new Float64Array(receiversM), publishedFelt ?? false, scaleCsv ?? '');
+    const field = options.fieldBytes;
+    if (field !== undefined) {
+      try {
+        if (!bytes || !(field instanceof ArrayBuffer) || field.byteLength < 48 ||
+            new TextDecoder().decode(new Uint8Array(field, 0, 8)) !== 'FSFIELD1')
+          throw new TypeError('enclosed pressure needs a board and a prepared modal field');
+        const header = new DataView(field);
+        const modes = header.getUint32(8, true), frames = header.getUint32(12, true);
+        const offset = 48 + 8 * (9 + modes);
+        if (modes < 1 || modes > 128 || frames * modes * 2 > 6000000 ||
+            field.byteLength !== offset + 8 * modes * frames)
+          throw new RangeError('field exceeds the live budget or has the wrong shape');
+        engine.enclose(new Float64Array(field, 48, 9 + modes), new Float32Array(field, offset));
+      } catch (error) {
+        engine.free();
+        throw error;
+      }
+    }
+    return engine;
+  }
+  if (options.fieldBytes !== undefined)
+    throw new RangeError('fieldBytes requires paired receivers');
+  if (options.publishedFelt !== undefined)
+    throw new RangeError('publishedFelt requires the paired receiver constructor');
+  if (options.silentBankHz !== undefined) {
+    const hz = options.silentBankHz;
+    if (!Number.isFinite(hz) || hz < 0 || hz > 600) {
+      throw new RangeError('silentBankHz must be in [0, 600] Hz');
+    }
+    const prefix = options.boardCoordinates === undefined ? 0 : options.boardCoordinates;
+    if (bytes || !Number.isInteger(prefix) || prefix < 0 || (prefix > 16 && prefix !== 32)
+        || hasPreparation(options)) {
+      throw new RangeError('silentBankHz requires the unmodified embedded piano');
+    }
+    if (typeof Engine.embedded !== 'function') {
+      throw new Error('silentBankHz requires rebuilding the piano WASM with embedded bank selection');
+    }
+    return Engine.embedded(sampleRate, prefix === 32 ? 0 : prefix, ...limits, substeps, hz);
+  }
   const specifications = [];
-  if (options.stringStretching !== undefined) {
-    if (typeof options.stringStretching !== 'string' || !options.stringStretching.trim()
-        || new TextEncoder().encode(options.stringStretching).length > 64 * 1024) {
+  let stringStretching = options.stringStretching;
+  if (options.plainSteelWaves !== undefined) {
+    if (typeof options.plainSteelWaves !== 'boolean') {
+      throw new TypeError('plainSteelWaves must be a boolean');
+    }
+    if (options.plainSteelWaves && stringStretching !== undefined) {
+      throw new RangeError('plainSteelWaves and stringStretching cannot both be supplied');
+    }
+    if (options.plainSteelWaves) {
+      if (typeof Engine.supportsStringStretching !== 'function' || Engine.supportsStringStretching() !== true
+          || typeof Engine.plainSteelWavesSpec !== 'function') {
+        throw new Error('selected plain-steel longitudinal waves require rebuilding the piano WASM with plainSteelWavesSpec support');
+      }
+      stringStretching = Engine.plainSteelWavesSpec();
+    }
+  }
+  if (stringStretching !== undefined) {
+    if (typeof stringStretching !== 'string' || !stringStretching.trim()
+        || new TextEncoder().encode(stringStretching).length > 64 * 1024) {
       throw new RangeError('stringStretching must be nonempty reference specification text of at most 64 KiB');
     }
     if (typeof Engine.supportsStringStretching !== 'function' || Engine.supportsStringStretching() !== true) {
       throw new Error('selected nonlinear strings require rebuilding the piano WASM with stringStretching support');
     }
-    specifications.push(options.stringStretching);
+    specifications.push(stringStretching);
   }
   if (options.damperSpecification !== undefined) {
     if (typeof options.damperSpecification !== 'string' || !options.damperSpecification.trim()

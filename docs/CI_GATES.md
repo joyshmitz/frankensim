@@ -8,9 +8,8 @@ same change.
 
 ## DSR is the CI source of truth
 
-GitHub Actions is unavailable/throttled for this account, so FrankenSim uses
-DSR as the primary CI and release runner. Agents should use DSR instead of
-waiting on or citing GitHub Actions:
+FrankenSim uses DSR for all CI and release builds. Run the following commands
+from the canonical checkout on `main`.
 
 ```bash
 dsr repos info frankensim
@@ -18,19 +17,12 @@ dsr quality --tool frankensim
 dsr build frankensim --target darwin/arm64
 ```
 
-The GitHub workflow files remain in the repo as manual executable specs for the
-gate shape and as historical documentation. They are not automatic push/PR
-criteria.
-
-## Workflows
+## DSR commands
 
 | Workflow | Trigger | What it proves |
 | --- | --- | --- |
 | `dsr quality --tool frankensim` | manual DSR command | configured fmt, clippy `-D warnings`, workspace unit + conformance tests, xtask policy gates, constellation drift, required quality lanes, x86 cross-check; see the external-wrapper limitations below |
 | `dsr build frankensim --target darwin/arm64` | manual DSR command | native release artifact build for the configured Apple Silicon lane |
-| `ci.yml` | manual GitHub dispatch only | archived/manual version of the fmt, clippy, test, policy, and constellation gate shape |
-| `nightly.yml` | manual GitHub dispatch only | archived/manual version of the full dev/release suites and retained fs-ledger run record |
-| `ci-self-test.yml` | manual | meta-tests: injected failures demonstrably turn the gates red |
 
 ### ASCENT conformance profiles
 
@@ -333,6 +325,35 @@ test, bench, binary, and example target with `required-features` from locked
 Cargo metadata and checks/runs each target with its declared features and
 `--locked`.
 
+The required `percussion-audio-tests` lane runs the fast Python descriptor,
+recorded-reference and benchmark regressions through
+`bash scripts/ci/percussion_audio.sh --tests-only`, with a 120-second wall-time
+limit. Python 3.11 or newer with NumPy and SciPy is a host prerequisite; missing
+dependencies fail the lane. Its full output is retained in `percussion-audio-tests.log`.
+Passing these tests checks the measurement and refusal behavior, not the
+acoustic quality of a rendered instrument.
+
+Actual percussion acceptance uses the same wrapper with an existing native
+renderer and one explicitly selected kit piece:
+
+```bash
+bash scripts/ci/percussion_audio.sh \
+  --renderer target/release/examples/percussion \
+  --piece hihat-closed --out target/percussion-hihat-closed \
+  --budget-seconds 3000
+```
+
+The output directory must be fresh. The wrapper caps the process wall time at
+3,500 seconds, limits virtual memory to 12 GiB and BEM frequency solves to two
+workers, limits numerical-library threads, and preserves the benchmark's
+failure exit status. The snare shard also renders the matched wires-off grid.
+WAVs, per-shot receipts, render timings and `bench.json` remain in the requested
+output directory, including on acceptance failure. Run the other kit pieces
+as separate explicit invocations on a DSR worker; full physical renders are
+not part of the default quality gate. See the
+[percussion acceptance instructions](../crates/fs-couple/examples/percussion/ACCEPTANCE.md)
+for the recorded comparison scope and remaining model limitations.
+
 The same sealed run includes the development-only high-precision oracle at
 `tools/oracle`. That nested workspace is outside the production Cargo graph
 and pins Rug/MPFR in its own reviewed lockfile. Four fail-closed rows check its
@@ -360,7 +381,8 @@ per-lane logs, an isolated wasm-pack output, `verdicts.jsonl`, and
 `inventory.json`; it also owns a separate Cargo target directory. Override paths
 are normalized to absolute paths before any nested-workspace command runs. The
 inventory SHA-256 hashes canonical input file CONTENTS (manifests, locks,
-contracts, Rust sources/tests, the isolated oracle source and lock, CI scripts,
+contracts, Rust sources/tests, percussion Python tests and reference inputs,
+the isolated oracle source and lock, CI scripts,
 and the derived gated-target list), not merely
 filenames. The same composite
 root + clean-constellation snapshot used by the x86 lane must match before and
@@ -402,10 +424,19 @@ build; the lanes refuse without one rather than pretending.
 Facts an agent needs before its first local build on the shared Mac; each
 number is from a real run on that box (41 sessions, load average 160–860):
 
-- **The shell exports a global `CARGO_TARGET_DIR`** (`/Volumes/USB_NVME/cargo-target`)
-  shared by every repository and agent. One lock serialises everyone; waits of
-  10+ minutes behind another agent's build were observed twice in one evening.
-  For local verification use a private target: `CARGO_TARGET_DIR=/Volumes/USB_NVME/rch-targets/<agent>-<crate> cargo ltest -p <crate> ...`.
+- **Send ordinary builds and tests to a worker.** Use `cargo test -p <crate>`,
+  not `cargo ltest`. Build locally only what a worker cannot do: a native Mac
+  binary, an Apple target, or a crate that `rch diagnose -- <cmd>` shows it
+  refuses.
+- **Never build locally into `./target`.** It is on the internal disk. The shell
+  no longer exports `CARGO_TARGET_DIR`, and `/Volumes/USB_NVME` is only an empty,
+  root-owned folder there. On 2026-12-25 local builds had grown `./target` to
+  121 GB, with 20 GB left on the disk that every agent's databases share. Before
+  a local build run `df -h /System/Volumes/Data "$BUILD_SSD"`: the workspace rule
+  (`~/projects/AGENTS.md`) is at least 100 GB free on the internal disk after
+  the job, and one heavy local build at a time. Then use a private target on the
+  build SSD: `CARGO_TARGET_DIR="${RCH_TARGET_BASE:?build SSD not mounted}/<agent>-<crate>" cargo ltest -p <crate> ...`.
+  The `:?` stops the command instead of falling back to the internal disk.
   Cost: a cold private target rebuilt fs-cli's cone in ~20 minutes (asupersync
   alone 19 minutes under load); afterwards fs-cli rebuilt in 4 m 29 s after a
   fs-mesh edit and 1 m 08 s after a solve.rs edit; a native `xtask` built in
@@ -413,7 +444,7 @@ number is from a real run on that box (41 sessions, load average 160–860):
 - **`cargo build|check|test|clippy` are hooked to the rch offload** (the hook
   fires even through an absolute cargo path or `sh -c`). The local aliases
   `cargo lcheck`, `cargo ltest`, `cargo lbuild`, `cargo lclippy` run the real
-  cargo locally. Root-workspace offload is refused on this host (`hz3` alias);
+  cargo locally, even with `RCH_REQUIRE_REMOTE=1` (checked 2026-12-25). Root-workspace offload is refused on this host (`hz3` alias);
   crate-scoped offload works. An rch client that dies with exit 144 was killed
   by the local supervisor; the remote job survives — check the worker before
   rerunning.
@@ -443,8 +474,9 @@ number is from a real run on that box (41 sessions, load average 160–860):
 
 The workspace path-depends on sibling repos. The canonical fresh-checkout
 path is `cargo run --manifest-path tools/bootstrap/Cargo.toml` (beads
-huq.17 and 1t8i; docs/BOOTSTRAP.md). This standalone, zero-dependency package
-builds before the root workspace resolves, fetches every repo from
+huq.17 and 1t8i; docs/BOOTSTRAP.md). This standalone package and its
+repository-local writer library build before the root workspace resolves.
+The tool fetches every repo from
 `constellation.lock`'s recorded remotes at the pinned revisions, applies the
 same pinned-head and clean-tree verification to existing and newly cloned
 siblings, and refuses a noncanonical/oversized lock, duplicate or unknown
@@ -454,7 +486,7 @@ or accessing any destination. The canonical v2 lock identity is
 `org.frankensim.xtask.constellation-lock.v1` at integer version `1`; its existing
 row-only hash still covers `(lib, version, git_head)`. The Rust writer's
 retained implementation coupling advances independently under
-`org.frankensim.xtask.constellation-lock-writer.v2` at authority version `2`;
+`org.frankensim.xtask.constellation-lock-writer.v3` at authority version `3`;
 that writer epoch is not serialized into the lock and does not expand its
 portable identity. The writer fsyncs a uniquely staged same-directory document
 before atomic replacement, so a failed write or rename retains the prior valid
@@ -634,7 +666,7 @@ artifact also retains:
   unsafe-capsule counts;
 - the pinned toolchain channel/components and exact configuration digest;
 - the complete unsafe-capsule registry summary; and
-- explicit isolation rows for the zero-dependency bootstrap, the independent
+- explicit isolation rows for the standalone bootstrap, the independent
   certified-arithmetic N-version kernel, the Rug/MPFR development oracle, and
   the standalone browser/WASM distribution cone.
 
@@ -758,34 +790,30 @@ not yet an evidence-complete aggregate. As of this revision, external DSR:
 Its separately configured top-level Cargo checks/build also need `--locked`.
 Until those external issues are fixed, a bare "DSR 8/8" line is not sufficient
 evidence by itself. Cite the exact repo-local `verdicts.jsonl`, full-log paths,
-before/after snapshot, HEAD, and lock identities emitted by these scripts. DSR
-remains the required orchestrator; this is an explicit no-claim boundary on its
-current aggregate receipt, not permission to substitute GitHub Actions.
+before/after snapshot, HEAD, and lock identities emitted by these scripts.
+Run all repository gates through DSR.
 
 ## Decalogue mapping (plan patch Rev 25)
 
 | Principle | Gate | Status |
 | --- | --- | --- |
-| P1 pure Rust, Franken-only | `xtask check-deps` + `check-unsafe` capsule registry lint | **live** (`ci.yml`) |
+| P1 pure Rust, Franken-only | `xtask check-deps` + `check-unsafe` capsule registry lint | **live** (`check-all`) |
 | P2 determinism | G5 audit: bit-identical re-run of seeded suites across thread counts | **deferred** — owning bead: determinism audit harness; unit-level determinism asserted in crate suites today |
 | P3 differentiable-or-certifiable | gradient-check merge gate (adjoint vs dual/FD; a solver without a passing check cannot merge, §8.7) | **deferred** — wired when fs-ad adjoint infra + first solver land; fs-vskeleton already self-gates its adjoint in-run |
 | P4 budgets first | Five-Explicits lint on ledger ops | **live in fs-ledger API** (structured rejection); IR-level admission lint deferred to fs-ir |
 | P5 structure preservation | exact-sequence / conservation G0 law suites | **partial** — review-checklist status; suites land with fs-feec |
 | P6 roofline-honest | perf-regression bands vs ledgered baselines (§14.4) | **partial** — fs-roofline harness + regress statistics live (fz2.4/fz2.4.1); per-crate `#[ignore]`d perf lanes ledger attainment with anti-collapse floors; TARGET certification requires a quiet reference machine (shared-workbench noise swings axes ±15%+, measured), so gates report targets and assert floors until then |
-| P7 cancellation-correct | G4 storm gate (kill/cancel batteries, leak accounting) | **partial** — fs-ledger kill -9 battery runs in `ci.yml` today; executor-wide storms land with fs-exec |
+| P7 cancellation-correct | G4 storm gate (kill/cancel batteries, leak accounting) | **partial** — fs-ledger kill -9 battery runs in the workspace tests today; executor-wide storms land with fs-exec |
 | P8 one data model | conformance suites over shared complex/cochain types | **deferred** — with fs-geom/fs-feec |
 | P9 provenance-complete | golden-ledger replay + integrity re-hash; constellation drift + golden-coupling gates | **partial** — integrity, drift, `check-goldens` coupling discipline, and bootstrap fetch-provenance live; replay gate lands with fs-ledger time travel |
 | P10 agent-first | JSONL verdicts from every suite retained as artifacts; structured-error schema validation | **partial** — repo-local quality/x86 verdict and full-log retention live; external DSR aggregation limitations are named above; catalog no-drift gate lands with fs-ir |
 
-## Gate meta-tests (are the gates real?)
+## How a release is gated
 
-`ci-self-test.yml` proves the wiring by injection:
+The release operator runs `dsr quality --tool frankensim`, reviews the
+results and uses `dsr build` to produce the binaries.
 
-1. `FS_CI_INJECT_FAILURE=1` arms a deliberately failing xtask test → the test
-   gate must go red (asserted by inverting the step's exit code).
-2. A seeded formatting violation → `cargo fmt --check` must go red.
-3. The xtask unit battery seeds layer/dependency/contract/unsafe violations
-   and asserts each is caught (`cargo test -p xtask -- seeded`).
-
-A green `ci-self-test` run is the evidence that a red gate blocks; run it
-after any change to the workflows or to xtask's checks.
+To check the policy tests directly, run
+`cargo test -p xtask -- seeded_layer_violation seeded_forbidden_external_dependency contracts_lint unsafe_check_end_to_end`.
+These tests exercise the layer, dependency, contract and unsafe-code checks
+against fixtures with known violations.

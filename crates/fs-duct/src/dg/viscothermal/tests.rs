@@ -5,6 +5,8 @@ use fs_material::gas::{GasSpec, GasState};
 use fs_math::c64::C64;
 use fs_phs::linear_exact::DenseExponentialBudget;
 
+mod qualification;
+
 fn air(pressure: f64) -> GasState {
     GasState::try_new(&GasSpec::dry_air_ussa1976(), 293.15, pressure).unwrap()
 }
@@ -386,6 +388,92 @@ fn dg_viscothermal_memory_uses_one_passive_exponential_and_bound_state() {
     let before = wrong.clone();
     assert!(coarse.step(&mut wrong, &[]).is_err());
     assert_eq!(wrong, before);
+}
+
+#[test]
+fn dg_lossy_energy_ledger() {
+    check_lossy_energy_ledger(16, [50.0, 8000.0], &[1, 2, 4], 2, false);
+}
+
+#[test]
+#[ignore = "full-band wall ledger qualification"]
+fn dg_nineteen_pole_full_band_energy_ledger() {
+    check_lossy_energy_ledger(19, [20.0, 20_000.0], &[12, 16, 20], 16, true);
+}
+
+fn check_lossy_energy_ledger(
+    poles: usize,
+    band_hz: [f64; 2],
+    quadrature_rungs: &[i32],
+    enforce_from: i32,
+    geometric: bool,
+) {
+    let duct = duct(1, DgBoundary::Port(PortId(7)), DgBoundary::IdealOpen)
+        .with_viscothermal(poles, band_hz, 1e-4)
+        .unwrap();
+    let (points, weights) = gauss_legendre_rule(8);
+    let tolerance = 1e-12;
+    let steps = 16;
+    for dt in [0.5e-6, 1e-6, 2e-6] {
+        let step = duct.propagator(dt, 1e-13).unwrap();
+        for &intervals in quadrature_rungs {
+            // Integrate the original drag and relaxation squares on separately
+            // propagated held-input trajectories. The step's energy deficit
+            // plays no role in computing this reference loss.
+            let half_width = 0.5 * dt / f64::from(intervals);
+            let mut quadrature = Vec::new();
+            let mut left = 0.0;
+            for interval in 0..intervals {
+                // Full-band poles include a fast startup layer that the
+                // original uniform narrow-band quadrature cannot resolve.
+                let (center, half_width) = if geometric {
+                    let right = dt * 2.0_f64.powi(interval + 1 - intervals);
+                    let width = 0.5 * (right - left);
+                    let center = left + width;
+                    left = right;
+                    (center, width)
+                } else {
+                    (f64::from(2 * interval + 1) * half_width, half_width)
+                };
+                for (&point, &weight) in points.iter().zip(&weights) {
+                    let substep = duct.propagator(center + half_width * point, 1e-13).unwrap();
+                    quadrature.push((substep, half_width * weight));
+                }
+            }
+            let mut state =
+                duct.project_initial_state(|x| 4.0 + 20.0 * x, |x| 1e-6 * (1.0 + x / 0.05));
+            let (mut worst, mut without_wall) = (0.0_f64, 0.0_f64);
+            let mut min_loss = f64::INFINITY;
+            for index in 0..steps {
+                let inputs = [PortInput {
+                    id: PortId(7),
+                    effort: if index % 2 == 0 { 2e-6 } else { -1e-6 },
+                }];
+                let mut loss = 0.0;
+                for (substep, weight) in &quadrature {
+                    let mut sample = state.clone();
+                    substep.step(&mut sample, &inputs).unwrap();
+                    loss += weight * duct.wall_dissipated_power_w(&sample).unwrap();
+                }
+                let before = state.stored_energy_j();
+                let output = step.step(&mut state, &inputs).unwrap();
+                let change = state.stored_energy_j() - before;
+                let work = output.ledger.port_work_step_j;
+                let scale = change.abs() + work.abs() + loss;
+                assert!(loss.is_finite() && loss >= 0.0 && scale.is_finite() && scale > 0.0);
+                worst = worst.max((change - work + loss).abs() / scale);
+                without_wall = without_wall.max((change - work).abs() / scale);
+                min_loss = min_loss.min(loss);
+            }
+            println!(
+                "{{\"suite\":\"fs-duct\",\"case\":\"dg_lossy_energy_ledger\",\"poles\":{poles},\"dt_s\":{dt},\"steps\":{steps},\"quadrature_intervals\":{intervals},\"energy_residual\":{worst:.12e},\"tol\":{tolerance:.1e},\"min_loss_j\":{min_loss:.12e},\"residual_without_wall\":{without_wall:.12e}}}"
+            );
+            if intervals >= enforce_from {
+                assert!(worst <= tolerance, "unclosed wall-work balance: {worst:e}");
+                assert!(without_wall > 1e-2, "withholding loss must fail the gate");
+            }
+        }
+    }
 }
 
 #[test]

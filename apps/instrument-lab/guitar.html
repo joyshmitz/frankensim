@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Classical guitar · Scarlatti K. 146 · FrankenSim</title>
+<meta name="theme-color" content="#111617">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='8' fill='%23111716'/%3E%3Cpath d='M1 20 20 1l19 19-19 19zM12 21l4-5 4 11 4-15 3 8h4' fill='none' stroke='%23ffcb87' stroke-width='2'/%3E%3C/svg%3E">
+<meta name="description" content="Play a ten-string classical guitar, catch a nail release and see a braced top breathe. A performance of Domenico Scarlatti’s Sonata K. 146 computed at 48 kHz.">
+<link rel="canonical" href="https://frankensim.org/classical-guitar/">
+<meta property="og:site_name" content="FrankenSim">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://frankensim.org/classical-guitar/">
+<meta property="og:title" content="Classical guitar · Scarlatti’s Sonata in G major">
+<meta property="og:description" content="Play six or ten strings and trace a note from the guitarist’s fingertip through the spruce top to your ear.">
+<meta property="og:image" content="https://frankensim.org/classical-guitar/assets/classical-guitar-v2.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The ten-string guitar’s bridge and rosette beside the pressure wave from the opening note of Scarlatti’s K. 146.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Classical guitar · Scarlatti’s Sonata in G major">
+<meta name="twitter:description" content="Play six or ten strings and follow the sound from fingertip to air in FrankenSim.">
+<meta name="twitter:image" content="https://frankensim.org/classical-guitar/assets/classical-guitar-wide-v2.jpg">
+<meta name="twitter:image:alt" content="The ten-string guitar’s bridge and rosette beside the pressure wave from the opening note of Scarlatti’s K. 146.">
+</head>
+<body>
+<main>
+<header>
+  <a class="maker" href="https://frankensim.org/#studios" style="color:inherit;text-decoration:none"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M1 20 20 1l19 19-19 19zM6 20 20 6l14 14-14 14zM12 21l4-5 4 11 4-15 3 8h4"/></svg>FrankenSim<small>All instruments</small></a>
+  <div class="actions"><button id="about">Field notes</button><button id="manual" title="Use a keyboard, touch or MIDI controller">Play by hand</button></div>
+</header>
+<section class="title">
+  <div><p class="eyebrow">Classical guitar &nbsp; / &nbsp; Esteso study</p>
+  <h1>Sonata in G major <i>K. 146</i></h1></div>
+  <p class="credit">Domenico Scarlatti<br><span>After the <a href="https://www.youtube.com/watch?v=vHQbhvevnm0" target="_blank" rel="noreferrer">Narciso Yepes performance ↗</a></span></p>
+</section>
+<div id="error" role="alert" hidden><span id="reason"></span> <button id="retry">Retry</button></div>
+<section id="articulation" aria-label="Hear and watch an articulation">
+ <div><small>Articulation</small><span id="lesson">Choose a technique to hear it</span></div>
+ <button data-phrase="slur" disabled>Hammer &amp; pull</button>
+ <button data-phrase="thumb" disabled>Thumb mute</button>
+ <button data-phrase="rest" disabled>Rest stroke</button>
+ <button data-phrase="short" disabled>Staccato</button>
+ <button data-phrase="rock" disabled>Vibrato</button>
+ <button data-phrase="chime" disabled>Harmonics</button>
+ <button data-phrase="roll" disabled>Arpeggio</button>
+ <button data-phrase="repeat" disabled>Tremolo</button>
+</section>
+<section class="workbench">
+ <div class="stage">
+  <nav id="views" aria-label="Physics view">
+   <button data-view="whole" aria-pressed="true">Instrument</button><button data-view="hands">Hands</button><button data-view="release">Nail</button>
+   <button data-view="plate">Top</button><button data-view="inside">Bracing</button>
+   <button data-view="modes">Modes</button><button data-view="air">Air</button>
+   <button data-view="spectrum">Spectrum</button>
+   <button id="expand" aria-pressed="false" aria-label="Expand stage" title="Expand stage">
+    <svg aria-hidden="true" viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 8V3h5m4 0h5v5m0 4v5h-5m-4 0H3v-5"/></svg>
+   </button>
+  </nav>
+  <div id="window">
+   <canvas id="model" tabindex="0" aria-label="Guitar in 3D. Drag or use arrow keys to orbit. Add Shift to pan. Pinch, scroll or use plus and minus to zoom. Home resets the view."></canvas><canvas id="plot" hidden></canvas>
+   <picture id="preview">
+    <source media="(max-width: 620px)" srcset="./share/classical-guitar/stage-narrow-v6.jpg">
+    <img src="./share/classical-guitar/stage-v6.jpg" fetchpriority="high" alt="Ten-string guitar with both hands and close-ups of the fingertips and wrist">
+   </picture>
+   <span id="fingertip" aria-hidden="true" hidden></span>
+   <div id="routes" hidden>
+    <svg width="100%" height="100%" aria-label="Picking wrist anatomy" role="img">
+     <g><line/><circle r="3"/><text>Muscle</text></g>
+     <g><line/><circle r="3"/><text>Tendon</text></g>
+     <g><line/><circle r="3"/><text>Retinaculum</text></g>
+    </svg>
+   </div>
+   <div class="readout" id="caption"></div>
+   <small id="angles" hidden></small>
+   <div id="stageTools">
+    <button id="names" aria-pressed="true" hidden>Labels</button>
+    <button id="deepLayer" aria-pressed="false" title="Lift the superficial flexors to see the deep tendons" hidden>Deep</button>
+    <button id="palmar" aria-pressed="true" hidden>Palm side</button>
+    <button id="bones" aria-pressed="false" hidden>Bones only</button>
+    <button id="undo" aria-label="Recenter">Reset</button><button id="away" aria-label="Zoom out">−</button><button id="near" aria-label="Zoom in">+</button>
+   </div>
+   <button id="renderer" type="button" disabled>Preparing the instrument…</button>
+   <div id="studies" hidden role="group" aria-label="Enlarge a live view. Press again for the whole instrument.">
+    <button data-camera="pads" aria-pressed="false" aria-label="Fretting fingertips"><span>Fretting</span><canvas aria-hidden="true"></canvas><small></small></button>
+    <button data-camera="wrist" aria-pressed="false" aria-label="Picking wrist and tendons"><span>Wrist</span><canvas aria-hidden="true"></canvas><small></small></button>
+    <button data-camera="nails" aria-pressed="false" aria-label="Picking fingertips and nails"><span>Picking</span><canvas aria-hidden="true"></canvas><small></small></button>
+   </div>
+  </div>
+  <div id="layers">
+   <div id="transportMini" hidden>
+    <button id="backNote" aria-label="Previous attack">←</button>
+    <button id="widePlay">Play</button>
+    <button id="nextNote" aria-label="Next attack">→</button>
+   </div>
+   <button id="anatomy" aria-pressed="true">Anatomy</button>
+   <button id="slowStroke" title="Replay the selected attack at 1/400 speed, then hold its peak" hidden>▷ Slow stroke</button>
+   <button id="full">Full</button><button id="recital">Recital</button><button id="body">Body</button><button id="neck">Neck</button>
+   <select id="detail" aria-label="Inspect construction">
+    <option value="">Details</option><option value="head">Headstock</option><option value="machines">Tuners</option>
+    <option value="heel">Heel</option><option value="back">Back</option>
+    <option value="soundhole">Rosette</option><option value="saddle">Bridge</option>
+   </select>
+   <button id="player" aria-pressed="true">Player</button>
+   <button id="hands" aria-pressed="false" hidden>Both</button>
+   <button id="left" aria-pressed="true" hidden>Fretting</button>
+   <button id="right" aria-pressed="false" hidden>Plucking</button>
+   <button id="cut" aria-pressed="true" hidden>Anatomy</button>
+   <select id="digit" aria-label="Digit to inspect" hidden>
+    <option value="-1">Auto finger</option>
+    <optgroup label="Fretting hand"><option value="0">Opposing thumb</option>
+     <option value="1">Index · 1</option><option value="2">Middle · 2</option>
+     <option value="3">Ring · 3</option><option value="4">Little · 4</option></optgroup>
+    <optgroup label="Plucking hand"><option value="5">Thumb · p</option><option value="6">Index · i</option>
+     <option value="7">Middle · m</option><option value="8">Ring · a</option>
+     <option value="9">Little · edge</option></optgroup>
+   </select>
+   <button id="field" aria-pressed="false">Motion</button><button id="mesh" aria-pressed="false">Mesh</button>
+   <button id="flow" aria-pressed="false" hidden>Power flow</button>
+   <select id="average" aria-label="Average bridge power over" hidden>
+    <option value="1">1 ms</option><option value="5" selected>5 ms</option><option value="20">20 ms</option>
+   </select>
+   <button id="orbit" aria-pressed="false" hidden>Force loop</button>
+   <button id="pressure" aria-pressed="true" hidden>Pressure map</button>
+   <select id="mode" aria-label="Normal mode" hidden></select>
+   <div id="listenBand" hidden>
+    <button id="isolate" aria-pressed="false">Solo band</button>
+    <input type="range" id="tune" min="0" max="1000" step=".1" value="478.6" aria-label="Band centre in score Hz">
+    <output id="band" for="tune"></output>
+   </div>
+   <button id="hammer" hidden title="Pause at the next hammer-on">Next hammer</button>
+   <button id="pull" hidden title="Pause at the next pull-off">Next pull</button>
+   <button id="plant" hidden title="Pause as a fingertip quiets the next string or returns to its own">Next damp</button>
+   <button id="rest" hidden>Next rest</button>
+   <select id="gesture" hidden aria-label="Pause at the next gesture">
+    <option value="">Find a touch</option>
+    <option value="hammer">Hammer-on</option>
+    <option value="pull">Pull-off</option>
+    <option value="plant">Rest stroke or damp</option>
+    <option value="rest">Palm rest</option>
+    <option value="catch">Nail release</option>
+   </select>
+   <button id="catch">Catch a release</button>
+   <span id="liveLine" hidden></span>
+  </div>
+ </div>
+ <aside>
+  <div id="panelHead"><small id="tag">01 &nbsp; / &nbsp; The instrument</small>
+   <button id="tabToggle" aria-pressed="true" aria-controls="tablature" hidden>Tablature</button>
+  </div>
+  <h2 id="lens">Ten strings, one body</h2><p id="lead"></p>
+  <div id="tablature" hidden>
+   <canvas id="staff" tabindex="0" role="slider" aria-label="Note in tablature" aria-valuemin="1" aria-valuenow="1" aria-describedby="tabHelp"></canvas>
+   <div class="meter"><span id="strokeName"></span><span id="tabHelp">Pick a fret to freeze contact</span></div>
+  </div>
+  <div class="meter"><span id="quantity">String energy</span><span id="value"></span></div>
+  <canvas id="trace" aria-label="Measured trace"></canvas>
+  <div class="meter"><span id="axis"></span><span id="end"></span></div>
+  <div id="strings" aria-label="String to inspect"></div>
+  <div id="inspection">
+    <button id="before" title="Previous sample">−1</button><button id="after" title="Next sample">+1</button>
+    <select id="step" aria-label="Step size"><option value="1">sample</option><option value="48">ms</option><option value="480">10 ms</option></select>
+    <button id="follow" aria-pressed="true">Follow</button>
+  </div>
+ </aside>
+</section>
+<section id="transport">
+ <div id="piece">
+  <button id="play" disabled>Play</button>
+  <div id="scrub"><canvas id="roll"></canvas><div id="marker"></div><input id="seek" type="range" min="0" max="1" step="1" value="0" aria-label="Seek in performance"></div>
+  <div id="time">0:00 <span>/ 3:16</span></div>
+ </div>
+ <div id="settings">
+  <div class="bar"><button id="prev" aria-label="Previous bar">‹</button><select id="bars" aria-label="Phrase"></select><button id="next" aria-label="Next bar">›</button></div>
+  <button id="loop" aria-pressed="false">Loop bar</button>
+  <select id="rate" aria-label="Playback speed"><option value="1">1×</option><option value=".75">¾×</option><option value=".5">½×</option><option value=".25">¼×</option><option value=".05">¹⁄₂₀×</option><option value=".0025">1/400× silent</option></select>
+  <span class="spacer"></span>
+  <label>Strings <select id="courses"><option value="ten-">10 · Yepes</option><option value="">6 · Classic</option></select></label>
+  <label>Build <select id="build"><option value="wood">Spruce & nylon</option><option value="bridge">Near the bridge</option><option value="gold">14K gold · −8va</option></select></label>
+  <label>Listen <select id="ear"><option value="4">Recital hall</option><option value="3">Studio</option><option value="1">Direct · face</option><option value="0">Direct · bass</option><option value="2">Direct · treble</option></select></label>
+ </div>
+</section>
+<section id="pad" aria-label="Play by hand" tabindex="-1" hidden>
+ <div id="midiLine">
+  <button id="legato" aria-pressed="false" aria-describedby="legatoHint">Legato</button>
+  <button id="apoyando" aria-pressed="false" aria-controls="restControl" aria-describedby="restHint">Rest stroke</button>
+  <button id="staccato" aria-pressed="false" aria-controls="returnControl" aria-describedby="returnHint">Staccato</button>
+  <button id="tremolo" aria-pressed="false" aria-controls="rotationControl">Tremolo</button>
+  <label>Harmonics <select id="harmonic" aria-describedby="hints">
+   <option value="0">Off</option>
+   <option value="2">XII · octave</option>
+   <option value="3">VII · twelfth</option>
+   <option value="4">V · two octaves</option>
+  </select></label>
+  <label id="restControl" hidden>Landing <input type="range" id="restTime" aria-label="Rest stroke landing time in milliseconds" min="55" max="125" step="5" value="85"><output id="restDuration">85 ms</output></label>
+  <label id="returnControl" hidden>Return after <input type="range" id="returnTime" aria-label="Delay before returning the finger in milliseconds" min="50" max="240" step="5" value="100"><output id="returnDelay">100 ms</output></label>
+  <label id="rotationControl" hidden>Hold F, G or H <input type="range" id="rotation" aria-label="Tremolo strokes per second" min="5" max="13" step=".5" value="10"><output id="tempo">10/s</output></label>
+  <button id="midi" aria-describedby="midiPorts">Connect MIDI</button>
+  <span id="midiPorts" role="status"></span>
+  <span id="midiVoice"></span>
+ </div>
+ <p id="legatoHint" hidden>Hold one string in Open and move Solo fret or press ← →. On MIDI, overlap two keys on the same channel.</p>
+ <p id="restHint" hidden>Hold G, let it ring, then play H. The ring finger lands on the B string. Listen for the B to fade.</p>
+ <p id="returnHint" hidden>Hold S. The thumb plucks the A string and comes back to quiet it. Change the delay and pluck again.</p>
+ <div id="chords" aria-label="Chord shape"></div>
+ <p id="hints">Hold A–H to pluck. Release to damp. Strum with ↓ or ↑. Space mutes all.</p>
+ <div id="keys"></div>
+ <div class="strumming">
+  <button id="down">↓ Thumb</button><button id="up">↑ Index</button>
+  <button id="hush">Mute</button>
+  <label>Speed <input type="range" min=".4" max="1.8" step=".05" value="1" id="speed"><output id="velocity">1 m/s</output></label>
+ </div>
+ <div class="touch">
+  <label>Solo fret <input id="fret" type="range" min="0" max="12" value="0"><output id="fretNumber">0</output></label>
+  <label>Hand position <input type="range" id="point" min="55" max="175" value="110"><output id="mm">110 mm</output></label>
+  <label>Stroke <input type="range" id="depth" min="0.4" max="2.1" step=".1" value="1.4"><output id="stroke">1.4 mm</output></label>
+  <label>Pluck angle <input type="range" id="inclination" min="16" max="73" step="1" value="16" aria-valuetext="Auto" aria-describedby="angleHint"><output id="degrees">Auto</output></label>
+ </div>
+ <p id="angleHint">Try S at 17° and 73°. A small angle pushes into the soundboard. A larger one sweeps across it. Slide all the way left for Auto. MIDI CC 83 controls the next free stroke.</p>
+</section>
+<footer><span id="status" role="status">Loading the score and the 48 kHz solver…</span><span id="count">FS &nbsp; / &nbsp; Strings · 10</span></footer>
+</main>
+<dialog id="notes">
+ <form method="dialog"><button>Close ×</button></form>
+ <p class="eyebrow">Field notes</p><h2>From fingertip to air</h2>
+ <p>A new reading in drop D follows Narciso Yepes through both repeats. The recording guides the notes and phrasing. Every sound you hear here starts with a moving string.</p>
+ <h3>What do four more strings do?</h3>
+ <p>The extra basses run C₂, B♭₂, A♭₂, G♭₂ from the sixth out. The seventh is the lowest. Try A1 bar 31. On ten strings the thumb plays the tenth while the low D rings. On six, the left hand has to stop that D to play F♯. In B1 bar 16 the seventh lets the falling bass reach low C. Even when untouched, the outer strings vibrate through the saddle. The ten-string build adapts the Esteso body with a wider neck and bridge fittings. The choice of strings and fingering here is an interpretation.</p>
+ <h3>Catch the instant of release</h3>
+ <p>Try “Catch a release” during a run. Step back until you see the bent nail pushing on the string. Move forward a sample at a time. How far does the nail spring back before the string breaks contact? Follow the energy into the top, then look at the other strings.</p>
+ <p>After the first pluck, choose Top and Power flow. Step forward by 10 ms. Above the line, a string drives the top. Below it, the bridge drives the string. Compare the other wires with the one you plucked. Each row fills its own scale. The numbers on the right use the same unit, milliwatts. In Bracing, try Force loop to see the two transverse pulls on one saddle slot.</p>
+ <h3>Follow a finger</h3>
+ <p>In Anatomy, press Fretting, Wrist or Picking to enlarge that view. Press again to return. The outer readings sum the forces at the fingertips on each hand. The middle reading sums the long flexor loads in the picking hand. Enlarge Wrist to look through the guitar at the red and teal flexors beneath the palm. Switch off Palm side to see the cream extensors on the back of the hand.</p>
+ <p>The fine lines in the three views show the last 160 milliseconds, with the present at the right edge. Each line fits its own peak. During playback and live playing, the number holds the largest force in that interval so a quick pluck stays visible. Pause or use Slow stroke to read the force at one sample.</p>
+ <p>The muscle shapes, tendon paths and supporting bands around the wrist illustrate the anatomy. The loads come from the finger model. The forearm muscles have no separate dynamics. See the <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC3558235/">carpal tunnel anatomy</a> and the <a href="https://www.ncbi.nlm.nih.gov/books/NBK534805/">wrist extensors</a>.</p>
+ <p>On the palm side, follow the pale mark on the tendon of the last picking finger. Choose <b>Deep</b> to lift the four teal superficial flexors and expose the red tendons that curl the fingertips. The long thumb flexor stays in view. The <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC4072815/">transverse carpal ligament</a> holds both layers in the tunnel.</p>
+ <p>The label pairs the simulated tendon force in newtons with travel from a straight digit in millimetres. The travel estimate uses the joint angles and <a href="https://pmc.ncbi.nlm.nih.gov/articles/PMC3124620/">flexor moment arms</a>. It assumes the tendon slides without stretching and excludes wrist rotation.</p>
+ <p>In Anatomy and Recital, read the tablature from left to right. The highest string is at the top. The numbers name frets, with zero for an open string. Gold marks a pluck and teal a left-hand slur. The line marks the score time. Pick a number to freeze the contact or focus the staff and use the arrow keys. Click Tablature to return to the description.</p>
+ <p>In Anatomy, press Home on the staff. The amber ring marks the picking finger as it loads the string. Step right three notes to see the left little finger hammer on, then once more to see it pull off. The caption gives the peak force during that stroke. The picking force includes the nail. A hammer reads the landing finger and a pull reads the departing finger.</p>
+ <p>Expand the stage with the corner button beside Spectrum. The arrows beside Play move to the previous and next attacks. Escape brings the rest of the page back.</p>
+ <p>Compare Arpeggio and Tremolo. Both hold D minor while the thumb moves through the three bass strings. In Arpeggio, the index, middle and ring fingers climb three different strings. In Tremolo, the ring, middle and index return to the same high F. Enlarge Picking or Wrist as they play. Press the technique again to stop.</p>
+ <p>Slow stroke follows one attack at 1/400 speed in silence, then holds the peak force. Pick a fret in the tablature first, or start with the opening pluck. Leave Wrist enlarged to watch tension build. The other views follow the finger that plays the note. Play returns to the speed you set for the piece.</p>
+ <p>With Wrist enlarged, read tendon tension in newtons and ligament torque in millinewton metres. Deep includes the long thumb flexor. Surface shows the superficial flexors of the four fingers. Ligament gives the magnitude of the three joint torques for that digit. The total above the table sums tendon tensions only. Pause on a pluck to catch the peak.</p>
+ <p>In Hands, try “Next hammer” and “Next pull”. On a small screen, use “Find a touch”. Watch the fretting hand change pitch without another pluck. Choose 1/400× and press Play. At this silent speed a millisecond of contact lasts four tenths of a second. The graph follows the load on the moving finger.</p>
+ <p>Choose a finger to follow its tip. The dashed ring turns amber when the pad bears a load. Anatomy gives the bend between each pair of bones, starting at the middle knuckle. For the thumb it starts at the joint above the base of the palm. A straight joint reads 0°. Choose Bones only and watch A2 bar 14. The little finger comes off the bass just as the ring finger reaches the second string.</p>
+ <p>In Hands, choose “Next damp” from the start. The ring finger plucks the open E and comes to rest against the string playing D. Compare bar 7. The finger lands on A, then returns to quiet the B it just played. Switch to Nail and step back in 1 ms intervals to see when each wire pushes back.</p>
+ <p>Choose “Next rest” to see the little-finger side of the hand silence the strings. The page finds the frame with the greatest combined force in the first 160 ms. Step back in 10 ms intervals to watch the hand arrive. Each string pushes back separately. Select a string below the chart to read its force. Anatomy shows two soft contact patches on each wire.</p>
+ <p>The wrist height above the picture is measured from the player's intended resting position. The strings can lift the hand against the effort of the arm. At a rest the model solves this motion perpendicular to the guitar top, with a fixed hand angle and an assumed 420 g hand. Other arm movements follow the planned reach.</p>
+ <p>In Hands, choose Fretting or Plucking. The red tendon draws the last bone towards the palm. It passes between the two teal slips that pull on the middle bone. Cream bands trace the extensors. Ochre bands flank the joints and form pulleys around the flexors. Amber shows the soft fingertip beneath the callus. Try the first run in bar 17 at one twentieth speed. Watch how a fingertip plants before the higher one lifts. Switch off Anatomy to see the skin.</p>
+ <p>Choose “Opposing thumb” to see the other side of the grip. As the fingers press harder, the thumb pad compresses against the neck. Its inertia and the slowly relaxing tissue delay the rebound. The thumb supports the sum of the fretting forces along the local slope of the neck. The wrist takes the remaining side load and torque. This estimate assumes a rigid neck.</p>
+ <p>Fingering is reconstructed. A planner chooses grips and sets the unloaded paths. Contact deflects the three-link fingers against elastic tendons and joint limits, compresses the layered pad and bends the nail. The elbows follow each wrist using fixed arm lengths and an assumed seated posture. The skin, tendon routes and sleeves are illustrations. The model has no tracking of the performer’s actual hands.</p>
+ <h3>Listen to the geometry</h3>
+ <p>Loop A1 bar 1 and slow it down. In Fretting, watch the index stay planted just behind the third fret on string II. The little finger strikes the fifth fret and pulls off. Count three Ds but only two right-hand strokes on that string.</p>
+ <p>In Spectrum, drag across a peak or use the slider. Solo band changes only what you hear. It follows the playback speed, leaving the pressure traces and the spectrum in the original time and frequency scales. Leave Spectrum to hear the full sound again.</p>
+ <p>Stay for the last pair of notes. The left hand shifts to the seventh fret. Listen for F♯ above A and watch the finger rock along string II. As the pad grips and slips, the pitch bends. Choose Bracing to read ΔT, the change in pull at the saddle in newtons.</p>
+ <p>Now loop A1 bar 2. Listen for two Gs in a row. The thumb plucks the wound fourth string at the fifth fret. The index answers on the open third while the fourth still rings. In B1 bar 6, look closely at the fifth fret. Three fingers make a triangle to keep A, E and C sounding over the bass.</p>
+ <p>In B1 bar 9, listen for a little squeak just before the bass G. The ring finger slides toward the bridge as it lifts from string IV. The skin catches on the winding and slips free. A wave runs along the string to the saddle. This is one possible fingering for the sound in the recording.</p>
+ <p>A wire can roll a little across the fret. Rolling twists the short stretch between the fingertip and the fret, so the closer the finger gets, the harder it is to roll. That gives the two directions of vibration slightly different pitches. The model treats the wound strings as round rods of equivalent stiffness.</p>
+ <p>The performance uses A = 444 Hz to follow the pitch heard in the recording. Play by hand uses A = 440 Hz. The model changes the tension of each string and keeps the same 48 kHz clock.</p>
+ <p>Loop B1 bar 28. The middle and ring fingers move toward the sound hole to pluck high E and D. Switch to Fretting and watch the little finger hold a lower D while C falls to B on the first string.</p>
+ <p>All six main strings use properties from the same <a href="https://euphonics.org/wp-content/uploads/2022/03/Guitar_II.pdf#page=2">set studied by Jim Woodhouse</a>. A thin coat of spirit varnish adds mass, stiffness and loss to the wooden plates. Its thickness and recipe are assumptions.</p>
+ <h3>Bring a keyboard</h3>
+ <p>Try a rest stroke, or <i>apoyando</i>. In Open, hold B3 and add E4. The ring finger plucks E and comes to rest against B. The thumb travels the other way. Compare with the free stroke, <i>tirando</i>, where the finger curls clear. MIDI CC 80 from 64 to 127 asks for a 55 to 125 ms landing. Lower values leave it to the screen control. A chord, a quick change of position or a string out of reach can keep the finger from landing.</p>
+ <p>For staccato the finger comes back to the string it just played. Hold a key and listen for the soft landing. CC 82 from 64 to 127 lets the string ring for 50 to 240 ms before the finger starts back. Lower values follow the Staccato button. A new stroke or a change of grip can call the finger away. The returning finger takes priority over a rest stroke and leaves tremolo and harmonics free.</p>
+ <h3>How can an open string sound an octave higher?</h3>
+ <p>Choose Harmonics and XII. Hold S for a second. Watch the left middle finger in Hands. It touches the A string halfway along, then comes away. Waves moving at that point lose energy to the pad. A wave with a node there can keep ringing. In Nail, count the loops on either side of the mark. Try VII for three loops, then V for four. If the note barely speaks, move the plucking hand closer to the bridge. Plucking close to another node can make that harmonic hard to excite.</p>
+ <p>Harmonics use one finger and one string at a time. Pick a chord, change Solo fret or strum to return to regular playing. MIDI keys name the intended upper note. Try 57, 64 and 69 on the A string for XII, VII and V respectively. CC 81 selects XII at 1–42, VII at 43–84 and V at 85–127. Zero returns control to the screen.</p>
+ <h3>Bends and releases</h3>
+ <p>Try the modulation wheel on a held C. The fretting finger rocks along the neck. On an open string the wheel moves a tensioner instead.</p>
+ <p>Release one key of a chord. Watch the finger lift while its neighbours stay planted. On keyboards that send release velocity, easing the key up slowly lets a fretted note linger longer. Hold the sustain pedal to postpone the lift.</p>
+ <p>For a trill, turn on Legato or send MIDI CC 68. Hold middle C and tap the D above it. The lower finger stays on the string while the other strikes and rolls off. To move on to D, release C first. A chord played together still uses separate strings. If the new stop is beyond reach or the hand is still arriving, the player can pluck again.</p>
+ <p>Try Tremolo. Hold H and play a bass line with A, S and D. The ring, middle and index fingers take turns plucking the highest held note on strings 1–3. In Hands, choose Plucking to follow each nail. MIDI CC 92 sets the rate from 5 to 13 strokes a second. At zero the screen control takes over. Lifting the key ends the repetitions even under sustain.</p>
+ <p>Choose Play by hand, then Connect MIDI. All connected inputs share one guitar. A pedal on a second device can hold a note. The player looks for a free string within the first twelve frets. On ten strings the lowest key is C₂, on six it is D₂. Both reach E₅. The gold wires sound an octave lower.</p>
+ <p>Hold keys together to form a grip. If it is out of reach the player can let an older note go or leave a key unplayed. Velocity changes how far the finger travels into the string. Try the soft pedal or send CC 74 before striking to move the hand. A bend pulls an ideal string tensioner up to a whole tone each way. Pressure adds force under a fretting finger. These controller ranges are estimates. Plucking by hand resumes the selected chord.</p>
+ <p>“Near the bridge” brings the right wrist to 51% of its original distance. Each finger has its own reach. Compare a repeated bar. The shorter leverage changes both the load and which partials respond.</p>
+ <p>In gold, plates, bars, bridge, rib supports and wires take the properties of 14-karat alloy. Solid gold at high E would exceed the strength limit, so every string is tuned down an octave. Pressing a stiff bass wire down to a fret stretches it enough to sound sharp. The bridge has no compensation for this. This is a thought experiment without a structural safety claim.</p>
+ <h3>What the model can show</h3>
+ <p>The geometry adapts the <a href="https://doi.org/10.5281/zenodo.11383935" target="_blank" rel="noreferrer">1964 Esteso plan and photographs</a> by Stefan Zimmer and Robert Mores, HAW Hamburg, 2024 (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>). The Esteso has six strings. The wider neck, headstock and bridge fittings are a ten-string interpretation. Use Details to see the construction. The neck and tuners are visual.</p>
+ <p>The bass string clears fret 12 by 2.6 mm and sits 8 mm above the spruce at the saddle. Both heights come from <a href="https://doi.org/10.5281/zenodo.4604577" target="_blank" rel="noreferrer">Robert Mores’ 1964 Conde measurements</a> (HAW Hamburg, 2021, CC BY 4.0). Treble clearance is estimated. Look inside for the thin reinforcing ring around the sound hole, the strips over the centre joint and the patch under the bridge. Each stiffens the top and moves with it.</p>
+ <p>Each string vibrates across the neck, towards the top and along its length. The strings drive 96 shared modes of the braced plates and air cavity. Pressing a string down changes the pull on the saddle even after the vibration dies away. When a fret shortens the string, the model transfers the transverse waves to the new span. This can lose energy. A shifting fingertip can catch on individual turns of a wound bass. Try B1 bar 9. The nail is a flexible leaf. The player uses an idealised adult hand.</p>
+ <p>The top and air maps sum the first sixteen coupled modes at the selected sample. The single-mode view magnifies one shape. String lines show deflection at the hand. In Air, gold means compression just inside the top and teal means expansion. The chart shows the mean across the cavity using all 96 modes. Switch off the pressure map to look through the sound hole.</p>
+ <p>The plates flex against a curved rim. Inside, the air can form standing waves. Outside, the moving air adds inertia and carries energy away. The model estimates this loading at each mode’s frequency and extrapolates wood properties above 2 kHz.</p>
+ <p>In Spectrum, listen one metre from the saddle. The ticks mark the direct sound and the first 24 reflected paths in the opening 60 ms. Each part of the guitar reaches the microphone at a slightly different time. The studio follows up to 18 wall reflections per path and the recital hall up to 20. Both rooms are imagined. The walls absorb sound according to the angle of arrival, and the air takes more energy from high frequencies. Select Direct to hear the guitar alone.</p>
+ <p>Space plays or pauses. While paused, use the sample buttons for an exact instant. Slower playback also lowers pitch. In Hands, select a finger and zoom in to follow its tip. Tap a string to hold its measurements on screen.</p>
+ <p>Drag to orbit. Shift-drag or slide two fingers to pan. Pinch or scroll to zoom. To use the keyboard, Tab to the model. The arrow keys turn it, Shift and arrows pan, + and − zoom, and Home resets the view.</p>
+ <p>The instrument opens in WebGL 2 for smooth playback with all three close-ups. If your device supports WebGPU, press the renderer name at the lower left to try FrankenThreeD’s studio lighting. Press it again to switch back. You can change the lighting while a note is playing or paused.</p>
+</dialog>
+<script type="module" src="./src/guitar.js"></script>
+</body></html>

@@ -45,6 +45,12 @@ from instrgrade import (SR, cents, describe, estimate_noise_floor_db, highpass, 
 LOSSY = "The reference is a lossy MP3 preview (about 130-180 kbit/s), the file Freesound serves openly"
 VCSL = dict(url="https://github.com/sgossner/VCSL", licence="CC0 1.0", licence_url="https://creativecommons.org/publicdomain/zero/1.0/")
 SETS = {
+    "piano-uiowa": dict(
+        family="piano", inst="piano", rows=lambda f: f["id"].startswith("uiowa-piano-"), note_from="named", dyn_from="clip", sul_from="",
+        external=dict(name="University of Iowa Musical Instrument Samples, piano", url="https://theremin.music.uiowa.edu/MIS.html",
+                      licence="unrestricted project use", licence_url="https://theremin.music.uiowa.edu/MIS.html",
+                      credit="University of Iowa Electronic Music Studios, Musical Instrument Samples, Steinway & Sons model B piano. "
+                             "Cut to one note and resampled, otherwise unchanged.")),
     "pan-pipes-timohanes": dict(
         family="pan-pipes", inst="pan-pipes", rows=lambda f: f.get("author") == "timohanes", note_from="named", dyn_from="mf", sul_from="",
         external=dict(name="Freesound pack 'Pan_pipe' by timohanes", url="https://freesound.org/people/timohanes/packs/4159/",
@@ -214,9 +220,14 @@ def main():
             else:
                 midi = midi_of(note)
             sul = (c.get("piece") or "") if st["sul_from"] == "piece" else ""
+            conditions = {}
+            if st["inst"] == "tin-whistle":
+                label = c.get("articulation", "").split(",")[0].strip().lower()
+                if label in ("short note", "held note"):
+                    conditions["release"] = label.split()[0]
             lib.append(dict(file=dst.name, start=c["trim_start_s"] + float(scr["onset_s"]), end=c["trim_end_s"], note=midi, name=name_of(midi),
                             kind=c["kind"], cents_vs_et=cents(f0, hz_of(midi)) if f0 else None, inst=st["inst"], art=art, dyn=dyn, sul=sul,
-                            mallet="", range=name_of(midi), f0_hz=f0, clip=c["id"]))
+                            mallet="", range=name_of(midi), f0_hz=f0, clip=c["id"], **conditions))
             kept.append(dict(id=c["id"], note=name_of(midi), dynamic=dyn, piece=c.get("piece"), trim_s=[c["trim_start_s"], c["trim_end_s"]],
                              clip_sha256=c["clip_sha256"], note_source=c.get("pitch_from") or (
                                  f"the measured principal {f0:.2f} Hz rounded to the nearest semitone" if st["note_from"] == "principal" else ""),

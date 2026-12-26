@@ -22,7 +22,10 @@ use super::{
     triangle_weak_influence, triangle_weak_influence_with_rule,
 };
 use crate::{BemError, panel3d::SpherePanels};
-use fs_exec::CancelGate;
+use core::ops::ControlFlow;
+use fs_exec::{
+    CancelGate, Cancelled, Cx, ParkedTilePool, PoolConfig, RunError, TileKernel, TilePlan, TilePool,
+};
 use fs_fmm::{
     ComplexBudget, DirectionalOptions, FmmC64, FmmError, HelmholtzAdjointDouble, HelmholtzDouble,
     HelmholtzHypersingular, HelmholtzSingle, MAX_COMPLEX_COEFFICIENT_SLOTS, MAX_TRANSLATION_WORK,
@@ -30,11 +33,13 @@ use fs_fmm::{
 use fs_la::eigen_complex::{LuComplex, lu_complex};
 use fs_math::c64::C64;
 use fs_solver::{
-    krylov::{GmresState, SolveReport},
+    gcro_dr::{GcroDrConfig, GcroDrError, GcroDrFallibleError, GcroDrState, RecycledSubspace},
+    krylov::{GmresState, ResidualClaim, SolveReport},
     op::LinearOp,
 };
 use std::{
     cell::{Cell, RefCell},
+    sync::OnceLock,
     time::Instant,
 };
 
@@ -360,6 +365,86 @@ pub(crate) trait NearRows: Sync {
     fn stamp(&self) -> u64;
 }
 
+fn cached_host_pool(workers: usize) -> TilePool {
+    static BASE_CFG: OnceLock<PoolConfig> = OnceLock::new();
+    let max_hw = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let effective = workers.clamp(1, max_hw);
+    let mut cfg = BASE_CFG
+        .get_or_init(|| PoolConfig::for_host(1, 0x4653_4245_4D50_4F4C))
+        .clone();
+    cfg.workers = effective;
+    cfg.quantum_weights.clear();
+    TilePool::new(cfg)
+}
+
+fn contiguous_ranges(len: usize, max_parts: usize) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let parts = max_parts.min(len).max(1);
+    let mut out = Vec::with_capacity(parts);
+    for p in 0..parts {
+        let start = p * len / parts;
+        let end = (p + 1) * len / parts;
+        if start < end {
+            out.push((start, end));
+        }
+    }
+    out
+}
+
+struct RangeTileKernel<F> {
+    plan: TilePlan,
+    ranges: Vec<(usize, usize)>,
+    body: F,
+}
+
+impl<T, F> TileKernel for RangeTileKernel<F>
+where
+    T: Send,
+    F: Fn(usize, usize, &Cx<'_>) -> ControlFlow<Cancelled, T> + Sync,
+{
+    type Out = Vec<T>;
+
+    fn tiles(&self) -> TilePlan {
+        self.plan.clone()
+    }
+
+    fn run(&self, tile: u64, cx: &Cx<'_>) -> ControlFlow<Cancelled, Self::Out> {
+        if let Err(cancelled) = cx.checkpoint() {
+            return ControlFlow::Break(cancelled);
+        }
+        let (start, end) = self.ranges[tile as usize];
+        let value = (self.body)(start, end, cx)?;
+        if let Err(cancelled) = cx.checkpoint() {
+            return ControlFlow::Break(cancelled);
+        }
+        ControlFlow::Continue(vec![value])
+    }
+}
+
+pub(crate) trait PooledApply {
+    fn apply_pooled<Caps: Send + Sync + 'static>(
+        &self,
+        x: &[C64],
+        gate: &CancelGate,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
+    ) -> Result<Vec<C64>, IterativeError>;
+}
+
+struct DirectRadiationApply<'a, 's>(&'a IterativeRadiation<'s>);
+
+impl PooledApply for DirectRadiationApply<'_, '_> {
+    fn apply_pooled<Caps: Send + Sync + 'static>(
+        &self,
+        x: &[C64],
+        gate: &CancelGate,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
+    ) -> Result<Vec<C64>, IterativeError> {
+        self.0.apply_with_pool(x, gate, parked)
+    }
+}
+
 /// This owner's one sparse near-field mechanism: target rows, ascending
 /// columns, one value per declared operator per stored pair, applied
 /// matrix-free beside the FMM passes. Plain CBIE stores its exact dense
@@ -415,42 +500,70 @@ impl NearTable {
         };
         let mut cols = Vec::new();
         cols.try_reserve_exact(pairs).map_err(|_| refused.clone())?;
-        cols.resize(pairs, 0u32);
         let mut values = Vec::new();
         values.try_reserve_exact(pairs * ops).map_err(|_| refused)?;
-        values.resize(pairs * ops, C64::ZERO);
         let workers = workers.clamp(1, n.max(1));
-        let cancelled = core::sync::atomic::AtomicBool::new(false);
-        {
-            let (mut c_rest, mut v_rest) = (&mut cols[..], &mut values[..]);
-            std::thread::scope(|scope| {
-                for w in 0..workers {
-                    let (start, end) = (w * n / workers, (w + 1) * n / workers);
-                    let entries = row_start[end] - row_start[start];
-                    let (c_head, c_tail) = core::mem::take(&mut c_rest).split_at_mut(entries);
-                    let (v_head, v_tail) = core::mem::take(&mut v_rest).split_at_mut(entries * ops);
-                    (c_rest, v_rest) = (c_tail, v_tail);
-                    let (row_start, cancelled) = (&row_start, &cancelled);
-                    scope.spawn(move || {
-                        let base = row_start[start];
-                        for i in start..end {
-                            if (i - start) % 256 == 0 && gate.is_requested() {
-                                cancelled.store(true, core::sync::atomic::Ordering::Relaxed);
-                                return;
-                            }
-                            let range = row_start[i] - base..row_start[i + 1] - base;
-                            fill(
-                                i,
-                                &mut c_head[range.clone()],
-                                &mut v_head[range.start * ops..range.end * ops],
-                            );
-                        }
-                    });
+        if workers <= 1 || n <= 1 {
+            cols.resize(pairs, 0u32);
+            values.resize(pairs * ops, C64::ZERO);
+            for i in 0..n {
+                if i % 256 == 0 && gate.is_requested() {
+                    return Err(IterativeError::Cancelled { matvecs: 0 });
                 }
-            });
-        }
-        if cancelled.into_inner() {
-            return Err(IterativeError::Cancelled { matvecs: 0 });
+                let range = row_start[i]..row_start[i + 1];
+                fill(
+                    i,
+                    &mut cols[range.clone()],
+                    &mut values[range.start * ops..range.end * ops],
+                );
+            }
+        } else {
+            let pool = cached_host_pool(workers);
+            let parts = (pool.workers() * 4).min(n);
+            let ranges = contiguous_ranges(n, parts);
+            let row_start_ref = &row_start;
+            let kernel = RangeTileKernel {
+                plan: TilePlan::new("fs_bem.near_table.build", ranges.len() as u64),
+                ranges,
+                body: move |start: usize,
+                            end: usize,
+                            cx: &Cx<'_>|
+                      -> ControlFlow<Cancelled, (Vec<u32>, Vec<C64>)> {
+                    let base = row_start_ref[start];
+                    let entries = row_start_ref[end] - base;
+                    let mut c_buf = vec![0u32; entries];
+                    let mut v_buf = vec![C64::ZERO; entries * ops];
+                    for i in start..end {
+                        if (i - start) % 256 == 0 {
+                            if let Err(cancelled) = cx.checkpoint() {
+                                return ControlFlow::Break(cancelled);
+                            }
+                        }
+                        let range = row_start_ref[i] - base..row_start_ref[i + 1] - base;
+                        fill(
+                            i,
+                            &mut c_buf[range.clone()],
+                            &mut v_buf[range.start * ops..range.end * ops],
+                        );
+                    }
+                    ControlFlow::Continue((c_buf, v_buf))
+                },
+            };
+            let (res, _report) =
+                pool.with_parked_crew_local(|parked| parked.run_with_gate(&kernel, gate));
+            let chunks = match res {
+                Ok(chunks) => chunks,
+                Err(RunError::Cancelled { .. }) => {
+                    return Err(IterativeError::Cancelled { matvecs: 0 });
+                }
+                Err(other) => {
+                    panic!("unexpected TilePool error during NearTable::build: {other:?}")
+                }
+            };
+            for (c_buf, v_buf) in chunks {
+                cols.extend_from_slice(&c_buf);
+                values.extend_from_slice(&v_buf);
+            }
         }
         for i in 0..n {
             let row = &cols[row_start[i]..row_start[i + 1]];
@@ -474,8 +587,20 @@ impl NearTable {
     }
 
     /// `y_i = sum_j (sum over operators c_o T_o,ij) x_j`, rows on the declared
-    /// workers. An undeclared operator contributes nothing.
+    /// workers (inline with zero thread spawn when `workers <= 1`).
     fn apply(&self, coefficients: &[(NearOperator, C64)], x: &[C64], workers: usize) -> Vec<C64> {
+        self.apply_pooled::<()>(coefficients, x, workers, None)
+    }
+
+    /// [`Self::apply`] dispatched onto an optional caller-owned parked
+    /// [`TilePool`] crew (zero OS thread spawns across GMRES iterations).
+    fn apply_pooled<Caps: Send + Sync + 'static>(
+        &self,
+        coefficients: &[(NearOperator, C64)],
+        x: &[C64],
+        workers: usize,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
+    ) -> Vec<C64> {
         let ops = self.operators.len();
         let terms: Vec<(usize, C64)> = self
             .operators
@@ -502,22 +627,38 @@ impl NearTable {
             sum
         };
         let n = self.row_start.len() - 1;
-        let mut out = vec![C64::ZERO; n];
-        let workers = workers.clamp(1, n.max(1));
-        let mut rest = &mut out[..];
-        std::thread::scope(|scope| {
-            for w in 0..workers {
-                let (start, end) = (w * n / workers, (w + 1) * n / workers);
-                let (head, tail) = core::mem::take(&mut rest).split_at_mut(end - start);
-                rest = tail;
-                let row = &row;
-                scope.spawn(move || {
-                    for (slot, i) in head.iter_mut().zip(start..end) {
-                        *slot = row(i);
-                    }
-                });
-            }
-        });
+        if n == 0 {
+            return Vec::new();
+        }
+        let eff_workers = parked.map_or(workers, ParkedTilePool::workers);
+        if eff_workers <= 1 || n < 64 {
+            return (0..n).map(row).collect();
+        }
+        let parts = (eff_workers * 4).min(n);
+        let ranges = contiguous_ranges(n, parts);
+        let kernel = RangeTileKernel {
+            plan: TilePlan::new("fs_bem.near_table.apply", ranges.len() as u64),
+            ranges,
+            body: |start: usize, end: usize, _cx: &Cx<'_>| -> ControlFlow<Cancelled, Vec<C64>> {
+                ControlFlow::Continue((start..end).map(&row).collect())
+            },
+        };
+        let gate = CancelGate::new_clock_free();
+        let chunks = if let Some(crew) = parked {
+            crew.run_with_gate(&kernel, &gate)
+                .0
+                .expect("NearTable::apply tile kernel cannot cancel")
+        } else {
+            cached_host_pool(workers).with_parked_crew_local(|crew| {
+                crew.run_with_gate(&kernel, &gate)
+                    .0
+                    .expect("NearTable::apply tile kernel cannot cancel")
+            })
+        };
+        let mut out = Vec::with_capacity(n);
+        for chunk in chunks {
+            out.extend_from_slice(&chunk);
+        }
         out
     }
 
@@ -588,6 +729,7 @@ pub struct IterativeRadiation<'a> {
     near_cache_bytes: usize,
     setup_s: f64,
     stamp: u64,
+    pool: Option<TilePool>,
 }
 
 /// Clone is a numerical checkpoint at a completed GMRES restart boundary.
@@ -690,9 +832,15 @@ fn stamp_directional(mut stamp: u64, options: Option<&DirectionalOptions>) -> u6
 }
 
 impl<'a> IterativeRadiation<'a> {
-    /// Robin extension of this same FMM/GMRES owner. The original A-block
-    /// Jacobi inverse remains a right preconditioner; the recomputed residual
-    /// is always that of A+ik*B*beta, including both BM rows.
+    /// Robin extension of this same FMM/GMRES owner. For local admittances
+    /// (`Admittance::Local`), near-field block-Jacobi right-preconditioner
+    /// blocks are built from the same-leaf entries of `A + i*k*B*diag(beta)`
+    /// (`S` from the near rule's table when present and `D'` from its centroid
+    /// adjoint entries, as `B` is applied). Zero admittance (`Rigid` or
+    /// all-zero `beta`) uses the rigid path bitwise unchanged, and nonlocal
+    /// `BoundaryOperator` laws keep the rigid `A`-block preconditioner because
+    /// their near structure is caller-owned. The recomputed residual is always
+    /// that of `A + i*k*B*beta`, including both Burton-Miller rows.
     pub fn prepare_bc(
         surface: &'a SpherePanels,
         k: f64,
@@ -702,20 +850,192 @@ impl<'a> IterativeRadiation<'a> {
         admittance: super::bc::Admittance<'a>,
         gate: &CancelGate,
     ) -> Result<Self, IterativeError> {
+        let started = Instant::now();
         poll(gate)?;
-        if formulation == Formulation::PlainCbie {
+        // The explicit rigid law already belongs to the Neumann operator.
+        if formulation == Formulation::PlainCbie
+            && !matches!(admittance, super::bc::Admittance::Rigid)
+        {
             return Err(IterativeError::Invalid {
                 what: "Robin boundaries keep the Burton-Miller iterative owner",
             });
         }
         admittance.validate(surface.areas().len())?;
         super::bc::validate_closed(surface)?;
-        let mut out = Self::prepare(surface, k, medium, formulation, options, gate)?;
-        if !admittance.is_zero() {
-            out.stamp = (out.stamp ^ admittance.stamp()).wrapping_mul(0x100000001b3);
-            out.admittance = Some(admittance);
+        if admittance.is_zero() {
+            return Self::prepare(surface, k, medium, formulation, options, gate);
         }
+        let mut out = match admittance {
+            super::bc::Admittance::Local { beta, .. } => {
+                // Build the layer owner once without inverting A-only blocks
+                // before the actual A + i*k*B*diag(beta) blocks are factored.
+                let mut setup_options = options.clone();
+                setup_options.precond = Preconditioner::None;
+                let mut op =
+                    Self::prepare(surface, k, medium, formulation, &setup_options, gate)?;
+                op.prepare_weighted_blocks(None, beta, options.precond, gate)?;
+                op.options.precond = options.precond;
+                op.setup_s = started.elapsed().as_secs_f64();
+                op
+            }
+            super::bc::Admittance::NonLocal { .. } => {
+                // Nonlocal BoundaryOperator laws keep the rigid near blocks:
+                // their near coupling belongs to the caller-supplied operator.
+                Self::prepare(surface, k, medium, formulation, options, gate)?
+            }
+            super::bc::Admittance::Rigid => unreachable!("zero admittance handled above"),
+        };
+        out.stamp = (out.stamp ^ admittance.stamp()).wrapping_mul(0x100000001b3);
+        out.admittance = Some(admittance);
         Ok(out)
+    }
+
+    /// Build same-leaf block-Jacobi right-preconditioner inverses for the
+    /// weighted Burton-Miller operator `A * diag(a) + i*k*B * diag(b)`.
+    /// When `pressure_coeff` is `None`, `a_j = 1` (the standard local Robin
+    /// operator `A + i*k*B*diag(beta)`).
+    pub(crate) fn prepare_weighted_blocks(
+        &mut self,
+        pressure_coeff: Option<&[C64]>,
+        flow_coeff: &[C64],
+        preconditioner: Preconditioner,
+        gate: &CancelGate,
+    ) -> Result<(), IterativeError> {
+        let Preconditioner::NearFieldBlockJacobi { max_block_panels } = preconditioner else {
+            return Ok(());
+        };
+        let n = self.surface.areas().len();
+        if flow_coeff.len() != n || pressure_coeff.is_some_and(|a| a.len() != n) {
+            return Err(IterativeError::Invalid {
+                what: "weighted near-field block coefficients must match panel count",
+            });
+        }
+        let groups: Vec<Vec<usize>> = match &self.layers {
+            Layers::BurtonMiller { double, .. } => double
+                .near_field_blocks()
+                .flat_map(|leaf| leaf.chunks(max_block_panels).map(<[usize]>::to_vec))
+                .collect(),
+            Layers::BurtonMillerCloud(cloud) => {
+                CloudPartition::new(&cloud.double, n, cloud.weights.len())
+                    .leaf_blocks(n, max_block_panels)
+            }
+            Layers::PlainCbie(_) => {
+                return Err(IterativeError::Invalid {
+                    what: "weighted Robin preconditioner requires Burton-Miller",
+                });
+            }
+        };
+        let near_entries = groups
+            .iter()
+            .try_fold(self.near_entries, |count, group| {
+                group
+                    .len()
+                    .checked_mul(group.len())
+                    .and_then(|size| count.checked_add(size))
+            })
+            .ok_or(IterativeError::Invalid {
+                what: "weighted near-field extent overflow",
+            })?;
+        if near_entries > self.options.max_near_entries {
+            return Err(IterativeError::NearFieldBudget {
+                required_entries: near_entries,
+                maximum_entries: self.options.max_near_entries,
+            });
+        }
+        let ik = C64::new(0.0, self.k);
+        for indices in groups {
+            poll(gate)?;
+            let m = indices.len();
+            let mut matrix = vec![C64::ZERO; m * m];
+            for (row, &i) in indices.iter().enumerate() {
+                poll(gate)?;
+                for (column, &j) in indices.iter().enumerate() {
+                    let (left, right) = self.near_pair(i, j)?;
+                    let a_term = match pressure_coeff {
+                        Some(a) => left * a[j],
+                        None => left,
+                    };
+                    matrix[row * m + column] = a_term + ik * right * flow_coeff[j];
+                }
+            }
+            if matrix.iter().any(|&z| !finite(z)) {
+                return Err(IterativeError::Invalid {
+                    what: "nonfinite weighted near-field block",
+                });
+            }
+            let inverse =
+                lu_complex(&matrix, m).map_err(|_| IterativeError::SingularNearBlock {
+                    block: self.blocks.len(),
+                })?;
+            self.blocks.push(NearBlock { indices, inverse });
+        }
+        self.near_entries = near_entries;
+        self.stamp = (self.stamp ^ max_block_panels as u64).wrapping_mul(0x100000001b3);
+        poll(gate)
+    }
+
+    // Same-leaf entries of (A_ij, B_ij) matching the Burton-Miller operator's
+    // self closures, direct-interaction kernels, and near-rule table rows.
+    pub(crate) fn near_pair(&self, i: usize, j: usize) -> Result<(C64, C64), IterativeError> {
+        let surface = self.surface;
+        match &self.layers {
+            Layers::BurtonMiller {
+                diagonal_a,
+                diagonal_b,
+                near,
+                ..
+            } => {
+                let (mut a, mut b) = if i == j {
+                    (diagonal_a[i], diagonal_b[i])
+                } else {
+                    let (s, d, dp, h) = kernels(
+                        self.k,
+                        surface.centroids()[i],
+                        surface.normals()[i],
+                        surface.centroids()[j],
+                        surface.normals()[j],
+                    );
+                    (
+                        (d + self.alpha * h).scale(surface.areas()[j]),
+                        (s + self.alpha * dp).scale(surface.areas()[j]),
+                    )
+                };
+                if let Some(table) = near {
+                    a = a
+                        + table.get(i, j, NearOperator::Double).unwrap_or(C64::ZERO)
+                        + self.alpha
+                            * table
+                                .get(i, j, NearOperator::Hypersingular)
+                                .unwrap_or(C64::ZERO);
+                    b = b + table.get(i, j, NearOperator::Single).unwrap_or(C64::ZERO);
+                }
+                Ok((a, b))
+            }
+            Layers::BurtonMillerCloud(cloud) => {
+                if i == j {
+                    return Ok((cloud.diagonal_a[i], cloud.diagonal_b[i]));
+                }
+                let entry = |kind| {
+                    cloud.table.get(i, j, kind).ok_or(IterativeError::Invalid {
+                        what: "near table lacks a same-leaf panel",
+                    })
+                };
+                let (_, _, dp, _) = kernels(
+                    self.k,
+                    surface.centroids()[i],
+                    surface.normals()[i],
+                    surface.centroids()[j],
+                    surface.normals()[j],
+                );
+                Ok((
+                    entry(NearOperator::Double)? + self.alpha * entry(NearOperator::Hypersingular)?,
+                    entry(NearOperator::Single)? + self.alpha * dp.scale(surface.areas()[j]),
+                ))
+            }
+            Layers::PlainCbie(_) => Err(IterativeError::Invalid {
+                what: "weighted near entries require Burton-Miller",
+            }),
+        }
     }
     /// Prepare without allocating any N-by-N matrix. Near blocks are explicitly
     /// bounded, and FMM keeps its original coefficient/translation/P2P budgets.
@@ -825,6 +1145,7 @@ impl<'a> IterativeRadiation<'a> {
             near_cache_bytes: 0,
             setup_s: started.elapsed().as_secs_f64(),
             stamp,
+            pool: (options.workers > 1).then(|| cached_host_pool(options.workers)),
         })
     }
 
@@ -891,6 +1212,7 @@ impl<'a> IterativeRadiation<'a> {
                 near_cache_bytes: 0,
                 setup_s: started.elapsed().as_secs_f64(),
                 stamp,
+                pool: (options.workers > 1).then(|| cached_host_pool(options.workers)),
             });
         }
         let points = || surface.centroids().to_vec();
@@ -1110,6 +1432,7 @@ impl<'a> IterativeRadiation<'a> {
             near_cache_bytes,
             setup_s: started.elapsed().as_secs_f64(),
             stamp,
+            pool: (options.workers > 1).then(|| cached_host_pool(options.workers)),
         })
     }
 
@@ -1140,6 +1463,21 @@ impl<'a> IterativeRadiation<'a> {
         q: &[C64],
         gate: &CancelGate,
     ) -> Result<Vec<C64>, IterativeError> {
+        if let Some(pool) = &self.pool {
+            pool.with_parked_crew_local(|parked| {
+                self.boundary_rhs_from_flux_pooled(q, gate, Some(parked))
+            })
+        } else {
+            self.boundary_rhs_from_flux_pooled::<()>(q, gate, None)
+        }
+    }
+
+    pub(crate) fn boundary_rhs_from_flux_pooled<Caps: Send + Sync + 'static>(
+        &self,
+        q: &[C64],
+        gate: &CancelGate,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
+    ) -> Result<Vec<C64>, IterativeError> {
         poll(gate)?;
         if q.len() != self.surface.areas().len() || q.iter().any(|&z| !finite(z)) {
             return Err(IterativeError::Invalid {
@@ -1155,7 +1493,7 @@ impl<'a> IterativeRadiation<'a> {
                 ..
             } => (diagonal_b, near, single, adjoint),
             Layers::PlainCbie(cbie) => {
-                let rhs = cbie.single_layer(self.k, &self.options, &q, gate)?;
+                let rhs = cbie.single_layer_pooled(self.k, &self.options, &q, gate, parked)?;
                 if rhs.iter().any(|v| !finite(*v)) {
                     return Err(IterativeError::Invalid {
                         what: "nonfinite radiation right-hand side",
@@ -1164,8 +1502,13 @@ impl<'a> IterativeRadiation<'a> {
                 return Ok(rhs);
             }
             Layers::BurtonMillerCloud(cloud) => {
-                let rhs =
-                    cloud.apply_b(self.alpha, &q, self.surface.areas(), self.options.workers)?;
+                let rhs = cloud.apply_b_pooled(
+                    self.alpha,
+                    &q,
+                    self.surface.areas(),
+                    self.options.workers,
+                    parked,
+                )?;
                 poll(gate)?;
                 if rhs.iter().any(|v| !finite(*v)) {
                     return Err(IterativeError::Invalid {
@@ -1180,18 +1523,25 @@ impl<'a> IterativeRadiation<'a> {
             .zip(self.surface.areas())
             .map(|(&q, &a)| q.scale(a))
             .collect();
-        let single = single.potentials(&weighted)?;
+        let single = match parked {
+            Some(crew) => single.potentials_pooled(&weighted, crew)?,
+            None => single.potentials(&weighted)?,
+        };
         poll(gate)?;
-        let adjoint = adjoint.potentials(&weighted)?;
+        let adjoint = match parked {
+            Some(crew) => adjoint.potentials_pooled(&weighted, crew)?,
+            None => adjoint.potentials(&weighted)?,
+        };
         poll(gate)?;
         let mut rhs_complex: Vec<_> = (0..q.len())
             .map(|i| single[i] + self.alpha * adjoint[i] + diagonal_b[i] * q[i])
             .collect();
         if let Some(table) = near {
-            let extra = table.apply(
+            let extra = table.apply_pooled(
                 &[(NearOperator::Single, C64::ONE)],
                 &q,
                 self.options.workers,
+                parked,
             );
             for (value, extra) in rhs_complex.iter_mut().zip(extra) {
                 *value = *value + extra;
@@ -1278,6 +1628,19 @@ impl<'a> IterativeRadiation<'a> {
 
     /// Original unpreconditioned complex A application, including self closure.
     pub fn apply(&self, pressure: &[C64], gate: &CancelGate) -> Result<Vec<C64>, IterativeError> {
+        if let Some(pool) = &self.pool {
+            pool.with_parked_crew_local(|parked| self.apply_with_pool(pressure, gate, Some(parked)))
+        } else {
+            self.apply_with_pool::<()>(pressure, gate, None)
+        }
+    }
+
+    pub(crate) fn apply_with_pool<Caps: Send + Sync + 'static>(
+        &self,
+        pressure: &[C64],
+        gate: &CancelGate,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
+    ) -> Result<Vec<C64>, IterativeError> {
         poll(gate)?;
         if pressure.len() != self.surface.areas().len() {
             return Err(IterativeError::Invalid {
@@ -1297,21 +1660,28 @@ impl<'a> IterativeRadiation<'a> {
                     .zip(self.surface.areas())
                     .map(|(&p, &a)| p.scale(a))
                     .collect();
-                let d = double.potentials(&weighted)?;
+                let d = match parked {
+                    Some(crew) => double.potentials_pooled(&weighted, crew)?,
+                    None => double.potentials(&weighted)?,
+                };
                 poll(gate)?;
-                let h = mixed.potentials(&weighted)?;
+                let h = match parked {
+                    Some(crew) => mixed.potentials_pooled(&weighted, crew)?,
+                    None => mixed.potentials(&weighted)?,
+                };
                 poll(gate)?;
                 let mut out: Vec<_> = (0..pressure.len())
                     .map(|i| d[i] + self.alpha * h[i] + diagonal_a[i] * pressure[i])
                     .collect();
                 if let Some(table) = near {
-                    let extra = table.apply(
+                    let extra = table.apply_pooled(
                         &[
                             (NearOperator::Double, C64::ONE),
                             (NearOperator::Hypersingular, self.alpha),
                         ],
                         pressure,
                         self.options.workers,
+                        parked,
                     );
                     for (value, extra) in out.iter_mut().zip(extra) {
                         *value = *value + extra;
@@ -1320,12 +1690,17 @@ impl<'a> IterativeRadiation<'a> {
                 out
             }
             Layers::PlainCbie(cbie) => {
-                let far = cbie.double.far_potentials(&cbie.charges(pressure))?;
+                let charges = cbie.charges(pressure);
+                let far = match parked {
+                    Some(crew) => cbie.double.far_potentials_pooled(&charges, crew)?,
+                    None => cbie.double.far_potentials(&charges)?,
+                };
                 poll(gate)?;
-                let mut out = cbie.table.apply(
+                let mut out = cbie.table.apply_pooled(
                     &[(NearOperator::Double, C64::ONE)],
                     pressure,
                     self.options.workers,
+                    parked,
                 );
                 for (i, value) in out.iter_mut().enumerate() {
                     *value = *value + far[i] - pressure[i].scale(0.5);
@@ -1333,7 +1708,7 @@ impl<'a> IterativeRadiation<'a> {
                 out
             }
             Layers::BurtonMillerCloud(cloud) => {
-                let out = cloud.apply_a(self.alpha, pressure, self.options.workers)?;
+                let out = cloud.apply_a_pooled(self.alpha, pressure, self.options.workers, parked)?;
                 poll(gate)?;
                 out
             }
@@ -1344,7 +1719,11 @@ impl<'a> IterativeRadiation<'a> {
                 .into_iter()
                 .map(|v| v.scale(1.0 / (self.medium.density * self.medium.sound_speed)))
                 .collect();
-            let b = self.boundary_rhs(&velocity, gate)?;
+            let q: Vec<_> = velocity
+                .iter()
+                .map(|&v| v * C64::new(0.0, self.k * self.medium.sound_speed * self.medium.density))
+                .collect();
+            let b = self.boundary_rhs_from_flux_pooled(&q, gate, parked)?;
             for (a, b) in out.iter_mut().zip(b) {
                 *a = *a + b;
             }
@@ -1379,18 +1758,37 @@ impl<'a> IterativeRadiation<'a> {
         gate: &CancelGate,
         cancel: &mut impl FnMut(usize) -> bool,
     ) -> Result<SolveReport, IterativeError> {
-        self.advance_with_operator(state, cycles, gate, cancel, &|x, gate| self.apply(x, gate))
+        let apply = DirectRadiationApply(self);
+        self.advance_with_operator(state, cycles, gate, cancel, &apply)
     }
 
     // Right preconditioning, restart checkpoints, actual residual recomputation,
     // cancellation and failure accounting have one owner for both coordinates.
-    fn advance_with_operator(
+    pub(crate) fn advance_with_operator<F: PooledApply>(
         &self,
         state: &mut IterativeState,
         cycles: usize,
         gate: &CancelGate,
         cancel: &mut impl FnMut(usize) -> bool,
-        complex_apply: &dyn Fn(&[C64], &CancelGate) -> Result<Vec<C64>, IterativeError>,
+        complex_apply: &F,
+    ) -> Result<SolveReport, IterativeError> {
+        if let Some(pool) = &self.pool {
+            pool.with_parked_crew_local(|parked| {
+                self.advance_loop(state, cycles, gate, cancel, complex_apply, Some(parked))
+            })
+        } else {
+            self.advance_loop::<(), F>(state, cycles, gate, cancel, complex_apply, None)
+        }
+    }
+
+    fn advance_loop<Caps: Send + Sync + 'static, F: PooledApply>(
+        &self,
+        state: &mut IterativeState,
+        cycles: usize,
+        gate: &CancelGate,
+        cancel: &mut impl FnMut(usize) -> bool,
+        complex_apply: &F,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
     ) -> Result<SolveReport, IterativeError> {
         if state.stamp != self.stamp {
             return Err(IterativeError::Invalid {
@@ -1401,6 +1799,7 @@ impl<'a> IterativeRadiation<'a> {
         let op = RealOp {
             owner: self,
             complex_apply,
+            parked,
             gate,
             first_error: RefCell::new(None),
             matvecs: Cell::new(0),
@@ -1454,16 +1853,25 @@ impl<'a> IterativeRadiation<'a> {
         state: &IterativeState,
     ) -> Result<(RadiationSolution, SolveReport, ResourceReceipt), IterativeError> {
         let (pressure, report, receipt) = self.finish_coordinates(state)?;
+        self.build_radiation_solution(pressure, &state.velocity, report, receipt)
+    }
+
+    fn build_radiation_solution(
+        &self,
+        pressure: Vec<C64>,
+        velocity_input: &[C64],
+        report: SolveReport,
+        receipt: ResourceReceipt,
+    ) -> Result<(RadiationSolution, SolveReport, ResourceReceipt), IterativeError> {
         let velocity = if let Some(admittance) = self.admittance {
             let absorbed = admittance.image(&pressure)?;
-            state
-                .velocity
+            velocity_input
                 .iter()
                 .zip(absorbed)
                 .map(|(&v, y)| v - y.scale(1.0 / (self.medium.density * self.medium.sound_speed)))
                 .collect()
         } else {
-            state.velocity.clone()
+            velocity_input.to_vec()
         };
         let (radiated_power, radiated_power_roundoff_interval, power_diagnostics) =
             evaluate_radiated_power(&pressure, &velocity, self.surface.areas(), self.medium);
@@ -1485,6 +1893,191 @@ impl<'a> IterativeRadiation<'a> {
             report,
             receipt,
         ))
+    }
+
+    /// Solve the prepared right-preconditioned boundary-integral equation using
+    /// GCRO-DR subspace recycling across consecutive frequency-sweep or
+    /// multi-RHS solves.
+    ///
+    /// Leaves the default restarted-GMRES path (`start` / `advance` / `finish`)
+    /// untouched. Fails closed on invalid `gcro_config`, cancellation, non-finite
+    /// operator output, or non-convergence (never publishing an unconverged
+    /// [`RadiationSolution`]).
+    pub fn solve_recycled(
+        &self,
+        velocity: &[C64],
+        gcro_config: GcroDrConfig,
+        subspace: &mut RecycledSubspace,
+        gate: &CancelGate,
+    ) -> Result<(RadiationSolution, SolveReport, ResourceReceipt), IterativeError> {
+        self.solve_recycled_controlled(velocity, gcro_config, subspace, gate, &mut |_| false)
+    }
+
+    /// Deterministic cancellation-predicate variant of [`Self::solve_recycled`].
+    ///
+    /// `cancel` is polled immediately before each matrix-vector product with the
+    /// cumulative matvec index (starting at `0`).
+    pub fn solve_recycled_controlled(
+        &self,
+        velocity: &[C64],
+        gcro_config: GcroDrConfig,
+        subspace: &mut RecycledSubspace,
+        gate: &CancelGate,
+        cancel: &mut impl FnMut(usize) -> bool,
+    ) -> Result<(RadiationSolution, SolveReport, ResourceReceipt), IterativeError> {
+        let validated_config = gcro_config.validate().map_err(|err| match err {
+            GcroDrError::MemoryBudgetExceeded { .. } => IterativeError::Invalid {
+                what: "GCRO-DR workspace exceeds configured max_bytes",
+            },
+            _ => IterativeError::Invalid {
+                what: "invalid GCRO-DR configuration",
+            },
+        })?;
+        let started = Instant::now();
+        let rhs_complex = self.boundary_rhs(velocity, gate)?;
+        if let Some(pool) = &self.pool {
+            pool.with_parked_crew_local(|parked| {
+                self.solve_recycled_loop(
+                    &rhs_complex,
+                    velocity,
+                    validated_config,
+                    subspace,
+                    started,
+                    gate,
+                    cancel,
+                    Some(parked),
+                )
+            })
+        } else {
+            self.solve_recycled_loop::<()>(
+                &rhs_complex,
+                velocity,
+                validated_config,
+                subspace,
+                started,
+                gate,
+                cancel,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_recycled_loop<Caps: Send + Sync + 'static>(
+        &self,
+        rhs_complex: &[C64],
+        velocity: &[C64],
+        gcro_config: GcroDrConfig,
+        subspace: &mut RecycledSubspace,
+        started: Instant,
+        gate: &CancelGate,
+        cancel: &mut impl FnMut(usize) -> bool,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
+    ) -> Result<(RadiationSolution, SolveReport, ResourceReceipt), IterativeError> {
+        let mut rhs = stack(rhs_complex);
+        let mut maximum = 0.0_f64;
+        for chunk in rhs.chunks(256) {
+            poll(gate)?;
+            maximum = chunk.iter().fold(maximum, |a, b| a.max(b.abs()));
+        }
+        let rhs_scale = if maximum == 0.0 { 1.0 } else { maximum };
+        for chunk in rhs.chunks_mut(256) {
+            poll(gate)?;
+            for value in chunk {
+                *value /= rhs_scale;
+            }
+        }
+        if maximum == 0.0 {
+            let pressure = vec![C64::ZERO; self.surface.areas().len()];
+            let report = SolveReport::from_claim(
+                0,
+                ResidualClaim::TrueEuclidean(0.0),
+                self.options.tol,
+                vec![0.0],
+            );
+            let receipt = self.receipt_for(started.elapsed().as_secs_f64(), 0, 0);
+            return self.build_radiation_solution(pressure, velocity, report, receipt);
+        }
+        let effective_config = GcroDrConfig {
+            restart: gcro_config
+                .restart
+                .min(rhs.len())
+                .min(self.options.max_iters)
+                .max(1),
+            ..gcro_config
+        };
+        let mut gcro = GcroDrState::new(&rhs, effective_config).map_err(|err| match err {
+            GcroDrError::MemoryBudgetExceeded { .. } => IterativeError::Invalid {
+                what: "GCRO-DR workspace exceeds configured max_bytes",
+            },
+            _ => IterativeError::Invalid {
+                what: "invalid GCRO-DR configuration",
+            },
+        })?;
+        let max_cycles = self
+            .options
+            .max_iters
+            .div_ceil(effective_config.restart)
+            .max(1);
+        let mut matvecs = 0usize;
+        let run_result = gcro.run_fallible_closure(
+            rhs.len(),
+            &rhs,
+            subspace,
+            self.options.tol,
+            max_cycles,
+            |x, y| {
+                if cancel(matvecs) {
+                    return Err(IterativeError::Cancelled { matvecs });
+                }
+                poll(gate).map_err(|_| IterativeError::Cancelled { matvecs })?;
+                matvecs += 1;
+                let applied = self.apply_with_pool(&self.inverse(&unstack(x)), gate, parked)?;
+                y.copy_from_slice(&stack(&applied));
+                Ok(())
+            },
+        );
+        let report = match run_result {
+            Ok(report) => {
+                if gate.is_requested() {
+                    return Err(IterativeError::Cancelled { matvecs });
+                }
+                report
+            }
+            Err(GcroDrFallibleError::Operator(IterativeError::Cancelled { .. }))
+            | Err(GcroDrFallibleError::Cancelled) => {
+                return Err(IterativeError::Cancelled { matvecs });
+            }
+            Err(GcroDrFallibleError::Operator(other)) => return Err(other),
+            Err(GcroDrFallibleError::NonFiniteOperator) => {
+                return Err(IterativeError::Invalid {
+                    what: "nonfinite boundary-integral application",
+                });
+            }
+            Err(GcroDrFallibleError::GcroDr(GcroDrError::MemoryBudgetExceeded { .. })) => {
+                return Err(IterativeError::Invalid {
+                    what: "GCRO-DR workspace exceeds configured max_bytes",
+                });
+            }
+            Err(GcroDrFallibleError::GcroDr(_)) => {
+                return Err(IterativeError::Invalid {
+                    what: "invalid GCRO-DR configuration",
+                });
+            }
+        };
+        let mut pressure = self.inverse(&unstack(&gcro.x));
+        for value in &mut pressure {
+            *value = value.scale(rhs_scale);
+        }
+        let receipt = self.receipt_for(started.elapsed().as_secs_f64(), matvecs, report.iters);
+        if !report.converged_euclidean() || pressure.iter().any(|v| !finite(*v)) {
+            return Err(IterativeError::NotConverged {
+                pressure,
+                report,
+                receipt,
+            });
+        }
+        self.build_radiation_solution(pressure, velocity, report, receipt)
     }
 
     fn finish_coordinates(
@@ -1844,12 +2437,13 @@ impl CbieLayers {
 
     /// The dense owner's S q: the near rows plus a far-field single layer on
     /// the same cloud and leaf capacity, hence the same tree and partition.
-    fn single_layer(
+    fn single_layer_pooled<Caps: Send + Sync + 'static>(
         &self,
         k: f64,
         options: &IterativeOptions,
         q: &[C64],
         gate: &CancelGate,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
     ) -> Result<Vec<C64>, IterativeError> {
         let kernel = HelmholtzSingle { k };
         let mut single = FmmC64::new_far_field_within(
@@ -1860,11 +2454,18 @@ impl CbieLayers {
             options.budget(),
         )?;
         single.set_workers(options.workers)?;
-        let far = single.far_potentials(&self.charges(q))?;
+        let charges = self.charges(q);
+        let far = match parked {
+            Some(crew) => single.far_potentials_pooled(&charges, crew)?,
+            None => single.far_potentials(&charges)?,
+        };
         poll(gate)?;
-        let mut out = self
-            .table
-            .apply(&[(NearOperator::Single, C64::ONE)], q, options.workers);
+        let mut out = self.table.apply_pooled(
+            &[(NearOperator::Single, C64::ONE)],
+            q,
+            options.workers,
+            parked,
+        );
         for (value, &f) in out.iter_mut().zip(&far) {
             *value = *value + f;
         }
@@ -2109,22 +2710,33 @@ impl BmCloudLayers {
                 (d0, n0)
             };
             let workers = options.workers.clamp(1, n.max(1));
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|w| {
-                        let row = &row;
-                        scope.spawn(move || {
-                            (w * n / workers..(w + 1) * n / workers)
-                                .map(row)
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().expect("near static row worker panicked"))
-                    .collect()
-            })
+            if workers <= 1 || n <= 1 {
+                (0..n).map(row).collect()
+            } else {
+                let pool = cached_host_pool(workers);
+                let parts = (pool.workers() * 4).min(n);
+                let ranges = contiguous_ranges(n, parts);
+                let kernel = RangeTileKernel {
+                    plan: TilePlan::new("fs_bem.near_statics", ranges.len() as u64),
+                    ranges,
+                    body: |start: usize,
+                           end: usize,
+                           _cx: &Cx<'_>|
+                           -> ControlFlow<Cancelled, Vec<(f64, f64)>> {
+                        ControlFlow::Continue((start..end).map(&row).collect())
+                    },
+                };
+                let no_cancel = CancelGate::new_clock_free();
+                pool.with_parked_crew_local(|parked| {
+                    parked
+                        .run_with_gate(&kernel, &no_cancel)
+                        .0
+                        .expect("near_statics tile kernel cannot cancel")
+                })
+                .into_iter()
+                .flatten()
+                .collect()
+            }
         };
         // D' keeps its centroid rows: the point D_0 sum closes it.
         poll(gate)?;
@@ -2210,17 +2822,30 @@ impl BmCloudLayers {
     }
 
     /// The dense rule's A p.
-    fn apply_a(&self, alpha: C64, p: &[C64], workers: usize) -> Result<Vec<C64>, IterativeError> {
+    fn apply_a_pooled<Caps: Send + Sync + 'static>(
+        &self,
+        alpha: C64,
+        p: &[C64],
+        workers: usize,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
+    ) -> Result<Vec<C64>, IterativeError> {
         let charges = self.charges(p);
-        let d = self.double.far_potentials(&charges)?;
-        let h = self.mixed.far_potentials(&charges)?;
-        let mut out = self.table.apply(
+        let d = match parked {
+            Some(crew) => self.double.far_potentials_pooled(&charges, crew)?,
+            None => self.double.far_potentials(&charges)?,
+        };
+        let h = match parked {
+            Some(crew) => self.mixed.far_potentials_pooled(&charges, crew)?,
+            None => self.mixed.far_potentials(&charges)?,
+        };
+        let mut out = self.table.apply_pooled(
             &[
                 (NearOperator::Double, C64::ONE),
                 (NearOperator::Hypersingular, alpha),
             ],
             p,
             workers,
+            parked,
         );
         for (i, value) in out.iter_mut().enumerate() {
             *value = *value + d[i] + alpha * h[i] + self.diagonal_a[i] * p[i];
@@ -2229,19 +2854,27 @@ impl BmCloudLayers {
     }
 
     /// The dense rule's B q, with D' on its centroid rows.
-    fn apply_b(
+    fn apply_b_pooled<Caps: Send + Sync + 'static>(
         &self,
         alpha: C64,
         q: &[C64],
         areas: &[f64],
         workers: usize,
+        parked: Option<&ParkedTilePool<'_, Caps>>,
     ) -> Result<Vec<C64>, IterativeError> {
-        let s = self.single.far_potentials(&self.charges(q))?;
+        let charges = self.charges(q);
+        let s = match parked {
+            Some(crew) => self.single.far_potentials_pooled(&charges, crew)?,
+            None => self.single.far_potentials(&charges)?,
+        };
         let weighted: Vec<C64> = q.iter().zip(areas).map(|(&q, &a)| q.scale(a)).collect();
-        let adjoint = self.adjoint.potentials(&weighted)?;
-        let mut out = self
-            .table
-            .apply(&[(NearOperator::Single, C64::ONE)], q, workers);
+        let adjoint = match parked {
+            Some(crew) => self.adjoint.potentials_pooled(&weighted, crew)?,
+            None => self.adjoint.potentials(&weighted)?,
+        };
+        let mut out =
+            self.table
+                .apply_pooled(&[(NearOperator::Single, C64::ONE)], q, workers, parked);
         for (i, value) in out.iter_mut().enumerate() {
             *value = *value + s[i] + alpha * adjoint[i] + self.diagonal_b[i] * q[i];
         }
@@ -2249,16 +2882,17 @@ impl BmCloudLayers {
     }
 }
 
-struct RealOp<'a, 's> {
+struct RealOp<'a, 's, 'p, Caps: Send + Sync + 'static, F: PooledApply> {
     owner: &'a IterativeRadiation<'s>,
-    complex_apply: &'a dyn Fn(&[C64], &CancelGate) -> Result<Vec<C64>, IterativeError>,
+    complex_apply: &'a F,
+    parked: Option<&'a ParkedTilePool<'p, Caps>>,
     gate: &'a CancelGate,
     first_error: RefCell<Option<IterativeError>>,
     matvecs: Cell<usize>,
     offset: usize,
     cancel: RefCell<&'a mut dyn FnMut(usize) -> bool>,
 }
-impl LinearOp for RealOp<'_, '_> {
+impl<Caps: Send + Sync + 'static, F: PooledApply> LinearOp for RealOp<'_, '_, '_, Caps, F> {
     fn n(&self) -> usize {
         2 * self.owner.surface.areas().len()
     }
@@ -2274,7 +2908,11 @@ impl LinearOp for RealOp<'_, '_> {
         }
         .and_then(|()| {
             self.matvecs.set(self.matvecs.get() + 1);
-            (self.complex_apply)(&self.owner.inverse(&unstack(x)), self.gate)
+            self.complex_apply.apply_pooled(
+                &self.owner.inverse(&unstack(x)),
+                self.gate,
+                self.parked,
+            )
         });
         match result {
             Ok(v) => y.copy_from_slice(&stack(&v)),
@@ -2361,6 +2999,24 @@ pub fn solve_radiation_iterative(
     let mut state = operator.start(velocity, gate)?;
     operator.advance(&mut state, options.max_iters.saturating_add(1), gate)?;
     operator.finish(&state)
+}
+
+/// One-shot GCRO-DR recycled convenience for multi-frequency or multi-RHS
+/// radiation sweeps carrying a caller-owned [`RecycledSubspace`].
+#[allow(clippy::too_many_arguments)]
+pub fn solve_radiation_iterative_recycled(
+    surface: &SpherePanels,
+    k: f64,
+    medium: Medium,
+    velocity: &[C64],
+    formulation: Formulation,
+    options: &IterativeOptions,
+    gcro_config: GcroDrConfig,
+    subspace: &mut RecycledSubspace,
+    gate: &CancelGate,
+) -> Result<(RadiationSolution, SolveReport, ResourceReceipt), IterativeError> {
+    let operator = IterativeRadiation::prepare(surface, k, medium, formulation, options, gate)?;
+    operator.solve_recycled(velocity, gcro_config, subspace, gate)
 }
 
 #[cfg(test)]
@@ -2641,6 +3297,536 @@ mod cbie_tests {
             ),
             Err(IterativeError::Invalid { what }) if what.contains("already stores")
         ));
+    }
+}
+
+#[cfg(test)]
+mod gcro_dr_recycle_tests {
+    use super::*;
+
+    #[test]
+    fn helmholtz_gcro_dr_frequency_sweep_matches_gmres_and_recycles_subspace() {
+        let surface = SpherePanels::icosphere(1.0, 2).unwrap();
+        let n = surface.areas().len();
+        let medium = Medium {
+            density: 1.225,
+            sound_speed: 343.0,
+        };
+        // Non-uniform multipole velocity profile so Krylov spans multiple modes.
+        let velocity: Vec<C64> = surface
+            .centroids()
+            .iter()
+            .map(|c| C64::new(1.0 + 0.5 * c[2] + 0.25 * (c[0] * c[0] - c[1] * c[1]), 0.2 * c[1]))
+            .collect();
+        let options = IterativeOptions {
+            tol: 1e-8,
+            restart: 30,
+            max_iters: 240,
+            fmm_order: 4,
+            leaf_capacity: 32,
+            ..IterativeOptions::default()
+        };
+        let gcro_config = GcroDrConfig {
+            restart: 20,
+            recycle_dim: 6,
+            ..GcroDrConfig::default()
+        };
+        let gate = CancelGate::new_clock_free();
+        let mut subspace = RecycledSubspace::new(2 * n);
+
+        for k in [1.10_f64, 1.15, 1.20] {
+            let (ref_sol, ref_rep, _) = solve_radiation_iterative(
+                &surface,
+                k,
+                medium,
+                &velocity,
+                Formulation::BurtonMiller,
+                &options,
+                &gate,
+            )
+            .unwrap();
+            assert!(ref_rep.converged_euclidean());
+
+            let (rec_sol, rec_rep, rec_rcpt) = solve_radiation_iterative_recycled(
+                &surface,
+                k,
+                medium,
+                &velocity,
+                Formulation::BurtonMiller,
+                &options,
+                gcro_config,
+                &mut subspace,
+                &gate,
+            )
+            .unwrap();
+            assert!(rec_rep.converged_euclidean());
+            assert!(rec_rcpt.matvecs > 0);
+            assert!(rec_sol.radiated_power.is_finite() && rec_sol.radiated_power > 0.0);
+
+            let max_ref = ref_sol
+                .pressure
+                .iter()
+                .fold(0.0_f64, |m, p| m.max(p.abs()))
+                .max(1e-30);
+            let max_diff = ref_sol
+                .pressure
+                .iter()
+                .zip(&rec_sol.pressure)
+                .fold(0.0_f64, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_diff / max_ref < 1e-6,
+                "k={k}: recycled pressure drift {} exceeds 1e-6",
+                max_diff / max_ref
+            );
+            let power_rel =
+                (rec_sol.radiated_power - ref_sol.radiated_power).abs() / ref_sol.radiated_power.abs().max(1e-30);
+            assert!(
+                power_rel < 1e-6,
+                "k={k}: radiated power drift {power_rel} exceeds 1e-6"
+            );
+        }
+        assert!(
+            !subspace.is_empty(),
+            "frequency sweep should retain harmonic Ritz deflation vectors"
+        );
+    }
+
+    #[test]
+    fn helmholtz_gcro_dr_multi_rhs_zero_drive_and_cancellation_fail_closed() {
+        let surface = SpherePanels::icosphere(1.0, 2).unwrap();
+        let n = surface.areas().len();
+        let medium = Medium {
+            density: 1.225,
+            sound_speed: 343.0,
+        };
+        let k = 1.25;
+        let options = IterativeOptions {
+            tol: 1e-8,
+            restart: 30,
+            max_iters: 240,
+            fmm_order: 4,
+            leaf_capacity: 32,
+            ..IterativeOptions::default()
+        };
+        let gate = CancelGate::new_clock_free();
+        let op = IterativeRadiation::prepare(
+            &surface,
+            k,
+            medium,
+            Formulation::BurtonMiller,
+            &options,
+            &gate,
+        )
+        .unwrap();
+
+        let gcro_config = GcroDrConfig {
+            restart: 16,
+            recycle_dim: 4,
+            ..GcroDrConfig::default()
+        };
+        let mut subspace = RecycledSubspace::new(2 * n);
+
+        // Zero drive returns exact silence in zero matvecs without touching subspace.
+        let zero_vel = vec![C64::ZERO; n];
+        let (z_sol, z_rep, z_rcpt) = op
+            .solve_recycled(&zero_vel, gcro_config, &mut subspace, &gate)
+            .unwrap();
+        assert!(z_rep.converged_euclidean());
+        assert_eq!(z_rcpt.matvecs, 0);
+        assert!(z_sol.pressure.iter().all(|&p| p == C64::ZERO));
+        assert!(subspace.is_empty());
+
+        // Invalid GCRO-DR configuration refuses before any matvec.
+        let bad_cfg = GcroDrConfig {
+            restart: 0,
+            ..gcro_config
+        };
+        let unit_vel = vec![C64::ONE; n];
+        assert!(matches!(
+            op.solve_recycled(&unit_vel, bad_cfg, &mut subspace, &gate),
+            Err(IterativeError::Invalid { .. })
+        ));
+
+        // Deterministic matvec-index cancellation stops cleanly at matvec index 2.
+        let cancel_err = op
+            .solve_recycled_controlled(&unit_vel, gcro_config, &mut subspace, &gate, &mut |mv| {
+                mv >= 2
+            })
+            .unwrap_err();
+        assert!(
+            matches!(cancel_err, IterativeError::Cancelled { matvecs: 2 }),
+            "expected Cancelled {{ matvecs: 2 }}, got {cancel_err:?}"
+        );
+
+        // Multi-RHS solve reuses the same prepared operator & subspace across distinct drives.
+        let rhs_a: Vec<C64> = surface
+            .centroids()
+            .iter()
+            .map(|c| C64::new(1.0 + 0.4 * c[0], -0.3 * c[2]))
+            .collect();
+        let rhs_b: Vec<C64> = surface
+            .centroids()
+            .iter()
+            .map(|c| C64::new(0.6 * c[1] + 0.3 * c[2], 0.8 + 0.2 * c[0]))
+            .collect();
+        for drive in [&rhs_a, &rhs_b] {
+            let mut st = op.start(drive, &gate).unwrap();
+            op.advance(&mut st, options.max_iters + 1, &gate).unwrap();
+            let (ref_sol, _, _) = op.finish(&st).unwrap();
+            let (rec_sol, rec_rep, _) = op
+                .solve_recycled(drive, gcro_config, &mut subspace, &gate)
+                .unwrap();
+            assert!(rec_rep.converged_euclidean());
+            let scale = ref_sol
+                .pressure
+                .iter()
+                .fold(0.0_f64, |m, p| m.max(p.abs()))
+                .max(1e-30);
+            let err = ref_sol
+                .pressure
+                .iter()
+                .zip(&rec_sol.pressure)
+                .fold(0.0_f64, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(err / scale < 1e-6, "multi-RHS drift {}", err / scale);
+        }
+    }
+
+    #[test]
+    fn robin_preconditioner_uses_a_plus_ik_beta_b_blocks_across_rules_and_keeps_nonlocal_rigid() {
+        let coarse_surface =
+            SpherePanels::icosphere(1.0, if cfg!(debug_assertions) { 1 } else { 2 }).unwrap();
+        let tri_surface = SpherePanels::icosphere(1.0, 2).unwrap();
+        let medium = Medium::air();
+        let rho_c = medium.density * medium.sound_speed;
+        // The 80-panel sphere resolves 6.78 panels per wavelength at k=1.5.
+        // At k=2 it falls below the six-panel admission floor.
+        let k = if cfg!(debug_assertions) { 1.5 } else { 2.0 };
+        let beta = C64::new(2.0, 1.0);
+        let gate = CancelGate::new_clock_free();
+        let rigid_oracle = C64::new(k * k, -k).scale(1.0 / (1.0 + k * k));
+        let oracle = (rigid_oracle / (C64::ONE + beta * rigid_oracle)).scale(rho_c);
+
+        for rule in [
+            PanelRule::Centroid,
+            PanelRule::TriangleNear { max_pairs: 1 << 20 },
+            PanelRule::Triangle { max_pairs: 1 << 20 },
+        ] {
+            // `PanelRule::Triangle` requires leaves spanning `CBIE_MIN_LEAF_RADII = 4.0`
+            // panel radii (`icosphere(_, 2)` = 320 panels); `Centroid` and `TriangleNear`
+            // run on the 80-panel sphere in debug so default `cargo test` finishes quickly
+            // while release still runs all three rules on the full 320-panel sphere.
+            let is_triangle = matches!(rule, PanelRule::Triangle { .. });
+            let surface = if is_triangle {
+                &tri_surface
+            } else {
+                &coarse_surface
+            };
+            let n = surface.areas().len();
+            let beta_vec = vec![beta; n];
+            let law = super::super::bc::Admittance::Local {
+                beta: &beta_vec,
+                declared_active: false,
+            };
+            let drive = vec![C64::ONE; n];
+            let varied_drive: Vec<C64> = surface
+                .centroids()
+                .iter()
+                .map(|c| {
+                    C64::new(
+                        1.0 + 0.6 * c[0] - 0.4 * c[1] + 0.3 * c[2] * c[2],
+                        0.5 * c[2] - 0.3 * c[0] * c[1],
+                    )
+                })
+                .collect();
+            let (tol, fmm_order, diff_tol) = if cfg!(debug_assertions) {
+                if is_triangle {
+                    (1e-5, 2, 1e-3)
+                } else {
+                    (1e-7, 3, 1e-5)
+                }
+            } else {
+                (1e-9, 4, 1e-6)
+            };
+            let options = IterativeOptions {
+                tol,
+                restart: 40,
+                max_iters: 240,
+                fmm_order,
+                // `Triangle` clusters seven quadrature points per panel, and
+                // its leaves must span CBIE_MIN_LEAF_RADII panel radii.
+                leaf_capacity: if is_triangle {
+                    512
+                } else if cfg!(debug_assertions) {
+                    16
+                } else {
+                    32
+                },
+                panel_rule: rule,
+                precond: Preconditioner::NearFieldBlockJacobi {
+                    max_block_panels: if is_triangle || !cfg!(debug_assertions) {
+                        32
+                    } else {
+                        16
+                    },
+                },
+                ..IterativeOptions::default()
+            };
+            let op_robin = IterativeRadiation::prepare_bc(
+                surface,
+                k,
+                medium,
+                Formulation::BurtonMiller,
+                &options,
+                law,
+                &gate,
+            )
+            .unwrap();
+            let mut op_rigid_blocks = IterativeRadiation::prepare(
+                surface,
+                k,
+                medium,
+                Formulation::BurtonMiller,
+                &options,
+                &gate,
+            )
+            .unwrap();
+            assert_eq!(op_robin.near_entries, op_rigid_blocks.near_entries);
+            op_rigid_blocks.stamp =
+                (op_rigid_blocks.stamp ^ law.stamp()).wrapping_mul(0x100000001b3);
+            op_rigid_blocks.admittance = Some(law);
+
+            // Analytic l=0 pulsating sphere check (skipped only for debug `Triangle` to keep
+            // default debug runtime short; `varied_drive` below exercises both solves on all
+            // rules in both debug and release).
+            if !(cfg!(debug_assertions) && is_triangle) {
+                let mut st_robin = op_robin.start(&drive, &gate).unwrap();
+                let rep_robin = op_robin.advance(&mut st_robin, 240, &gate).unwrap();
+                assert!(rep_robin.converged_euclidean());
+                let (sol_robin, _, _) = op_robin.finish(&st_robin).unwrap();
+
+                let mut st_rigid = op_rigid_blocks.start(&drive, &gate).unwrap();
+                let rep_rigid = op_rigid_blocks.advance(&mut st_rigid, 240, &gate).unwrap();
+                assert!(rep_rigid.converged_euclidean());
+                let (sol_rigid, _, _) = op_rigid_blocks.finish(&st_rigid).unwrap();
+
+                let mean_p = sol_robin
+                    .pressure
+                    .iter()
+                    .zip(surface.areas())
+                    .fold(C64::ZERO, |acc, (&p, &a)| acc + p.scale(a))
+                    .scale(1.0 / surface.areas().iter().sum::<f64>());
+                let rel_err = (mean_p - oracle).abs() / oracle.abs();
+                // Only the coarse debug mesh needs the wider discretization allowance.
+                let oracle_tol = if cfg!(debug_assertions) { 0.08 } else { 0.05 };
+                assert!(rel_err < oracle_tol, "rule {rule:?}: rel_err={rel_err}");
+                let max_diff = sol_robin
+                    .pressure
+                    .iter()
+                    .zip(&sol_rigid.pressure)
+                    .fold(0.0_f64, |m, (&a, &b)| m.max((a - b).abs()));
+                assert!(
+                    max_diff / oracle.abs() < diff_tol,
+                    "rule {rule:?}: preconditioned solutions diverged by {}",
+                    max_diff / oracle.abs()
+                );
+            }
+
+            // Multi-mode drive: Robin A + ik*beta*B blocks strictly reduce GMRES iterations.
+            let mut st_var_robin = op_robin.start(&varied_drive, &gate).unwrap();
+            let rep_var_robin = op_robin.advance(&mut st_var_robin, 240, &gate).unwrap();
+            assert!(rep_var_robin.converged_euclidean());
+            let (sol_var_robin, _, _) = op_robin.finish(&st_var_robin).unwrap();
+
+            let mut st_var_rigid = op_rigid_blocks.start(&varied_drive, &gate).unwrap();
+            let rep_var_rigid = op_rigid_blocks.advance(&mut st_var_rigid, 240, &gate).unwrap();
+            assert!(rep_var_rigid.converged_euclidean());
+            let (sol_var_rigid, _, _) = op_rigid_blocks.finish(&st_var_rigid).unwrap();
+
+            println!(
+                "rule {rule:?}: {} iterations with Robin blocks, {} with rigid blocks",
+                rep_var_robin.iters, rep_var_rigid.iters
+            );
+            assert!(
+                rep_var_robin.iters < rep_var_rigid.iters,
+                "rule {rule:?}: Robin preconditioner ({}) should beat rigid blocks ({})",
+                rep_var_robin.iters,
+                rep_var_rigid.iters
+            );
+            let var_scale = sol_var_robin
+                .pressure
+                .iter()
+                .fold(0.0_f64, |m, p| m.max(p.abs()))
+                .max(1e-30);
+            let var_diff = sol_var_robin
+                .pressure
+                .iter()
+                .zip(&sol_var_rigid.pressure)
+                .fold(0.0_f64, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                var_diff / var_scale < diff_tol,
+                "rule {rule:?}: varied-drive preconditioned solutions diverged by {}",
+                var_diff / var_scale
+            );
+        }
+
+        // Nonlocal BoundaryOperator laws keep the rigid A-blocks explicitly.
+        let n_coarse = coarse_surface.areas().len();
+        struct ScaleOp(usize, C64);
+        impl super::super::bc::BoundaryOperator for ScaleOp {
+            fn len(&self) -> usize {
+                self.0
+            }
+            fn fingerprint(&self) -> u64 {
+                0xA110_C001
+            }
+            fn apply(&self, pressure: &[C64], output: &mut [C64]) -> Result<(), HelmholtzError> {
+                for (o, &p) in output.iter_mut().zip(pressure) {
+                    *o = self.1 * p;
+                }
+                Ok(())
+            }
+        }
+        let nl = ScaleOp(n_coarse, beta);
+        let options = IterativeOptions {
+            tol: 1e-9,
+            restart: 40,
+            max_iters: 200,
+            fmm_order: if cfg!(debug_assertions) { 3 } else { 4 },
+            leaf_capacity: if cfg!(debug_assertions) { 16 } else { 32 },
+            ..IterativeOptions::default()
+        };
+        let op_rigid = IterativeRadiation::prepare(
+            &coarse_surface,
+            k,
+            medium,
+            Formulation::BurtonMiller,
+            &options,
+            &gate,
+        )
+        .unwrap();
+        let op_nonlocal = IterativeRadiation::prepare_bc(
+            &coarse_surface,
+            k,
+            medium,
+            Formulation::BurtonMiller,
+            &options,
+            super::super::bc::Admittance::NonLocal {
+                operator: &nl,
+                declared_active: false,
+            },
+            &gate,
+        )
+        .unwrap();
+        assert_eq!(op_nonlocal.blocks.len(), op_rigid.blocks.len());
+        for (a, b) in op_nonlocal.blocks.iter().zip(&op_rigid.blocks) {
+            assert_eq!(a.indices, b.indices);
+            let mut x_a = vec![C64::ONE; a.indices.len()];
+            let mut x_b = x_a.clone();
+            a.inverse.solve(&mut x_a);
+            b.inverse.solve(&mut x_b);
+            assert_eq!(x_a, x_b);
+        }
+    }
+
+    #[test]
+    fn robin_preconditioner_planted_double_beta_converges_and_differs_bitwise() {
+        let surface =
+            SpherePanels::icosphere(1.0, if cfg!(debug_assertions) { 1 } else { 2 }).unwrap();
+        let n = surface.areas().len();
+        let medium = Medium::air();
+        let k = 1.5;
+        let beta = C64::new(1.0, 0.5);
+        let beta_vec = vec![beta; n];
+        let double_beta: Vec<C64> = beta_vec.iter().map(|&b| b.scale(2.0)).collect();
+        let law = super::super::bc::Admittance::Local {
+            beta: &beta_vec,
+            declared_active: false,
+        };
+        let drive: Vec<C64> = surface
+            .centroids()
+            .iter()
+            .map(|c| C64::new(1.0 + 0.3 * c[0], -0.2 * c[2]))
+            .collect();
+        let gate = CancelGate::new_clock_free();
+        let options = IterativeOptions {
+            tol: 1e-8,
+            restart: 40,
+            max_iters: 240,
+            fmm_order: if cfg!(debug_assertions) { 3 } else { 4 },
+            leaf_capacity: if cfg!(debug_assertions) { 16 } else { 32 },
+            panel_rule: PanelRule::TriangleNear { max_pairs: 1 << 20 },
+            precond: Preconditioner::NearFieldBlockJacobi {
+                max_block_panels: if cfg!(debug_assertions) { 16 } else { 32 },
+            },
+            ..IterativeOptions::default()
+        };
+
+        let op_exact = IterativeRadiation::prepare_bc(
+            &surface,
+            k,
+            medium,
+            Formulation::BurtonMiller,
+            &options,
+            law,
+            &gate,
+        )
+        .unwrap();
+
+        let mut setup_none = options.clone();
+        setup_none.precond = Preconditioner::None;
+        let mut op_planted = IterativeRadiation::prepare(
+            &surface,
+            k,
+            medium,
+            Formulation::BurtonMiller,
+            &setup_none,
+            &gate,
+        )
+        .unwrap();
+        op_planted
+            .prepare_weighted_blocks(None, &double_beta, options.precond, &gate)
+            .unwrap();
+        op_planted.options.precond = options.precond;
+        op_planted.stamp = (op_planted.stamp ^ law.stamp()).wrapping_mul(0x100000001b3);
+        op_planted.admittance = Some(law);
+
+        let mut st_exact = op_exact.start(&drive, &gate).unwrap();
+        let rep_exact = op_exact.advance(&mut st_exact, 240, &gate).unwrap();
+        assert!(rep_exact.converged_euclidean());
+        let (sol_exact, _, _) = op_exact.finish(&st_exact).unwrap();
+
+        let mut st_planted = op_planted.start(&drive, &gate).unwrap();
+        let rep_planted = op_planted.advance(&mut st_planted, 240, &gate).unwrap();
+        assert!(rep_planted.converged_euclidean());
+        let (sol_planted, _, _) = op_planted.finish(&st_planted).unwrap();
+
+        // Both solve the exact same Robin operator to within tolerance...
+        let scale = sol_exact
+            .pressure
+            .iter()
+            .fold(0.0_f64, |m, p| m.max(p.abs()))
+            .max(1e-30);
+        let max_diff = sol_exact
+            .pressure
+            .iter()
+            .zip(&sol_planted.pressure)
+            .fold(0.0_f64, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_diff / scale < 1e-6,
+            "planted 2*beta preconditioner must converge to same operator: drift={}",
+            max_diff / scale
+        );
+        // ...but must NOT be bitwise equal, proving the preconditioner blocks
+        // genuinely differ and participate in the Krylov trajectory.
+        let bitwise_equal = sol_exact
+            .pressure
+            .iter()
+            .zip(&sol_planted.pressure)
+            .all(|(a, b)| a.re.to_bits() == b.re.to_bits() && a.im.to_bits() == b.im.to_bits());
+        assert!(
+            !bitwise_equal,
+            "planted 2*beta preconditioner must not be bitwise equal to exact beta build"
+        );
     }
 }
 

@@ -6,11 +6,17 @@
 //! `cargo run -p xtask -- check-all`.
 
 pub mod batched;
+/// Band-plus-dense-border symmetric positive-definite Cholesky factorization.
+pub mod band_chol;
+/// Sparse-tile reverse block Cholesky and augmented-border fused factorize+solve kernels.
+pub mod block_cholesky;
 pub mod batched_f32;
 pub mod canonical_check;
 pub mod canonical_qr;
 pub mod canonical_tree;
 pub mod canonical_tree_gauge;
+/// Incremental dense forward `L * L^T +/- x * x^T` rank-1 Cholesky updates.
+pub mod chol_update;
 /// Positive acyclic population evolution and integrated transformation counts.
 pub mod decay;
 pub mod eigen;
@@ -19,6 +25,8 @@ pub mod factor;
 pub mod gemm;
 pub mod mixed;
 pub mod nonlinear_eig;
+/// 3×3 polar `SO(3)` rotation extraction and right-handed symmetric eigendecomposition.
+pub mod polar3;
 /// Prepared force residues and analytic parameter tangents of resolved poles.
 pub mod pole_response;
 pub mod rand_nla;

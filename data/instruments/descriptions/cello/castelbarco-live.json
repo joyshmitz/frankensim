@@ -1,0 +1,54 @@
+{
+  "source": "Castelbarco BWV 1010. Use the same nut, bridge, string and horsehair cards, sleeve and exterior radiation as the recital. These extra values are uncalibrated live reductions.",
+  "tailpiece": {
+    "assumption": "Uniform pivoting bar, 220 mm long with a mean section of 45 by 7 mm. Replace ebony by PX0314 in the metal assembly.",
+    "length_m": 0.22, "volume_m3": 0.0000693, "density_kg_m3": 1210
+  },
+  "hand": {
+    "assumption": "Linear string height over the board and one force budget shared by all sounding strings. Tangent pad stiffness times the 25 ms relaxation estimate resists both sideways and twisting motion at a seated stop.",
+    "clearance_slope": 0.014, "max_normal_load_n": 6.0,
+    "rest": "After 600 ms without a key or pedal, let the four fingers settle lightly, each seeking 0.25 N over 120 ms. These are player choices. Keep solving for six seconds from lift and let the two receivers ring out."
+  },
+  "bow": {
+    "source": "Stick diameters of a fine cello bow measured by Woolhouse, distance from the head and diameter in mm, read from Gough 2011, figure 6 (https://knutsacoustics.com/files/gough-taper,-jasa-camber-and-flexibility.pdf). Gough's modulus. Density and handheld damping from Guettler, sections 4.1 and 4.2 (https://knutsacoustics.com/files/some-bow-properties-cism.pdf). The recital's 80 g and balance point stand. Whatever the stick and the hair leave of the first moment sits in the head.",
+    "check": "The same integrals on Woolhouse's violin stick give 793 N/m between supports 50 mm from its ends, where Askenfelt measured 770, and 0.0052 kg m² about the thumb for 60 g balanced at 190 mm, where Guettler prints 0.0053. Held at the end of the thumb leather and pushed 50 mm from the head, this cello stick gives 95 N/m. A player who measured pernambuco cello sticks that way found 133 to 160 (https://maestronet.com/forum/index.php?/topic/176582-cello-bow-questions/).",
+    "diameters_mm": [[0, 6.27], [25, 6.65], [76, 7.11], [140, 7.62], [229, 8.07], [305, 8.46], [406, 8.84], [508, 9.14], [610, 9.40], [730, 9.40]],
+    "thumb_from_head_m": 0.645, "young_modulus_pa": 2.2e10, "density_kg_m3": 985, "held_q": 8,
+    "spiccato": "Two player choices, how high the hand holds the hair ready and how soon it is back there. The bow should land once and leave. On all four strings, open and a major third up, it does so from 1.5 to 5 mm at 36 ms. From 1.5 mm at 28 ms it lands three or four times.",
+    "lift_m": 0.0025, "return_s": 0.036
+  },
+  "midi": {
+    "calibration": "All mappings below are uncalibrated player requests. No controller modifies receiver samples.",
+    "note": "Choose an open string or a stop up to 13 semitones from the nut. Prefer the highest available string. On the retuned metal instrument take D3 on G and climb D through C4 to keep a pad on the upper wires up to the heel. Prefer a free string in chords. The score and fingerboard override these choices.",
+    "velocity": "For u = velocity divided by 127, multiply the requested speed by 0.2 + 0.8u and the bearing effort by 0.75 + 0.25u. At the default setting the fastest request is 0.40 m/s.",
+    "release_velocity": "Delay finger lift from 24 to 0 ms after key release.",
+    "pitch_bend": "Move the stop continuously. Follow RPN 0 and MPE zones (RPN 6). Change strings beyond reach.",
+    "pressure": "Polyphonic or channel pressure adds up to 50 percent bearing effort on the selected string.",
+    "CC74": "Move the bow up to 22 mm toward or away from the bridge, centred on 64.",
+    "CC1_33": "Add vibrato travel to the stopped finger.",
+    "CC2_34_and_11_43": "Breath and expression each scale the requested draw from zero to full.",
+    "CC64": "Delay lift by up to 50 ms below half travel. Hold the note at half travel or above.",
+    "CC66": "Hold only keys down on the rising edge.",
+    "CC67": "Reduce bearing effort by up to 35 percent.",
+    "CC68": "At note-on, values from 64 select the connected draw in Solo. Overlap different pitches to keep moving. Sample the member, zone manager and auxiliary pedalboard. Releasing the switch restores the panel selection for the next attack.",
+    "CC92": "On note-on, 1 through 127 select tremolo at 5 through 13 individual strokes per second. Rate changes preserve the active phase. Zero restores the panel rate and the next note follows its stroke choice. CC 68 takes priority. The largest value on the member, zone manager and auxiliary pedalboards applies.",
+    "combination": "One bow averages simultaneous draw, station and vibrato requests. Each string retains its own relative load, bounded between 0.5 and 1.5."
+  },
+  "return": {
+    "assumption": "One cycle of tension loss per return for the fundamental, plus the recital finger loss at a stop. Partials above it lose what the string card's two loss factors take on the way from the bridge to the stop and back. The air's drag on the string is left out.",
+    "spreading": 0.0,
+    "torsion": "Assume the given twist Q holds across frequencies. Resolve loss per cycle on the long path to the nut or finger. The short leg uses the open torsional fundamental. The wooden cello's strings retain their clamped supports.",
+    "gold_guide": {
+      "assumption": "The outer turns of a wound string roll in a circular groove. Assume a groove radius 1.25 times the string's. Normal force is tension times the norm of the sum of unit vectors from the notch toward the nut and toward the tail slot. Linear lateral stiffness is that force divided by the radial clearance. Tail slots follow the 3D assembly at 0.68 of notch x and 0.073 - 6 x squared metres in height. Fixed rotation at the tail. No local slip, sleeve rotation or groove wear. `grooves` in cello_live.py computes the stiffness for the gold strings of the card.",
+      "groove_radius_ratio": 1.25
+    }
+  },
+  "articulation": {
+    "portato": "A group continues in one direction while there is room for 160 ms of nominal travel. Check the speed to 16% and the load request to 55%, then build again after 18 ms. The arm travels through unloaded shifts.",
+    "tremolo": "Brake and build over three nominal arm response times each side of each change. Repeated short draws alternate under one held finger. A change of pitch can carry the arm phase. The applied grip, speed and reversal times depend on the loaded hand."
+  },
+  "receiver": {
+    "assumption": "The main pair of the recital: two omnidirectional microphones half a metre apart, 2.4 m from the bridge, in the recital's hall. One feeds each ear. Fixed conversion to digital amplitude for both materials.",
+    "pascal_per_full_scale": 2.0, "wood_seconds": 3.0, "gold_seconds": 6.0
+  }
+}

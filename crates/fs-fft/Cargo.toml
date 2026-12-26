@@ -33,7 +33,7 @@ fs-roofline = { path = "../fs-roofline" }
 fs-substrate = { path = "../fs-substrate" }
 # Constellation reference oracle (test-only): SciPy-compatible complex FFT
 # semantics and backward normalization for the BEDROCK transform battery.
-fsci-fft = { path = "../../../frankenscipy/crates/fsci-fft", version = "=0.4.0" }
+fsci-fft = { path = "../../../frankenscipy/crates/fsci-fft", version = ">=0.4.0, <0.6.0" }
 
 [lints]
 workspace = true
@@ -45,7 +45,7 @@ name = "sixstep"
 required-features = ["frontier-sixstep"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-asupersync = { path = "../../../asupersync" }
+asupersync = { version = "0.7.0", path = "../../../asupersync" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-asupersync = { path = "../../../asupersync", default-features = false, features = ["wasm-browser-prod", "runtime-core", "proc-macros", "nightly-outcome-try"] }
+asupersync = { version = "0.7.0", path = "../../../asupersync", default-features = false, features = ["wasm-browser-prod", "runtime-core", "proc-macros", "nightly-outcome-try"] }

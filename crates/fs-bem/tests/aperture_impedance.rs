@@ -4,8 +4,10 @@
 //! sphere. G1 of M2.5-W3b realizes the same matrix as a delay-extracted,
 //! shared-pole rational model. Large: run release, --test-threads=1, on
 //! ts1/trj.
-use fs_bem::helmholtz::aperture::{Aperture, ApertureRoute, aperture_impedance};
-use fs_bem::helmholtz::{IterativeOptions, Medium};
+use fs_bem::helmholtz::aperture::{
+    Aperture, ApertureRefinement, ApertureRoute, aperture_impedance, refine_aperture_supports,
+};
+use fs_bem::helmholtz::{HelmholtzError, IterativeOptions, Medium};
 use fs_bem::panel3d::SpherePanels;
 use fs_bem::radiation_bake::lathe_profile;
 use fs_bem::reciprocal_radiation::Budget;
@@ -124,8 +126,12 @@ const HOLES: [((f64, f64), (f64, f64)); 2] = [
 ];
 
 fn tube(rung: usize) -> (SpherePanels, Vec<Aperture>) {
-    let stations = 12 << rung;
-    let around = 12 << rung;
+    tube_grid(12 << rung)
+}
+
+fn tube_grid(grid: usize) -> (SpherePanels, Vec<Aperture>) {
+    let stations = grid;
+    let around = grid;
     // Equal-area faceting: each ring polygon encloses pi R^2. Inscribed rings
     // (radius R) were measured first: the mouth area ran 6.75e-4 / 6.99e-4 /
     // 7.05e-4 m^2 against pi R^2 = 7.07e-4 over 12 / 24 / 48 sides, and that
@@ -193,8 +199,9 @@ fn multi_aperture_body_panel_ladder_converges() {
         .collect();
     let gate = CancelGate::new_clock_free();
     // Workers and the M2L row cache are scheduling budgets only: every dense
-    // and iterative solve is bit-identical at any worker count.
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+    // and iterative solve is bit-identical at any worker count. At most 8
+    // workers: the owner's run limit is 8 cores (AGENTS.md RULE 1.1).
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     // 360 / 1488 / 5856 panels solve dense; the 23232-panel rung is above the
     // dense cap and routes to the FMM/GMRES owner. Its order-5 interpolation
     // error is far below the finest ladder step.
@@ -292,38 +299,229 @@ fn multi_aperture_body_panel_ladder_converges() {
     }
 }
 
+#[test]
+fn aperture_support_refinement_retains_geometry_and_field_work() {
+    let (surface, mut ports) = tube(0);
+    for value in &mut ports[0].shape {
+        *value *= -0.75;
+    }
+    let gate = CancelGate::new_clock_free();
+    let options = ApertureRefinement {
+        levels: 2,
+        neighbor_layers: 2,
+        maximum_panels: 2048,
+    };
+    let (refined, fields) =
+        refine_aperture_supports(&surface, &ports, &[0, 1], options, &gate).unwrap();
+    let panel_count = refined.areas().len();
+    assert!(panel_count > surface.areas().len());
+    let at_cap = ApertureRefinement {
+        maximum_panels: panel_count,
+        ..options
+    };
+    let (repeated, repeat_fields) =
+        refine_aperture_supports(&surface, &ports, &[1, 0, 0], at_cap, &gate).unwrap();
+    assert_eq!(repeated.triangles(), refined.triangles());
+    let integral = |surface: &SpherePanels, field: &Aperture, power: i32| {
+        surface
+            .areas()
+            .iter()
+            .zip(&field.shape)
+            .map(|(&area, &value)| area * value.powi(power))
+            .sum::<f64>()
+    };
+    for ((original, child), repeated) in ports.iter().zip(&fields).zip(&repeat_fields) {
+        assert_eq!(child.reference_point, original.reference_point);
+        assert_eq!(child.normal, original.normal);
+        assert_eq!(child.shape, repeated.shape);
+        for power in [0, 1, 2] {
+            let before = integral(&surface, original, power);
+            let after = integral(&refined, child, power);
+            assert!((after / before - 1.0).abs() <= 1e-13);
+        }
+    }
+    assert!(matches!(
+        refine_aperture_supports(
+            &surface, &ports, &[0, 1],
+            ApertureRefinement { maximum_panels: panel_count - 1, ..options },
+            &gate,
+        ),
+        Err(HelmholtzError::WorkCap { panels }) if panels == panel_count,
+    ));
+    assert!(refine_aperture_supports(&surface, &ports, &[ports.len()], options, &gate).is_err());
+    let triangles = surface.triangles().unwrap();
+    let open = SpherePanels::from_triangles(triangles[..triangles.len() - 1].to_vec()).unwrap();
+    for port in &mut ports {
+        port.shape.pop();
+    }
+    assert!(matches!(
+        refine_aperture_supports(&open, &ports, &[0, 1], options, &gate),
+        Err(HelmholtzError::BadParameter {
+            what: "aperture refinement requires a closed mesh"
+        }),
+    ));
+    gate.request();
+    assert!(matches!(
+        refine_aperture_supports(&open, &ports, &[0, 1], options, &gate),
+        Err(HelmholtzError::Cancelled),
+    ));
+}
+
+#[test]
+#[ignore = "locally refined aperture ladder to 20,256 panels: release only, 6 + 7 GiB solver caches, up to 8 workers"]
+fn locally_refined_aperture_body_panel_ladder() {
+    let medium = Medium::air();
+    let omegas = [500.0, 2000.0].map(|hz| hz * core::f64::consts::TAU);
+    let gate = CancelGate::new_clock_free();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let route = ApertureRoute::Collocation {
+        iterative: Some(IterativeOptions {
+            tol: 1e-8,
+            fmm_order: 5,
+            leaf_capacity: 64,
+            workers,
+            near_field_cache_bytes: 6 << 30,
+            m2l_cache_bytes: 7 << 30,
+            ..IterativeOptions::default()
+        }),
+    };
+    let (base, ports) = tube_grid(48);
+    let solve = |surface: &SpherePanels, ports: &[Aperture], base_grid, levels| {
+        let started = std::time::Instant::now();
+        let matrix = fs_bem::helmholtz::with_dense_workers(workers, || {
+            aperture_impedance(surface, ports, &omegas, medium, &route, &gate)
+        })
+        .unwrap();
+        for row in &matrix.rows {
+            println!(
+                "{{\"suite\":\"fs-bem-aperture\",\"case\":\"local-tube-row\",\"base_grid\":{base_grid},\"levels\":{levels},\"panels\":{},\"hz\":{},\"passivity_margin\":{:.12e},\"reciprocity_defect\":{:.12e},\"route\":\"{}\",\"elapsed_s\":{:.6}}}",
+                surface.areas().len(),
+                row.omega / core::f64::consts::TAU,
+                row.passivity_margin,
+                row.reciprocity_defect,
+                row.route,
+                started.elapsed().as_secs_f64()
+            );
+        }
+        assert!(
+            matrix
+                .rows
+                .iter()
+                .all(|row| row.passivity_margin.is_finite() && row.passivity_margin >= 0.0)
+        );
+        let route = if surface.areas().len() > fs_bem::helmholtz::MAX_DENSE_PANELS {
+            "iterative"
+        } else {
+            "dense"
+        };
+        assert!(matrix.rows.iter().all(|row| row.route == route));
+        matrix
+    };
+    let options = |levels| ApertureRefinement {
+        levels,
+        neighbor_layers: 2,
+        maximum_panels: 32768,
+    };
+    let baseline = solve(&base, &ports, 48, 0);
+    let mut ladder = vec![baseline];
+    for levels in 1..=4 {
+        let (surface, ports) =
+            refine_aperture_supports(&base, &ports, &[0, 1], options(levels), &gate).unwrap();
+        let result = solve(&surface, &ports, 48, levels);
+        assert!(
+            result
+                .volume_gains
+                .iter()
+                .zip(&ladder[0].volume_gains)
+                .all(|(&refined, &base)| (refined / base - 1.0).abs() < 1e-12)
+        );
+        ladder.push(result);
+    }
+    // A separate base grid challenges errors that local refinement cannot
+    // remove, including the original faceting and the fixed mouth mesh.
+    let (reference_base, reference_ports) = tube_grid(72);
+    let (reference_surface, reference_ports) = refine_aperture_supports(
+        &reference_base,
+        &reference_ports,
+        &[0, 1],
+        options(3),
+        &gate,
+    )
+    .unwrap();
+    let independent = solve(&reference_surface, &reference_ports, 72, 3);
+    let relative_gap = |a: &[C64], b: &[C64]| {
+        let delta: Vec<_> = a.iter().zip(b).map(|(&a, &b)| a - b).collect();
+        frobenius(&delta) / frobenius(b)
+    };
+    let mut accepted = true;
+    for (i, omega) in omegas.into_iter().enumerate() {
+        let steps: Vec<_> = ladder
+            .windows(2)
+            .map(|w| relative_gap(&w[0].rows[i].impedance, &w[1].rows[i].impedance))
+            .collect();
+        let last = steps[steps.len() - 1];
+        let ratio = steps[steps.len() - 2] / last;
+        let estimate = last / (ratio - 1.0);
+        let holdout = relative_gap(
+            &ladder.last().unwrap().rows[i].impedance,
+            &independent.rows[i].impedance,
+        );
+        let pass = steps.windows(2).all(|step| step[0] > step[1])
+            && estimate.is_finite()
+            && estimate > 0.0
+            && estimate <= 1e-3
+            && holdout <= 1e-3;
+        println!(
+            "{{\"suite\":\"fs-bem-aperture\",\"case\":\"local-tube-accuracy\",\"hz\":{},\"steps\":{steps:?},\"finest_error_estimate\":{estimate:.12e},\"independent_mesh_gap\":{holdout:.12e},\"tolerance\":0.001,\"pass\":{pass}}}",
+            omega / core::f64::consts::TAU,
+        );
+        accepted &= pass;
+    }
+    assert!(
+        accepted,
+        "tube discretization must meet the 1e-3 Frobenius gate at both frequencies"
+    );
+}
+
 /// W3b G1: the coarse tube's aperture matrix (200 Hz to 4 kHz) as a
 /// delay-extracted, shared-pole rational model. Delays are the reference
 /// point distances over c. The order ladder must fall monotonically to the
 /// declared 1e-3 matrix-relative operator tolerance; grid passivity of the
-/// restored model is reported.
+/// restored model is reported. A separate uniform-grid causality check on the
+/// raw BEM data must pass before fitting.
 #[test]
 fn mimo_rational_order_ladder() {
     use fs_vfit::FitOptions;
+    use fs_vfit::causality::{CausalityError, CausalityOptions, check_mimo_causality};
     use fs_vfit::mimo::{
-        check_delayed_mimo_passivity, delayed_mimo_vector_fit, repair_delayed_mimo_passivity,
+        MAX_MIMO_REPAIR_ROUNDS, MimoBandVerdict, MimoLimitError, MimoRepairLimits,
+        certify_delayed_mimo_band_passivity, check_delayed_mimo_passivity, delayed_mimo_vector_fit,
+        fit_delayed_mimo_with_limit, repair_delayed_mimo_with_limits,
     };
+    use fs_vfit::passivity::PassivityError;
     let (surface, apertures) = tube(0);
     let medium = Medium::air();
     let omegas: Vec<f64> = (0..120)
         .map(|i| core::f64::consts::TAU * 200.0 * det::exp(det::ln(20.0) * f64::from(i) / 119.0))
         .collect();
     let gate = CancelGate::new_clock_free();
-    let matrix = aperture_impedance(
-        &surface,
-        &apertures,
-        &omegas,
-        medium,
-        &ApertureRoute::Collocation { iterative: None },
-        &gate,
-    )
-    .unwrap();
-    // e^{-iwt} BEM data onto fs-vfit's s = i omega axis.
-    let data: Vec<Vec<C64>> = matrix
-        .rows
-        .iter()
-        .map(|r| r.impedance.iter().map(|z| z.conj()).collect())
-        .collect();
+    let sample = |frequencies: &[f64]| -> Vec<Vec<C64>> {
+        let matrix = aperture_impedance(
+            &surface,
+            &apertures,
+            frequencies,
+            medium,
+            &ApertureRoute::Collocation { iterative: None },
+            &gate,
+        )
+        .unwrap();
+        // Convert e^{-iwt} BEM data onto fs-vfit's s = i omega axis.
+        matrix
+            .rows
+            .iter()
+            .map(|r| r.impedance.iter().map(|z| z.conj()).collect())
+            .collect()
+    };
     let n = apertures.len();
     let delays: Vec<f64> = (0..n * n)
         .map(|i| {
@@ -335,6 +533,58 @@ fn mimo_rational_order_ladder() {
             det::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / medium.sound_speed
         })
         .collect();
+
+    // The dispersion check requires a uniform half-step grid. Its conclusion
+    // is conditional on the stated envelope for the unmeasured high-frequency tail.
+    let dispersion_omegas: Vec<_> = (0..96)
+        .map(|i| core::f64::consts::TAU * 4_000.0 * (f64::from(i) + 0.5) / 96.0)
+        .collect();
+    let dispersion_data = sample(&dispersion_omegas);
+    let causality_options = CausalityOptions {
+        subtractions: 4,
+        tail_bound_ratio: 3.0,
+        relative_data_tolerance: 1e-3,
+    };
+    let reports = check_mimo_causality(
+        &dispersion_omegas,
+        &dispersion_data,
+        n,
+        &delays,
+        &causality_options,
+    )
+    .unwrap();
+    assert_eq!(reports.len(), n * n);
+    let worst_ratio = reports
+        .iter()
+        .map(|r| r.worst_ratio)
+        .fold(0.0_f64, f64::max);
+
+    let mut overextracted = delays.clone();
+    overextracted[1] += 500e-6;
+    let Err(CausalityError::NonCausal {
+        entry: 1,
+        error,
+        bound,
+        ..
+    }) = check_mimo_causality(
+        &dispersion_omegas,
+        &dispersion_data,
+        n,
+        &overextracted,
+        &causality_options,
+    )
+    else {
+        panic!("the planted advance must fail at mutual entry 1");
+    };
+    println!(
+        "{{\"suite\":\"fs-bem-aperture\",\"case\":\"mimo-bem-causality\",\"entries\":{},\"samples\":{},\"worst_ratio\":{worst_ratio:.12e},\"planted_advance_us\":500,\"planted_error_ratio\":{:.12e},\"tail_bound_ratio\":{}}}",
+        reports.len(),
+        dispersion_omegas.len(),
+        error / bound,
+        causality_options.tail_bound_ratio,
+    );
+
+    let data = sample(&omegas);
     let mut errors = Vec::new();
     let mut finest = None;
     for order in [2, 4, 6, 8] {
@@ -371,7 +621,12 @@ fn mimo_rational_order_ladder() {
     assert!(errors[errors.len() - 1] <= 1e-3, "finest order: {errors:?}");
     // Repair moves residues only, and must stay within 0.1 x the 1e-3
     // operator tolerance over the band.
-    let (repaired, repair) = repair_delayed_mimo_passivity(&model, band).unwrap();
+    let repair_limits = MimoRepairLimits {
+        max_rounds: MAX_MIMO_REPAIR_ROUNDS,
+        max_working_bytes: 64 << 20,
+        max_relative_change: 1e-4,
+    };
+    let (repaired, repair) = repair_delayed_mimo_with_limits(&model, band, repair_limits).unwrap();
     println!(
         "{{\"suite\":\"fs-bem-aperture\",\"case\":\"mimo-repair\",\"rounds\":{},\"relative_perturbation\":{:.3e},\"max_relative_change\":{:.3e},\"passive\":{},\"worst\":{:.3e}}}",
         repair.rounds,
@@ -387,6 +642,137 @@ fn mimo_rational_order_ladder() {
         "repair perturbation {:.3e} above 0.1 x tol",
         repair.max_relative_change
     );
+    let proof = certify_delayed_mimo_band_passivity(&repaired, [band.0, band.1], 65_536).unwrap();
+    let passed = proof.verdict == MimoBandVerdict::Certified;
+    println!(
+        "{{\"suite\":\"fs-bem-aperture\",\"case\":\"mimo-band-passivity\",\"omega_min\":{},\"omega_max\":{},\"checked_intervals\":{},\"pass\":{passed}}}",
+        band.0, band.1, proof.checked_intervals
+    );
+    assert!(passed, "{proof:?}");
+
+    let cap_options = FitOptions {
+        fit_d: false,
+        ..FitOptions::new(8)
+    };
+    let (first_accepted, accepted_report) =
+        fit_delayed_mimo_with_limit(&omegas, &data, n, &delays, &cap_options, true, 1e-3).unwrap();
+    let accepted_order = first_accepted.model.order();
+    assert!((2..=cap_options.order).contains(&accepted_order));
+    let at_cap = FitOptions {
+        order: accepted_order,
+        ..cap_options
+    };
+    let (replay, _) =
+        fit_delayed_mimo_with_limit(&omegas, &data, n, &delays, &at_cap, true, 1e-3).unwrap();
+    assert_eq!(replay, first_accepted);
+    let below_cap = FitOptions {
+        order: accepted_order - 1,
+        ..cap_options
+    };
+    let order_refusal =
+        fit_delayed_mimo_with_limit(&omegas, &data, n, &delays, &below_cap, true, 1e-3)
+            .unwrap_err();
+    let MimoLimitError::OrderCap {
+        max_order,
+        best_relative_error: Some(below_cap_error),
+    } = order_refusal
+    else {
+        panic!("missing order-cap refusal: {order_refusal:?}");
+    };
+    assert_eq!(max_order, below_cap.order);
+    assert!(below_cap_error > 1e-3);
+
+    let change = repair.max_relative_change;
+    assert!(repair.rounds > 0 && change > 0.0);
+    let exact_limits = MimoRepairLimits {
+        max_rounds: repair.rounds,
+        max_relative_change: change,
+        ..repair_limits
+    };
+    let (exact, exact_report) =
+        repair_delayed_mimo_with_limits(&model, band, exact_limits).unwrap();
+    assert_eq!(exact, repaired);
+    assert_eq!(exact_report.max_relative_change.to_bits(), change.to_bits());
+    let below_change = MimoRepairLimits {
+        max_relative_change: change.next_down(),
+        ..exact_limits
+    };
+    assert!(matches!(
+        repair_delayed_mimo_with_limits(&model, band, below_change),
+        Err(MimoLimitError::RepairPerturbation { maximum, observed })
+            if maximum.to_bits() == change.next_down().to_bits()
+                && observed.to_bits() == change.to_bits()
+    ));
+    let below_rounds = MimoRepairLimits {
+        max_rounds: repair.rounds - 1,
+        ..exact_limits
+    };
+    assert!(matches!(
+        repair_delayed_mimo_with_limits(&model, band, below_rounds),
+        Err(MimoLimitError::Repair(PassivityError::RepairFailed { rounds }))
+            if rounds == repair.rounds - 1
+    ));
+    println!(
+        "{{\"suite\":\"fs-bem-aperture\",\"case\":\"mimo_fit_caps\",\"order_at_gate\":{accepted_order},\"order_below_gate\":{max_order},\"error_at_gate\":{:.12e},\"error_below_gate\":{below_cap_error:.12e},\"fit_tolerance\":0.001,\"repair_rounds\":{},\"repair_change\":{change:.12e},\"repair_tolerance\":0.0001,\"exact_budgets_pass\":true,\"below_budgets_refused\":true}}",
+        accepted_report.max_relative_error, repair.rounds
+    );
+
+    // Both identifiers see the same proper subset of physical samples. The
+    // vector-fit ladder above keeps its original full-grid acceptance.
+    let training: Vec<_> = (0..omegas.len())
+        .filter(|&i| i % 4 == 0 || i == omegas.len() - 1)
+        .collect();
+    let train_omega: Vec<_> = training.iter().map(|&i| omegas[i]).collect();
+    let train_data: Vec<_> = training.iter().map(|&i| data[i].clone()).collect();
+    let shift = |z: &[C64], omega: f64| -> Vec<C64> {
+        z.iter()
+            .zip(&delays)
+            .map(|(&value, &tau)| {
+                let (sine, cosine) = det::sin_cos(omega * tau);
+                value * C64::new(cosine, sine)
+            })
+            .collect()
+    };
+    let extracted: Vec<_> = train_data
+        .iter()
+        .zip(&train_omega)
+        .map(|(z, &w)| shift(z, w))
+        .collect();
+    let (loewner, _) = fs_vfit::loewner::mimo::fit(&train_omega, &extracted, n, 24, 1e-10).unwrap();
+    let opts = FitOptions {
+        fit_d: false,
+        ..FitOptions::new(8)
+    };
+    let (vf, _) =
+        delayed_mimo_vector_fit(&train_omega, &train_data, n, &delays, &opts, true).unwrap();
+    let relative = |a: &[C64], b: &[C64], scale: f64| {
+        let gap: Vec<_> = a.iter().zip(b).map(|(&x, &y)| x - y).collect();
+        assert!(scale.is_finite() && scale > 0.0, "invalid reference scale");
+        let error = frobenius(&gap) / scale;
+        assert!(error.is_finite(), "nonfinite held-out response error");
+        error
+    };
+    let (mut loewner_error, mut vf_error, mut disagreement) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut withheld = 0;
+    for (i, (&w, reference)) in omegas.iter().zip(&data).enumerate() {
+        if i % 4 == 0 || i == omegas.len() - 1 {
+            continue;
+        }
+        let a = shift(&loewner.eval_iw(w).unwrap(), -w);
+        let b = vf.eval_iw(w);
+        let scale = frobenius(reference);
+        loewner_error = loewner_error.max(relative(&a, reference, scale));
+        vf_error = vf_error.max(relative(&b, reference, scale));
+        disagreement = disagreement.max(relative(&a, &b, scale));
+        withheld += 1;
+    }
+    println!(
+        "{{\"suite\":\"fs-bem-aperture\",\"case\":\"loewner_vs_vf_cross_check_mimo\",\"training\":{},\"withheld\":{withheld},\"loewner_states\":{},\"loewner_max_rel\":{loewner_error:.12e},\"vf_max_rel\":{vf_error:.12e},\"agreement_max_rel\":{disagreement:.12e},\"tolerance\":0.001}}",
+        training.len(),
+        loewner.state_count()
+    );
+    assert!(withheld >= 80, "withheld {withheld}");
+    assert!(loewner_error <= 1e-3 && vf_error <= 1e-3 && disagreement <= 1e-3);
 }
 
 /// The W3a matrix as a duct-network boundary: the coarse tube's two holes and
@@ -489,13 +875,19 @@ fn aperture_matrix_terminates_a_duct_network() {
     let refine = |lo: f64, hi: f64, mutual: bool| -> f64 {
         let ratio = 0.5 * (det::sqrt(5.0) - 1.0);
         let (mut a, mut b) = (lo, hi);
+        let (mut c, mut d) = (b - ratio * (b - a), a + ratio * (b - a));
+        let (mut fc, mut fd) = (z_in(c, mutual).abs(), z_in(d, mutual).abs());
         for _ in 0..28 {
-            let c = b - ratio * (b - a);
-            let d = a + ratio * (b - a);
-            if z_in(c, mutual).abs() > z_in(d, mutual).abs() {
-                b = d;
+            // The surviving interior point stays in the next bracket.
+            // Reuse its original impedance solve.
+            if fc > fd {
+                (b, d, fd) = (d, c, fc);
+                c = b - ratio * (b - a);
+                fc = z_in(c, mutual).abs();
             } else {
-                a = c;
+                (a, c, fc) = (c, d, fd);
+                d = a + ratio * (b - a);
+                fd = z_in(d, mutual).abs();
             }
         }
         0.5 * (a + b)

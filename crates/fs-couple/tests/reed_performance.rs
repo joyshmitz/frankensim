@@ -1,12 +1,13 @@
 //! Authored pressure phrases use the existing reed/TMM solver, not a fixture envelope.
 use std::io::Cursor;
+use fs_couple::driving_point::regional::RegionalDuct;
 use fs_couple::pcm_wav::{encode_pcm16_wav, decimate::Decimator};
 use fs_couple::pcm_wav::observation::{DecimatedRenderer, PressureRenderer};
 use fs_couple::pcm_wav::stream::{Pcm16WavStream, ScheduledWavProgress, render_pressure_pcm16};
 use fs_couple::render::{ReedBoreVoice, ReedObserverParts};
 use fs_couple::render::schedule::reed::{ReedPerformance, MAX_REED_PERFORMANCE_BYTES};
 use fs_couple::thin_plate::PlateBank;
-use fs_duct::{Duct, HoleState, Segment, Termination};
+use fs_duct::{Duct, HoleState, Segment, Termination, WallModel};
 use fs_exec::CancelGate;
 use fs_material::gas::GasState;
 use fs_scenario::{BeatingReed, gesture::{GestureEvent, GestureSchedule, GestureTarget, GestureTrack, GestureValue}};
@@ -31,8 +32,11 @@ fn reference(rate: u32, samples: usize, duct: &Duct, temp: f64, mass: f64, stiff
     let reed = BeatingReed { rest_opening_m: 0.0004, width_m: 0.013,
         closing_pressure_pa: 6000.0, mass_kg: mass, stiffness_n_m: stiffness,
         damping_ratio: 0.35, blowing_pressure_pa: 0.0, attack_s: 0.0 };
-    let mut voice = ReedBoreVoice::new(duct, &air, reed, Termination::UnflangedOpen,
+    let voice = ReedBoreVoice::new(duct, &air, reed, Termination::UnflangedOpen,
         PlateBank::default(), 1.0, rate, samples, None).unwrap();
+    reference_samples(voice, rate, samples)
+}
+fn reference_samples(mut voice: ReedBoreVoice, rate: u32, samples: usize) -> Vec<ReedObserverParts> {
     let gesture = schedule();
     let mut out = Vec::with_capacity(samples);
     // Independent sample-by-sample application, not the adapter's compiler or
@@ -96,11 +100,30 @@ fn supplied_segmented_bore_and_moist_air_owner_control_the_actual_trajectory() {
     let input = INPUT.replace("segments 1\ncylinder 0.0022 0.5",
         "segments 3\ncylinder 0.0022 0.2\nhole 0.0005 0.001 0.0022 0.5\ncone 0.0022 0.00225 0.3")
         .replace("ambient 293.15", "ambient 303.15");
-    let source = ReedPerformance::from_bytes(input.as_bytes(), 37).unwrap();
-    assert_eq!(source.info().segments, 3); assert_eq!(source.info().tone_holes, 1);
-    let expected = observed(&input, reference(48_000, 4801, &duct, 303.15, 0.0, 0.0));
-    assert_eq!(bits(&render(&input, 37)), bits(&expected));
-    assert_ne!(bits(&expected), bits(&render(INPUT, 37)));
+    for (termination, text, humidity) in [
+        (Termination::UnflangedOpen, input.clone(), 0.0),
+        (Termination::FlangedOpen, input.replace("termination unflanged", "termination flanged")
+            .replace("ambient 303.15 101325 0", "ambient 303.15 101325 0.4"), 0.4),
+    ] {
+        let source = ReedPerformance::from_bytes(text.as_bytes(), 37).unwrap();
+        assert_eq!(source.info().segments, 3);
+        assert_eq!(source.info().tone_holes, 1);
+        let air = GasState::try_new_moist_air(303.15, 101_325.0, humidity).unwrap();
+        assert_eq!(*source.ambient_gas(), air);
+        let regional = RegionalDuct::new(&duct, &[air; 3]).unwrap();
+        let reed = BeatingReed { rest_opening_m: 0.0004, width_m: 0.013, closing_pressure_pa: 6000.0,
+            mass_kg: 0.0, stiffness_n_m: 0.0, damping_ratio: 0.35, blowing_pressure_pa: 0.0, attack_s: 0.0 };
+        let voice = ReedBoreVoice::new_with_regional_shunts(&regional, reed, termination,
+            PlateBank::default(), 1.0, 48_000, 4801, WallModel::from_pin(None)).unwrap();
+        let linear = ReedBoreVoice::new_with_regional(&regional, reed, termination,
+            PlateBank::default(), 1.0, 48_000, 4801, None).unwrap();
+        let expected = bits(&observed(&text, reference_samples(voice, 48_000, 4801)));
+        for partition in [1, 37, 512] {
+            assert_eq!(bits(&render(&text, partition)), expected, "{termination:?}, block {partition}");
+        }
+        assert_ne!(expected, bits(&observed(&text, reference_samples(linear, 48_000, 4801))));
+        assert_ne!(expected, bits(&render(INPUT, 37)));
+    }
 }
 
 #[test]
@@ -175,4 +198,83 @@ fn malformed_or_unobserved_physics_and_resource_requests_refuse_before_realizati
     ] { assert!(ReedPerformance::from_bytes(text.as_bytes(), 37).is_err(), "accepted {text}"); }
     assert!(ReedPerformance::from_bytes(INPUT.as_bytes(), 0).is_err());
     assert!(ReedPerformance::from_bytes(&vec![b'x'; MAX_REED_PERFORMANCE_BYTES + 1], 37).is_err());
+}
+
+#[test]
+fn open_vent_with_dc_resistance_near_bore_impedance_stays_bounded() {
+    // Regression for frankensim-05c2j: an open 0.7 x 0.7 mm register vent
+    // (radius 0.35 mm, chimney 0.7 mm, Poiseuille R_dc ~ 2.15e6 Pa s/m^3) in a
+    // 4.5 mm bore (Z_0 ~ 6.5e6 Pa s/m^3, R_dc / Z_0 ~ 0.33, inside [0.19, 0.53])
+    // must remain finite and bounded under both 0 Pa quiet lead-in (zero
+    // one-sided exponential runaway from the initial 5 Pa prime) and active
+    // playing pressure with the baffled-outlet register-hole orifice shunt.
+    let quiet = "\
+frankensim-reed-performance-v1
+audio 48000 9600 20
+ambient 293.15 101325 0
+reed 0.000357 0.0056 17720 2.2e-5 3464 0.114
+baffled_outlet 0 0 0.5 8 32 4800
+termination flanged
+segments 3
+cylinder 0.0045 0.08
+hole 0.00035 0.0007 0.0045 1
+cylinder 0.0045 0.22
+compile_limits 100000 1024
+schedule
+frankensim-gesture-schedule-v1
+control_rate_hz\t1000
+tracks\t1
+track\tblow\tblowing-pressure
+initial\tpressure-pa\t0e0
+events\t0
+";
+    let mut perf_quiet = ReedPerformance::from_bytes(quiet.as_bytes(), 256).unwrap();
+    let mut out_quiet = vec![0.0; 9600];
+    for chunk in out_quiet.chunks_mut(256) {
+        perf_quiet.block(chunk).unwrap();
+    }
+    assert!(out_quiet.iter().all(|v| v.is_finite()), "quiet vent output must stay finite");
+    let quiet_peak = out_quiet.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+    let quiet_tail = out_quiet[7200..].iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+    assert!(
+        quiet_peak < 0.1 && quiet_tail < 1.0e-4,
+        "0 Pa vent lead-in must decay without one-sided runaway: peak={quiet_peak}, tail={quiet_tail}"
+    );
+
+    let blown = "\
+frankensim-reed-performance-v1
+audio 48000 9600 20
+ambient 293.15 101325 0
+reed 0.000357 0.0056 17720 2.2e-5 3464 0.114
+baffled_outlet 0 0 0.5 8 32 4800
+termination flanged
+segments 3
+cone 0.00087 0.005 0.129
+hole 0.00035 0.0007 0.005 1
+cone 0.005 0.015 0.45
+compile_limits 100000 1024
+schedule
+frankensim-gesture-schedule-v1
+control_rate_hz\t1000
+tracks\t1
+track\tblow\tblowing-pressure
+initial\tpressure-pa\t0e0
+events\t1
+event\t1e-2\t2e-2\tpressure-pa\t7.4e3
+";
+    let mut perf_blown = ReedPerformance::from_bytes(blown.as_bytes(), 256).unwrap();
+    let mut out_blown = vec![0.0; 9600];
+    for chunk in out_blown.chunks_mut(256) {
+        perf_blown.block(chunk).unwrap();
+    }
+    assert!(out_blown.iter().all(|v| v.is_finite()), "conical vent output must stay finite");
+    let blown_peak = out_blown.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+    assert!(
+        blown_peak > 1.0 && blown_peak < 30.0,
+        "conical 0.7x0.7 mm vent (R_dc/Z_0 ~ 0.41) must speak without runaway: peak={blown_peak}"
+    );
+    // Verify oscillating waveform (many zero crossings, not one-sided DC blowup).
+    let tail = &out_blown[7200..];
+    let zc = tail.windows(2).filter(|w| (w[0] > 0.0) != (w[1] > 0.0)).count();
+    assert!(zc >= 40, "conical vent tail must oscillate, not grow one-sided: zc={zc}");
 }

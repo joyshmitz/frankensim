@@ -94,6 +94,14 @@ fn coordinate_error(error: CoordinateError) -> DuctError {
 }
 
 impl CompliantWall {
+    pub(super) fn is_lossless(&self) -> bool {
+        let zero_resistance = match &self.regional_pins {
+            Some(pins) => pins.iter().all(|pin| pin.resistance == 0.0),
+            None => self.pin.resistance == 0.0,
+        };
+        zero_resistance && self.relaxation.is_empty()
+    }
+
     /// Retain the physical interpretation of unchanged structural coordinates
     /// when the GAS mass ceases to be proportional to its old uniform value.
     /// Existing geometric maps already have this property. The uniform route
@@ -652,6 +660,43 @@ impl<M: DgMedium> DgDuct<M> {
             }
             loss
         })
+    }
+
+    pub(in crate::dg) fn push_compliant_wall_resistance_rows(&self, n: usize, rows: &mut Vec<f64>) {
+        let Some(wall) = &self.compliant_wall else {
+            return;
+        };
+        let push_diag = |rows: &mut Vec<f64>, col: usize, root: f64| {
+            let start = rows.len();
+            rows.resize(start + n, 0.0);
+            rows[start + col] = root;
+        };
+        if let Some(pins) = &wall.regional_pins {
+            let local = self.mesh.order + 1;
+            for (e, pin) in pins.iter().enumerate() {
+                if pin.resistance > 0.0 {
+                    let root = det::sqrt(pin.resistance / pin.surface_density);
+                    let base = wall.start + self.field_dofs + e * local;
+                    for i in 0..local {
+                        push_diag(rows, base + i, root);
+                    }
+                }
+            }
+        } else if wall.pin.resistance > 0.0 {
+            let root = det::sqrt(wall.pin.resistance / wall.pin.surface_density);
+            let base = wall.start + self.field_dofs;
+            for i in 0..self.field_dofs {
+                push_diag(rows, base + i, root);
+            }
+        }
+        for branch in &wall.relaxation {
+            if branch.rate_per_s > 0.0 {
+                let root = det::sqrt(branch.rate_per_s);
+                for i in 0..branch.dofs {
+                    push_diag(rows, branch.start + i, root);
+                }
+            }
+        }
     }
 }
 

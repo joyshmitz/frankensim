@@ -68,13 +68,29 @@ fn resolved_cli_keeps_original_pressure_decimation_and_physical_source_receipts(
             }
             assert!(metadata.contains(&format!("\"nsf_dt_s\":{dt:e}")));
             if case == 2 {
-                assert!(metadata.contains("\"reservoir_observation\":{\"kind\":\"original-tile-continuum-flow-Rayleigh\""));
-                assert!(metadata.contains("\"grid_cells\":[[5,2,1]]"));
-                assert!(metadata.contains("\"bore_observation_scope\":"));
-                assert!(metadata.contains("\"reservoir_aperture\":{\"kind\":\"prescribed-exterior-ghost-state\""));
-                assert!(metadata.contains("\"cell_count\":1"));
-                assert!(metadata.contains("\"mass_account\":{\"field\":\"reservoir_mass_out_kg\",\"unit\":\"kg\",\"positive\":\"out of resolved fluid\"}"));
-                assert!(metadata.contains("\"energy_account\":{\"field\":\"flow.open_energy_j\",\"unit\":\"J\",\"positive\":\"into resolved fluid\"}"));
+                let receipt = json::JsonValue::parse(&metadata).unwrap();
+                let resolved = receipt.get("resolved_input").unwrap();
+                let observation = resolved.get("reservoir_observation").unwrap();
+                assert_eq!(observation.f64_field("aperture"), Some(0.0));
+                assert_eq!(observation.str_field("kind"), Some("original-tile-continuum-flow-Rayleigh"));
+                let grid_cells = json::JsonValue::parse("[[5,2,1]]").unwrap();
+                assert_eq!(observation.get("grid_cells"), Some(&grid_cells));
+                assert!(resolved.get("bore_observation_scope").is_some());
+                let [aperture] = resolved.get("reservoir_apertures").unwrap().as_array().unwrap() else {
+                    panic!("the side aperture fixture declares exactly one reservoir");
+                };
+                assert_eq!(aperture.f64_field("aperture"), Some(0.0));
+                assert_eq!(aperture.str_field("kind"), Some("prescribed-exterior-ghost-state"));
+                assert_eq!(aperture.f64_field("cell_count"), Some(1.0));
+                for (key, field, unit) in [
+                    ("mass_account", "reservoir_exchanges[aperture].mass_out_kg", "kg"),
+                    ("energy_account", "reservoir_exchanges[aperture].total_energy_out_j", "J"),
+                ] {
+                    let account = aperture.get(key).unwrap();
+                    assert_eq!(account.str_field("field"), Some(field));
+                    assert_eq!(account.str_field("unit"), Some(unit));
+                    assert_eq!(account.str_field("positive"), Some("out of resolved fluid"));
+                }
             }
         }
     }
@@ -116,16 +132,17 @@ fn both_aperture_roles_survive_native_render_and_sidecar_on_either_face() {
         let source = ResolvedDgFilePerformance::from_bytes(text.as_bytes(), 4,
             Arc::new(CancelGate::new_clock_free())).unwrap();
         assert_eq!(source.renderer().system().coupled_face_is_high(), high);
-        let mut renderer = source.into_renderer();
-        let mut pressure = [0.0; 4];
+        let info = source.info();
+        let mut renderer = DecimatedRenderer::new(source.into_renderer(), info.sample_rate_hz, 48_000, 4).unwrap();
+        let mut pressure = vec![0.0; renderer.output_samples_for(info.samples).unwrap() as usize];
         renderer.block(&mut pressure).unwrap();
-        let expected = encode_pcm16_wav(&pressure, 96000, 20.0).unwrap().0;
+        let expected = encode_pcm16_wav(&pressure, 48_000, info.full_scale_pa).unwrap().0;
         let input = dir.join(format!("two-apertures-{high}.performance"));
         let output = dir.join(format!("two-apertures-{high}.wav"));
         std::fs::write(&input, text).unwrap();
         success(Command::new(env!("CARGO_BIN_EXE_music_render"))
             .arg("resolved").arg(&input).arg(&output)
-            .args(["--block", "3", "--self-contained"]).output().unwrap());
+            .args(["--block", "3", "--decimate", "--self-contained"]).output().unwrap());
         assert_eq!(std::fs::read(&output).unwrap(), expected);
         let metadata = std::fs::read_to_string(output.with_extension("provenance.json")).unwrap();
         let coupled = metadata.split("\"coupled_patch\":{").nth(1).unwrap()
@@ -156,7 +173,9 @@ fn resolved_command_accepts_native_thermoviscous_field_schema() {
         .args(["--block", "4", "--decimate", "--self-contained"]).output().unwrap());
     assert!(output.exists());
     let metadata = std::fs::read_to_string(output.with_extension("provenance.json")).unwrap();
-    json::JsonValue::parse(&metadata).expect("native sidecar must be a JSON object, not escaped JSON text");
+    let receipt = json::JsonValue::parse(&metadata)
+        .expect("native sidecar must be a JSON object, not escaped JSON text");
+    assert!(receipt.get("resolved_thermoviscous_input").unwrap().get("interface").is_none());
     for token in ["\"fixture\":\"resolved-thermoviscous-input\"",
         "\"resolved_thermoviscous_input\":{", "\"resolved_input\":{",
         "frankensim-resolved-thermoviscous-dg-performance-v1",
@@ -165,6 +184,57 @@ fn resolved_command_accepts_native_thermoviscous_field_schema() {
     {
         assert!(metadata.contains(token), "{token}: {metadata}");
     }
+}
+
+#[test]
+fn resolved_uniform_effort_reaches_the_native_field_and_cli_receipt() {
+    let text = include_str!("../../examples/resolved-thermoviscous.performance")
+        .replace("field_connect 0 1\n", "field_connect 0 1\nfield_interface uniform-effort -50 50\n")
+        .replace("output 1920 1", "output 8 1")
+        .replace("observation baffled 0 0 0.1 4 16 2000", "observation inlet-pressure")
+        .replace("boundary pressure-temperature 4\nramp 384 0 293.15 20 295\nhold 768 20 295\nramp 1152 20 295 0 293.15\nhold 1920 0 293.15",
+            "boundary pressure-temperature 1\nhold 8 0.25 293.15");
+    let gate = || Arc::new(CancelGate::new_clock_free());
+    let reversed = text.replace("uniform-effort -50 50", "uniform-effort 50 -50");
+    assert!(matches!(ResolvedThermoviscousDgInput::from_bytes(reversed.as_bytes(), 8, gate()),
+        Err(error) if error.to_string().contains("ordered pressure bracket")));
+    let source = ResolvedThermoviscousDgInput::from_bytes(text.as_bytes(), 8, gate()).unwrap();
+    assert_eq!(source.info().uniform_effort_bracket_pa, Some([-50.0, 50.0]));
+    let expected = source.with_physical_renderer(|renderer, info| {
+        let mut pressure;
+        {
+            let mut decimated = DecimatedRenderer::new(&mut *renderer, info.sample_rate_hz, 48_000, 8).unwrap();
+            pressure = vec![0.0; decimated.output_samples_for(info.samples).unwrap() as usize];
+            decimated.block(&mut pressure).unwrap();
+        }
+        assert!(pressure.iter().any(|value| value.abs() > 0.0));
+        let frame = renderer.last_frame().unwrap();
+        let fs_lbm::nsf3::NsfBoundaryDrive::PressureOffset(held) = frame.coupled_boundary_drive else {
+            panic!("authored field must hold pressure at the resolved interface");
+        };
+        assert!((-50.0..=50.0).contains(&held));
+        let limits = renderer.system().limits();
+        let scale = frame.field_exchange.acoustic_pressure_work_out_j.abs() + frame.inlet_work_j.abs();
+        assert!(frame.acoustic_work_residual_j.abs() <= limits.projection_absolute_tolerance_j
+            + limits.projection_relative_tolerance * scale);
+        Ok(encode_pcm16_wav(&pressure, 48_000, info.full_scale_pa).unwrap().0)
+    }).unwrap();
+
+    let dir = directory();
+    let input = dir.join("uniform-effort.performance");
+    let output = dir.join("uniform-effort.wav");
+    std::fs::write(&input, text).unwrap();
+    success(Command::new(env!("CARGO_BIN_EXE_music_render"))
+        .arg("resolved").arg(&input).arg(&output)
+        .args(["--block", "1", "--decimate", "--self-contained"]).output().unwrap());
+    assert_eq!(std::fs::read(&output).unwrap(), expected);
+    let metadata = std::fs::read_to_string(output.with_extension("provenance.json")).unwrap();
+    let receipt = json::JsonValue::parse(&metadata).unwrap();
+    let interface = receipt.get("resolved_thermoviscous_input").unwrap().get("interface").unwrap();
+    assert_eq!(interface.str_field("kind"), Some("uniform-effort"));
+    let bracket = interface.get("pressure_bracket_pa").unwrap().as_array().unwrap();
+    assert_eq!(bracket.iter().map(json::JsonValue::as_f64).collect::<Vec<_>>(),
+        [Some(-50.0), Some(50.0)]);
 }
 
 #[test]

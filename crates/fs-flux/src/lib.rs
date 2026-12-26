@@ -19,6 +19,8 @@ pub mod ale;
 pub mod bdm;
 /// Newtonian circular-tube flow and gravity-aware capillary meniscus motion,
 /// with explicit quasisteady and optional mean-flow inertial applicability.
+/// Frozen unreached module (bead `frankensim-rc-1109-root-3gc12.8.4`).
+#[cfg(feature = "capillary")]
 pub mod capillary;
 /// Material-driven spherical bubble dynamics with bounded adaptive stepping.
 #[cfg(feature = "cavitation")]
@@ -28,6 +30,9 @@ pub mod cavitation;
 pub mod compressible;
 #[cfg(feature = "continuum")]
 pub mod gas_film;
+/// Hydraulic/pneumatic networks companion: aerated bulk modulus, MOC water hammer, cavitation, valves, accumulators.
+#[cfg(feature = "continuum")]
+pub mod hydraulics;
 #[cfg(feature = "quarter-wave")]
 pub mod lc;
 /// Material-bound FEEC flow with coherent SI loads, pressure and kinetic energy.
@@ -39,20 +44,28 @@ pub mod miscibility;
 #[cfg(feature = "continuum")]
 pub mod ns;
 /// Conservative isothermal solution transport through selective membranes.
-#[cfg(feature = "continuum")]
+/// Frozen unreached module (bead `frankensim-rc-1109-root-3gc12.8.4`).
+#[cfg(feature = "osmosis")]
 pub mod osmosis;
 #[cfg(feature = "continuum")]
 pub mod reduced_aero;
+/// Generic exterior free-gas aerodynamic wrench adapter over `reduced_aero`.
+#[cfg(feature = "continuum")]
+pub mod external_air;
 /// Reciprocal quasistatic Reynolds pressure for deforming thin-gap interfaces.
 #[path = "gas_film/resistive.rs"]
 pub mod resistive_film;
 #[cfg(feature = "continuum")]
 pub mod trimesh;
+/// Analytic transonic lifting-line wing aerodynamics and root-bending screening model.
+pub mod wing_analytic;
 
+#[cfg(feature = "capillary")]
 pub use capillary::inertia::{
     InertialCapillaryEnd, InertialCapillaryError, InertialCapillaryInput, InertialCapillarySolve,
     InertialCapillaryStep, InertialContactLine, step_inertial_circular_meniscus,
 };
+#[cfg(feature = "capillary")]
 pub use capillary::{
     CircularCapillaryError, CircularCapillaryInput, CircularCapillaryStep, CircularMeniscusEnd,
     CircularMeniscusInput, CircularMeniscusStep, ContactLineCircularMeniscusInput,

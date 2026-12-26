@@ -192,6 +192,14 @@ fn timeline<'a>(
     events: Vec<TimedEvent>,
     materials: &[(MaterialId, &'a dyn ThermalLaw)],
 ) -> DepositionSimulation<'a> {
+    try_timeline(events, materials).unwrap()
+}
+const MASS_REFUSAL: DepositionError =
+    DepositionError::InvalidInput("cell mass differs from its heat-storage assembly");
+fn try_timeline<'a>(
+    events: Vec<TimedEvent>,
+    materials: &[(MaterialId, &'a dyn ThermalLaw)],
+) -> Result<DepositionSimulation<'a>, DepositionError> {
     DepositionSimulation::new(
         events,
         materials,
@@ -201,8 +209,7 @@ fn timeline<'a>(
             max_events: 1024,
             max_substeps: 1024,
         },
-    )
-    .unwrap()
+    )?
     .advance_to(
         0.0,
         StepConfig {
@@ -211,8 +218,7 @@ fn timeline<'a>(
         },
         || Ok(()),
     )
-    .unwrap()
-    .0
+    .map(|advanced| advanced.0)
 }
 
 #[test]
@@ -460,6 +466,7 @@ fn compiled(slug: &str) -> MaterialCard {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let nonce = format!("{nonce}-{}", next_temp_seq());
     let output = std::env::temp_dir().join(format!(
         "layered-transient-{}-{nonce}.fsmatpk",
         std::process::id()
@@ -827,7 +834,14 @@ fn g0_g4_bad_sources_geometry_bindings_and_work_refuse_without_changing_timeline
                 link.area_m2 *= 0.5;
             }
         }
-        let bad = timeline(altered, &materials);
+        // Since 48a402dace a birth whose mass no longer matches its heat-storage
+        // assembly is refused by the timeline before any binding sees it.
+        let built = try_timeline(altered, &materials);
+        if matches!(fault, 0 | 3) {
+            assert_eq!(built.err(), Some(MASS_REFUSAL), "binding fault {fault}");
+            continue;
+        }
+        let bad = built.unwrap();
         assert!(
             bound.step_coefficients(&bad, CONFIG, || Ok(())).is_err(),
             "binding fault {fault}"
@@ -871,4 +885,12 @@ fn g0_g4_bad_sources_geometry_bindings_and_work_refuse_without_changing_timeline
     assert_eq!(initial.energy_j(), snapshot.2);
     assert_eq!(initial.time_s(), 0.0);
     assert!(bound.step_coefficients(&initial, CONFIG, || Ok(())).is_ok());
+}
+
+/// A per-process sequence number for temporary names. `SystemTime` has only
+/// microsecond resolution on macOS, so two tests that compiled the same input
+/// in the same microsecond built the same path and one of them failed.
+fn next_temp_seq() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }

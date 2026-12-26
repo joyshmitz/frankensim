@@ -22,7 +22,10 @@
 
 use fs_math::c64::C64;
 
-use crate::helmholtz::iterative::{IterativeError, IterativeOptions, solve_radiation_iterative};
+use crate::helmholtz::iterative::{
+    IterativeError, IterativeOptions, solve_radiation_iterative,
+    solve_radiation_iterative_recycled,
+};
 use crate::helmholtz::{
     DirectivityTable, Formulation, HelmholtzError, Medium, RadiationSolution, directivity_sh_table,
     solve_radiation,
@@ -30,6 +33,16 @@ use crate::helmholtz::{
 use crate::panel3d::SpherePanels;
 use crate::radiation_policy::GeometryPolicy;
 use fs_exec::CancelGate;
+use fs_solver::gcro_dr::{GcroDrConfig, RecycledSubspace};
+
+/// Adaptive greedy AAA barycentric rational frequency-sweep driver with
+/// mandatory held-out real BEM verification and explicit row provenance.
+pub mod adaptive_aaa;
+pub use adaptive_aaa::{
+    AdaptiveBakeError, AdaptiveBakeOptions, AdaptiveRadiationLoadBake, AdaptiveRadiationLoadRow,
+    AdaptiveRowProvenance, bake_radiation_load_adaptive,
+    bake_radiation_load_adaptive_iterative_recycled, bake_radiation_load_adaptive_with,
+};
 
 /// Declaration-bound refinement over this same radiation-bake owner.
 pub mod declared;
@@ -217,6 +230,58 @@ pub fn bake_radiation_load_iterative(
     )
 }
 
+/// [`bake_radiation_load_iterative`] carrying a shared [`RecycledSubspace`]
+/// across the frequency sweep via GCRO-DR (`solve_radiation_iterative_recycled`)
+/// with cooperative [`CancelGate`] polling.
+///
+/// Clears the recycled subspace automatically if [`GeometryPolicy`] crosses the
+/// `PlainCbie` -> `BurtonMiller` formulation boundary mid-sweep so stale
+/// directions from the other integral operator never enter refresh matvecs.
+///
+/// # Errors
+/// As [`bake_radiation_load_iterative`], plus [`IterativeError::Cancelled`].
+#[allow(clippy::too_many_arguments)]
+pub fn bake_radiation_load_iterative_recycled(
+    surface: &SpherePanels,
+    driven: &[bool],
+    omegas: &[f64],
+    medium: Medium,
+    l_max: usize,
+    source_id: &str,
+    options: &IterativeOptions,
+    gcro_config: GcroDrConfig,
+    gate: &CancelGate,
+) -> Result<RadiationLoadBake, IterativeError> {
+    let mut subspace = RecycledSubspace::new(2 * surface.areas().len());
+    let mut last_formulation: Option<Formulation> = None;
+    bake_radiation_load_with(
+        surface,
+        driven,
+        omegas,
+        medium,
+        l_max,
+        source_id,
+        |k, formulation, velocity| {
+            if last_formulation.is_some_and(|prev| prev != formulation) {
+                subspace.clear();
+            }
+            last_formulation = Some(formulation);
+            solve_radiation_iterative_recycled(
+                surface,
+                k,
+                medium,
+                velocity,
+                formulation,
+                options,
+                gcro_config,
+                &mut subspace,
+                gate,
+            )
+            .map(|(solution, _, _)| solution)
+        },
+    )
+}
+
 fn bake_radiation_load_with<E: From<HelmholtzError>>(
     surface: &SpherePanels,
     driven: &[bool],
@@ -346,6 +411,18 @@ pub fn lathe_profile(
     profile: &[(f64, f64)],
     circumferential: usize,
 ) -> Result<LathedBell, HelmholtzError> {
+    lathe_profile_with_mouth(profile, circumferential, None, None)
+}
+
+/// Close the mouth with a driven disc and a rigid annulus on the same plane.
+/// `mouth_radius` is the radius of the faceted rim, in the profile's units.
+/// The driven panels are still the final suffix of the triangle soup.
+pub(crate) fn lathe_profile_with_mouth(
+    profile: &[(f64, f64)],
+    circumferential: usize,
+    mouth_radius: Option<f64>,
+    maximum_panels: Option<usize>,
+) -> Result<LathedBell, HelmholtzError> {
     if profile.len() < 2 || circumferential < 8 {
         return Err(HelmholtzError::BadParameter {
             what: "lathe needs >= 2 profile stations and >= 8 around",
@@ -358,6 +435,34 @@ pub fn lathe_profile(
         return Err(HelmholtzError::BadParameter {
             what: "profile x must increase and radii stay positive",
         });
+    }
+    let (mouth_x, outer_radius) = profile[profile.len() - 1];
+    let driven_radius = mouth_radius.unwrap_or(outer_radius);
+    if !(driven_radius > 0.0 && driven_radius <= outer_radius) {
+        return Err(HelmholtzError::BadParameter {
+            what: "lathe mouth rim must lie inside the end cap",
+        });
+    }
+    let axial_intervals = profile.len() - 1;
+    let radial_step = ((mouth_x - profile[0].0) / axial_intervals as f64).max(1e-9);
+    let cap_rings = |cap_radius: f64, drive_radius: f64| {
+        (
+            ((drive_radius / radial_step).ceil() as usize).max(1),
+            ((cap_radius - drive_radius) / radial_step).ceil() as usize,
+        )
+    };
+    if let Some(maximum) = maximum_panels {
+        let (throat_rings, _) = cap_rings(profile[0].1, profile[0].1);
+        let (mouth_rings, rim_rings) = cap_rings(outer_radius, driven_radius);
+        let panels = axial_intervals
+            .saturating_add(throat_rings.saturating_sub(1))
+            .saturating_add(mouth_rings)
+            .saturating_add(rim_rings)
+            .saturating_mul(2)
+            .saturating_mul(circumferential);
+        if panels > maximum {
+            return Err(HelmholtzError::WorkCap { panels });
+        }
     }
     let ring = |x: f64, r: f64| -> Vec<[f64; 3]> {
         (0..circumferential)
@@ -384,31 +489,30 @@ pub fn lathe_profile(
     // whose centroid quadrature drives the known Burton-Miller
     // resistance artifact (executed: a 60 mm single-fan mouth turned
     // every BM row's Re Z negative by a near-constant offset).
-    let mean_axial_step =
-        (profile[profile.len() - 1].0 - profile[0].0) / (profile.len() - 1) as f64;
-    let cap = |x: f64, r_cap: f64, outward_plus_x: bool, triangles: &mut Vec<[[f64; 3]; 3]>| {
-        let m = ((r_cap / mean_axial_step.max(1e-9)).ceil() as usize).max(1);
-        // Preserve the declared wall rim exactly: (r_cap * m) / m can
-        // differ by one ulp, leaving an open seam in the triangle topology.
+    let cap = |x: f64,
+               r_cap: f64,
+               r_driven: f64,
+               outward_plus_x: bool,
+               triangles: &mut Vec<[[f64; 3]; 3]>| {
+        let (inside, outside) = cap_rings(r_cap, r_driven);
+        let m = inside + outside;
+        // Keep both rims exact. The outer rim must share the wall's vertices.
         let radii: Vec<f64> = (0..=m)
             .map(|i| {
                 if i == m {
                     r_cap
+                } else if i == inside {
+                    r_driven
+                } else if i < inside {
+                    r_driven * i as f64 / inside as f64
                 } else {
-                    r_cap * i as f64 / m as f64
+                    r_driven + (r_cap - r_driven) * (i - inside) as f64 / outside as f64
                 }
             })
             .collect();
-        let ring_at = |r: f64| -> Vec<[f64; 3]> {
-            (0..circumferential)
-                .map(|j| {
-                    let th = core::f64::consts::TAU * j as f64 / circumferential as f64;
-                    [x, r * th.cos(), r * th.sin()]
-                })
-                .collect()
-        };
+        let start = triangles.len();
         let center = [x, 0.0, 0.0];
-        let inner = ring_at(radii[1]);
+        let inner = ring(x, radii[1]);
         for j in 0..circumferential {
             let jn = (j + 1) % circumferential;
             if outward_plus_x {
@@ -418,8 +522,8 @@ pub fn lathe_profile(
             }
         }
         for i in 1..m {
-            let a = ring_at(radii[i]);
-            let b = ring_at(radii[i + 1]);
+            let a = ring(x, radii[i]);
+            let b = ring(x, radii[i + 1]);
             for j in 0..circumferential {
                 let jn = (j + 1) % circumferential;
                 if outward_plus_x {
@@ -431,18 +535,21 @@ pub fn lathe_profile(
                 }
             }
         }
+        let driven = (2 * inside - 1) * circumferential;
+        if outside != 0 {
+            triangles[start..].rotate_left(driven);
+        }
+        triangles.len() - driven
     };
     // Throat cap at min x, outward normal -x.
-    cap(profile[0].0, profile[0].1, false, &mut triangles);
-    // Mouth cap at max x, outward normal +x — the DRIVEN piston, kept
-    // LAST so the mask is a suffix.
-    let mouth_start = triangles.len();
     cap(
-        profile[profile.len() - 1].0,
-        profile[profile.len() - 1].1,
-        true,
+        profile[0].0,
+        profile[0].1,
+        profile[0].1,
+        false,
         &mut triangles,
     );
+    let mouth_start = cap(mouth_x, outer_radius, driven_radius, true, &mut triangles);
     Ok(LathedBell {
         triangles,
         mouth_start,

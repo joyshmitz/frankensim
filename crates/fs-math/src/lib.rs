@@ -29,11 +29,14 @@ pub mod clock;
 pub mod dd;
 pub mod decay;
 pub mod det;
+pub mod quadrature;
 pub mod eft;
 pub mod payne;
 pub mod qd;
 pub mod quadratic;
 pub mod special;
+/// Exact analytical integration of 2nd-order linear spring-damper ODEs (`mju_springDamper`).
+pub mod spring_damper;
 
 /// Crate version, re-exported for provenance stamping.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

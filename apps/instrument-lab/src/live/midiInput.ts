@@ -19,6 +19,38 @@ export function decodeMidiMessage(data: ArrayLike<number> | null): MidiChannelMe
   }
 }
 
+/**
+ * Every channel voice message a controller sends while playing, MIDI 1.0 with MPE.
+ * Pitch bend is the signed 14-bit value, -8192 to 8191; pressures are 0 to 127.
+ */
+export type MidiExpressionMessage =
+  | MidiChannelMessage
+  | { kind: "pitchbend"; channel: number; value: number }
+  | { kind: "channelpressure"; channel: number; value: number }
+  | { kind: "polypressure"; channel: number; key: number; value: number };
+
+const dataByte = (x: number | undefined): x is number => Number.isInteger(x) && x! >= 0 && x! <= 127;
+
+/**
+ * decodeMidiMessage, and also pitch bend, channel pressure and polyphonic pressure.
+ * Program change, system messages, running status and malformed packets refuse.
+ * decodeMidiMessage itself is unchanged: its consumers treat every non-controller
+ * message as a note.
+ */
+export function decodeMidiExpression(data: ArrayLike<number> | null): MidiExpressionMessage | null {
+  if (!data || data.length < 2) return null;
+  const status = data[0];
+  if (!Number.isInteger(status) || status! < 0x80 || status! > 0xef) return null;
+  const type = status! & 0xf0, channel = status! & 0x0f;
+  if (type === 0xd0) {
+    return data.length === 2 && dataByte(data[1]) ? { kind: "channelpressure", channel, value: data[1] } : null;
+  }
+  if (data.length !== 3 || !dataByte(data[1]) || !dataByte(data[2])) return null;
+  if (type === 0xa0) return { kind: "polypressure", channel, key: data[1], value: data[2] };
+  if (type === 0xe0) return { kind: "pitchbend", channel, value: ((data[2] << 7) | data[1]) - 8192 };
+  return decodeMidiMessage(data);
+}
+
 export interface MidiInputState {
   status: "disconnected" | "connecting" | "connected" | "waiting" | "error";
   inputs: { id: string; name: string }[];
@@ -28,9 +60,24 @@ export interface MidiInputState {
 
 interface MidiInputOptions {
   onMessage: (message: MidiChannelMessage, timeStamp: number, inputId: string) => void;
+  /** Optional: every message decodeMidiExpression reads, including bend and pressure. */
+  onExpression?: (message: MidiExpressionMessage, timeStamp: number, inputId: string) => void;
   onReset: () => void;
   onState: (state: MidiInputState) => void;
   requestAccess?: () => Promise<MIDIAccess>;
+  /** The site's MIDI permission without asking for it; a rejection or "prompt" means not granted. */
+  queryPermission?: () => Promise<PermissionState>;
+}
+
+/** Probe only. A browser without a MIDI permission query needs the explicit button. */
+export async function midiPermission(): Promise<PermissionState> {
+  if (typeof navigator === "undefined" || typeof navigator.requestMIDIAccess !== "function"
+    || !navigator.permissions) return "prompt";
+  try {
+    return (await navigator.permissions.query({ name: "midi" as PermissionName })).state;
+  } catch {
+    return "prompt";
+  }
 }
 
 /**
@@ -54,7 +101,9 @@ export class LiveMidiInput {
   private readonly requestAccess: () => Promise<MIDIAccess>;
   private readonly onAccessState = (): void => { void this.reconcile(); };
 
-  constructor(private readonly options: MidiInputOptions) {
+  private readonly options: MidiInputOptions;
+  constructor(options: MidiInputOptions) {
+    this.options = options;
     this.requestAccess = options.requestAccess ?? (() => {
       if (typeof navigator === "undefined" || typeof navigator.requestMIDIAccess !== "function") {
         return Promise.reject(new Error("MIDI input is unavailable in this browser."));
@@ -98,6 +147,24 @@ export class LiveMidiInput {
     this.cancelPending = cancel;
     if (!this.access) this.report("connecting", "Waiting for MIDI input permission…");
     return pending;
+  }
+
+  /**
+   * Connect at once, without a click, when the site already holds MIDI permission (a
+   * returning player). Never prompts: anything short of "granted", or a browser that
+   * cannot say, leaves the page's MIDI button to ask. True when it connected.
+   */
+  async connectIfAllowed(): Promise<boolean> {
+    if (this.disposed || this.enabled) return false;
+    let state: PermissionState;
+    try {
+      state = await (this.options.queryPermission ?? midiPermission)();
+    } catch {
+      return false;
+    }
+    if (state !== "granted" || this.disposed || this.enabled) return false;
+    await this.connect();
+    return true;
   }
 
   /** Retain this identity even while unplugged; never silently switch to another device. */
@@ -198,9 +265,14 @@ export class LiveMidiInput {
     const current = (): boolean => !this.disposed && this.enabled && this.input === input
       && generation === this.inputGeneration;
     this.messageListener = (event): void => {
-      if (!current() || input.state !== "connected" || input.connection !== "open") return;
+      if (!current() || input.state !== "connected" || input.connection !== "open"
+        || this.access?.inputs.get(input.id) !== input) return;
       const message = decodeMidiMessage(event.data);
       if (message) this.options.onMessage(message, event.timeStamp, input.id);
+      if (this.options.onExpression) {
+        const expression = decodeMidiExpression(event.data);
+        if (expression) this.options.onExpression(expression, event.timeStamp, input.id);
+      }
     };
     const opening: Promise<void> = Promise.resolve().then(async () => {
       if (!current()) return;

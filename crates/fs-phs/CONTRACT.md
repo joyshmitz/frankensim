@@ -1,5 +1,68 @@
 # fs-phs — Contract
 
+## Mechanical reactions and moving pressure faces
+
+`mechanical::MutualLoad` checks the full inertance and resistance matrices
+with the diagonal self loads supplied by each side. It applies the two
+cross reactions using a single matrix and its transpose for each law.
+The owners retain the self terms. G1 checks the relative forces, stored
+energy rate and dissipation of two carriages. G3 checks a collective
+instability that pairwise checks miss. This is an instantaneous law.
+It gives no stability bound for a chosen time step.
+
+`mechanical::PressureQuad` projects the mean motion of four ordered
+vertices onto their signed area vector, scaled by a covered fraction.
+The transpose distributes pressure equally to the four vertices.
+G1 compares mechanical and hydraulic power on an inclined tank wall.
+The fraction weights the whole-face mean and does not resolve gradients
+inside a partly covered face.
+
+`mechanical::TriangleTrace` takes the exact face mean for linearly
+interpolated motion. A solid supplies three Cartesian velocities and a unit
+normal. A sheet supplies three transverse indices, with zero motion at a
+fixed vertex. `harmonic::impedance::surface_effort` applies the corresponding
+area-weighted transpose to constant panel pressures. Positive work enters
+the fluid. G1 recovers the moment and power of a hinged gate from both
+motion fields. G4 checks cancellation before reading the next 256-panel
+tile. Higher-order variation within a triangle is outside the law.
+
+## Sampled multiport impedances
+
+`harmonic::impedance::LoadedMode` interprets a series sample at the bare
+frequency ω₀ as R − iω₀M under exp(−iωt). It keeps stiffness fixed, adds
+the signed corrections to inertia and resistance, and requires positive
+total inertia and nonnegative total resistance. Flow and conjugate effort
+use reciprocal coordinate scales. Transfer reactance is evaluated at ω₀
+even if the resonance shifts. G1 compares current energy and mutual power
+in a two-winding circuit. One sample cannot establish a broadband model
+or passivity of the coupled system.
+
+`harmonic::impedance` accepts a finite square Z relating peak effort and
+flow phasors by e = Z v. The real embedding of (Z + Zᴴ)/2 uses all real
+parts followed by all imaginary parts. Its quadratic form, divided by two,
+gives cycle-mean power. `require_passive` uses the resistance matrix PSD
+tolerance for this sample. G1 excites a two-port with quadrature currents
+and checks signed power against the original voltage and current at each port.
+
+`reciprocal_part` separately returns (Z + Zᵀ)/2 and reports transpose defect
+and least projected resistance relative to the original Frobenius norm.
+The zero matrix reports two zeros. G3 checks uniform rescaling. The caller
+owns comparable port units and admission of the projection. A reciprocal
+part can still be active. Neither check certifies a fitted model or a band.
+
+## Sparse quadratic port-Hamiltonian blocks (`sparse::SparsePortHamiltonian`)
+
+`sparse::SparsePortHamiltonian` represents `dx/dt = (J - R) Q x + G u`, `y = G^T Q x`,
+`H(x) = 1/2 x^T Q x` using canonical `fs_sparse::Csr` operators `(J, R, Q, G)` and their
+precomputed exact transposes, never allocating a dense `n x n` matrix. Admission checks
+shape, finiteness, `O(nnz)` exact-transpose skew-symmetry of `J` and symmetry of `R`/`Q`,
+and positive semidefiniteness of `R`/`Q` via an `O(nnz)` Gershgorin fast-path with sparse
+multifrontal `fs_sparse::SymbolicLdlt` Sylvester-inertia fallback on `symmetrize(A) + 2 * PSD_TOL * scale * I`.
+Matrix-free helpers supply `hamiltonian`, cancellation-stable `delta_hamiltonian_polarized`,
+`dissipation_rate` (refusing negative rates beyond floating-point rounding), `midpoint_rhs`,
+`midpoint_residual`, and checkpointed `apply_midpoint_operator` / `apply_midpoint_operator_transpose`
+for `M(dt) = I - (dt/2)(J - R)Q` and its exact transpose `M(dt)^T`. Tested in
+`crates/fs-phs/tests/sparse.rs`.
 ## Physical source resistance witnesses
 
 `ResistanceWitness::try_from_source_rows` checks the original source factors
@@ -1854,6 +1917,11 @@ inventoried and measured in fs-couple `tests/integrator_warping_audit.rs`.
   automatically and are re-admitted anyway. v1 requires quadratic
   storage (probed and refused otherwise); the reduced energy deficit
   at t = 0 equals the energy outside the basis exactly.
+- `coupled_mass_spring_damper` stores the inter-stage spring energy
+  `kc (q1 - q2)^2 / 2` in the four-state Hamiltonian. State order is
+  `[q1, p1, q2, p2]`, with two force inputs and velocity outputs.
+  G0 checks parameter admission and the discrete energy balance. At zero
+  coupling, G3 compares the step with two independent oscillators.
 - Zoo: `mass_spring_damper`, `helmholtz_resonator` (pressure-driven
   lumped acoustic 1-DOF with unflanged neck correction),
   `helmholtz_resonator_flow` (dual port: injected volume velocity
@@ -2139,17 +2207,33 @@ The arithmetic model uses `gamma_k = k*EPSILON/(1-k*EPSILON)`, with
 `k = 4*n+8` for each dense residual row. It bounds the sum of the evaluated
 absolute operands: `|x1|+|x0|+|dt|*(sum((|J|+|R|)*|dg|)+|Gu|+|D|)` for a
 differential row; algebraic rows omit the state terms and use factor one.
-When the Gonzalez quotient is active under its existing cancellation guard,
-`gamma_(4*n+8)*(|H0|+|H1|+sum(|dg_i*dx_i|))` is additionally propagated through
-`|dx_i|/sum(dx^2)` and the absolute flow operator. These operands and operation
-counts compute the pointwise floor; neither an observed residual nor a fitted
-noise constant defines it. At a vanishing increment this pointwise model alone
-is insufficient: the best iterate can be `x1=x0`, with no quotient term, while
-every nearby Newton trial amplifies energy-subtraction roundoff.
+The propagated discrete-gradient term models the arithmetic actually evaluated
+by `discrete_gradient`:
+- When `discrete_gradient_rule()` is supplied, or when exact-quadratic storage
+  supplies both `exact_quadratic_matrix()` and `midpoint_energy_remainder()`
+  (the componentwise quadratic mean-gradient path), neither `H(x1)-H(x0)` nor
+  `1/||dx||^2` is evaluated, so no global energy-subtraction term is charged
+  (bead `frankensim-rc-1109-root-3gc12.1.5.1`).
+- When a non-quadratic storage supplies `midpoint_energy_remainder()` without a
+  constitutive rule, `gamma_(4*n+8)*|remainder|` is propagated through
+  `|dx_i|/sum(dx^2)` and the absolute flow operator without subtracting endpoint
+  energies.
+- When raw endpoint-subtraction Gonzalez is active (`discrete_gradient_rule()`
+  and `midpoint_energy_remainder()` are both `None`) under its cancellation
+  guard, `gamma_(4*n+8)*(|H0|+|H1|+sum(|dg_i*dx_i|))` is additionally propagated
+  through `|dx_i|/sum(dx^2)` and the absolute flow operator, and the local
+  attainable-residual envelope below applies on exact quadratic storage.
+These operands and operation counts compute the pointwise floor; neither an
+observed residual nor a fitted noise constant defines it, and the refusal policy
+(refuse explicit budgets below the evaluated floor; raise and record for default
+APIs) is unchanged. At a vanishing increment under raw endpoint subtraction this
+pointwise model alone is insufficient: the best iterate can be `x1=x0`, with no
+quotient term, while every nearby Newton trial amplifies energy-subtraction
+roundoff.
 
 For storage exposing a borrowed exact quadratic matrix through
-`Storage::exact_quadratic_matrix`, and no nonlinear dissipation callback, a local
-attainable-residual envelope also applies. Write `E` for the energy roundoff
+`Storage::exact_quadratic_matrix` without `midpoint_energy_remainder`, and no
+nonlinear dissipation callback, a local attainable-residual envelope also applies. Write `E` for the energy roundoff
 above, `B_i = factor_i*sum_j(|J_ij|+|R_ij|)`, and
 `L_i = 1_(i differential) + B_i*||Q||_inf/2`. Descriptor multiplier efforts
 replace the corresponding `Q` rows with identity rows, so their effort bound
@@ -2192,7 +2276,10 @@ solve. No `Cx` integration (workspace `frankensim-ccmn` effort).
 
 ## Unsafe boundary
 
-`#![deny(unsafe_code)]` via workspace lints; no capsules.
+`#![deny(unsafe_code)]` via workspace lints, except one capsule registered in
+unsafe-capsules.json: `src/linear_exact/gramian/avx/mod.rs`, the AVX packed
+Gramian tile, which the selector returns only after runtime AVX detection
+(SAFETY.md beside it).
 
 ## Feature flags
 
@@ -2870,9 +2957,19 @@ thermal Jacobi measures once at an explicit pole count. `bind` scales them for
 one radius, density, viscosity, gamma and Prandtl number and returns the same
 `ZkDiffusive` coefficients and sampled errors as direct construction. Each bind
 retains the original 129-frequency complex and dissipative Bessel admission;
-a successful material state or band never admits another by implication. The
-basis adds no time integrator, fitted law or changed storage. The existing
-constructor retains its arithmetic, including the gamma=1 thermal limit.
+a successful material state or band never admits another by implication.
+At 19 poles, a sampled resolution refusal tries a positive Foster fit to the
+same Bessel wall laws under the original error budget. This preserves the
+Poiseuille limit, both static storage moments, and the gamma=1 thermal limit.
+The original Jacobi coefficients are used whenever they pass. The fitted
+quantities are dimensionless rates and weights from analytic Bessel values.
+`ZkDiffusive::new_jacobi` uses the same physical admission and can take a
+prepared basis of the requested order. The adaptive DG search uses this
+Jacobi-only entry point, then tries the fitted 19-pole spectrum when the
+whole Jacobi search refuses. Accepted Jacobi points keep their decay rates.
+The full-range regression compares both wall errors with the exact
+Bessel owner at 4,098 frequencies including the endpoints and checks the
+unchanged `1e-4` threshold for shear 1 through 10,000 in air.
 Focused tests check bitwise direct/basis equality across material scales, exact
 diffusion-time scaling and refusal of an unresolved band after an admitted
 binding. Nonuniform molecular ducts reuse this basis across local samples.
@@ -3323,6 +3420,11 @@ Independent Hamiltonian changes, native resistance heat, port work, original
 residual ceilings and atomic acceptance remain in force. Descriptor arithmetic
 certificates use the actual local mean-effort operands. An owned rule does not
 inherit an endpoint-energy quotient rounding allowance it never evaluates.
+Prepared Newton carries an accepted line-search trial's residual and discrete
+effort into the next iteration. Its analytic Gonzalez tangent reuses the
+source-owned midpoint energy remainder already evaluated at that iterate. The
+accepted work ledger uses the same evaluated state and effort. A restored best
+iterate is reevaluated before admission.
 The seven `tests/circuit_local_work.rs` regressions independently check branch
 source work, an analytic nonlinear LC root, reciprocal inductor currents,
 large unrelated energy bias, SI-scale and adjacent-float increments, actual
@@ -4667,3 +4769,37 @@ had shown the gap above): a system that shares its storage, and the copy it
 shares it with, have the same words; they are not the bare system's; and
 they follow `Q`. The three items are additions: no other line of `lib.rs`
 or of `prepared/port_load.rs` changed with them.
+
+## Descriptor MNA with structural index and PO-12 impulse honesty (`circuit::descriptor_mna`)
+
+`circuit::descriptor_mna` (`#![forbid(unsafe_code)]`, `frankensim-ext-circuit-descriptor-mna-htfy`,
+`e4.descriptor_mna`) adds exact integer incidence (`IncidenceMatrix`, `KclKvlTellegenReceipt`),
+graph-theoretic structural DAE index and rank analysis (`analyze_structural_index`:
+`Index0Ode`, `Index1RegularDae`, `Index2Constrained { cap_v_loops, ind_i_cutsets }`,
+`SingularOrInconsistent`), PO-12 topology-aware distributional impulse projection
+(`project_switch_transition`, `ImpulseTransitionReceipt`, `ImpulsePolicy::{AdmitDistributionalWithReceipt, RefuseImpulse}`),
+consistent initialization (`verify_consistent_initial_state`), energy-conserving implicit-midpoint
+MNA stepping (`step_mna_implicit_midpoint`), certified ideal-diode complementarity event
+commutation with bounded Zeno/chatter refusal and `ModeLedger` replay (`advance_hybrid_diode_step`),
+and regularized parasitic export to `fs_phs::circuit::CircuitDae` (`export_regularized_dirac_phs`).
+Event-time bracketing explicitly declares `event_time_certifies_post_switch_well_posedness = false`;
+post-switch well-posedness and energy defects are audited independently by `project_switch_transition`.
+No claim: mutual magnetic couplings across ideal-switch impulse graphs and multi-terminal nonlinear
+controlled sources remain outside this linear/ideal-switch lane.
+
+## Power semiconductor devices and three-lane converters (`circuit::power_devices`)
+
+`circuit::power_devices` (`#![forbid(unsafe_code)]`, `frankensim-ext-power-devices-e0cr`,
+`e4.power_devices`) adds temperature-dependent semiconductor cards (`PowerDeviceCard` for
+`SiMosfet`, `SiCMosfet`, `GaNHemt`, `Igbt`, `FastRecoveryDiode`) with explicit junction-temperature
+validity envelopes and safe-operating-area checks (including stray-bus-inductance turn-off
+overshoot `V_dc + L_bus * di/dt <= V_max`), PO-2 anti-double-counting loss reconciliation
+(`reconcile_converter_losses_po2` refusing simultaneous circuit-resolved switching dissipation and
+switching loss maps), exact 6-sector SVPWM (`svpwm_phase_duties`), half-bridge dead-time voltage
+distortion (`dead_time_voltage_error_v`), and three unified converter lanes (`AveragedStateSpace`,
+`CycleAveragedLoss`, `SwitchedPwm`) over buck, boost, and 3-phase two-level SVPWM inverters with
+quantified inter-lane discrepancies (`quantify_inter_lane_discrepancy`).
+No claim: sub-nanosecond electromagnetic gate-drive ringing, multi-chip thermal cross-heating,
+and EMI common-mode spectra remain outside this converter lane.
+
+

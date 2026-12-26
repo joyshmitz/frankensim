@@ -18,6 +18,10 @@ use std::fmt;
 use std::path::Component;
 use std::sync::LazyLock;
 
+use crate::convection_level_b::{
+    CONVECTION_LEVEL_B_MANIFEST, CONVECTION_LEVEL_B_MANIFEST_LOCATOR, ConvectionLevelBCase,
+    convection_level_b_cases, verified_convection_level_b_rungs,
+};
 use crate::portfolio::{EvidenceAxis, axes_for_level};
 use crate::thermal_level_a::{
     THERMAL_LEVEL_A_MANIFEST, ThermalLevelAAcceptance, ThermalLevelACase, thermal_level_a_cases,
@@ -68,6 +72,12 @@ const MARKAL_KUL_SOURCE: &[u8] =
     include_bytes!("../../../data/vv-corpus/level-c/markal-kul-2026/source.pdf");
 const MARKAL_KUL_SUPPLEMENT: &[u8] =
     include_bytes!("../../../data/vv-corpus/level-c/markal-kul-2026/supplementary.zip");
+const ATKINS_1964_PACK: &[u8] =
+    include_bytes!("../../../examples/system/atkins1964/al6061t6-lathe-0p30um-vacuum.fsintpk");
+const ATKINS_1964_RUNS: &[u8] =
+    include_bytes!("../../../data/vv-corpus/level-c/atkins-1964/measured-runs.tsv");
+const OLSON_HAZELL_1977_MODES: &[u8] =
+    include_bytes!("../../../data/vv-corpus/level-c/olson-hazell-1977/measured-modes.tsv");
 
 /// Cooling QoIs tracked by the portfolio scorecard. The historical constant
 /// name is retained in schema v3 so downstream source code need not move in
@@ -1085,6 +1095,8 @@ static CORPUS: LazyLock<CorpusRegistry> = LazyLock::new(|| {
         seed_pires_fonseca_dataset(),
         seed_nunes_dataset(),
         seed_markal_kul_dataset(),
+        seed_atkins_1964_dataset(),
+        seed_olson_hazell_1977_dataset(),
     ];
     datasets.extend(
         thermal_level_a_cases()
@@ -1104,6 +1116,15 @@ static CORPUS: LazyLock<CorpusRegistry> = LazyLock::new(|| {
             .expect("verification guarantees every catalog case has a manifest block");
         seed_thermal_level_b_dataset(case, reference)
     }));
+    datasets.extend(convection_level_b_cases().iter().map(|case| {
+        let _rungs = verified_convection_level_b_rungs().unwrap_or_else(|error| {
+            panic!(
+                "committed Level-B convection manifest {CONVECTION_LEVEL_B_MANIFEST_LOCATOR} \
+                 failed fail-closed verification: {error}"
+            )
+        });
+        seed_convection_level_b_dataset(case)
+    }));
     datasets.extend(wf_level_a_cases().iter().map(seed_wf_level_a_dataset));
     datasets.sort_by(|a, b| a.id.cmp(&b.id));
     CorpusRegistry {
@@ -1116,7 +1137,8 @@ static CORPUS: LazyLock<CorpusRegistry> = LazyLock::new(|| {
 /// synthetic Level-B CHT fixture, four external cross-code Level-B thermal
 /// references (fail-closed against their retained manifest; a corrupted
 /// manifest panics here rather than seeding a smaller registry), Martin-Moyce,
-/// and three published electronics-cooling Level-C records. Every query
+/// three published electronics-cooling Level-C records, the Atkins 1964
+/// contact-conductance runs and the Olson-Hazell 1977 panel modes. Every query
 /// remains non-certifying; source, metrology, and acceptance-authority gaps
 /// remain explicit.
 #[must_use]
@@ -1492,6 +1514,106 @@ fn seed_thermal_level_b_dataset(
             envelope: CorpusEnvelope::Tolerance {
                 atol: case.acceptance_atol_k,
                 rtol: 0.0,
+            },
+            regime: context,
+        }],
+        evidence_level: EvidenceLevel::CrossCode,
+    }
+}
+
+fn seed_convection_level_b_dataset(case: &ConvectionLevelBCase) -> CorpusDataset {
+    let retained = hash_bytes(CONVECTION_LEVEL_B_MANIFEST);
+    let dimensionless = Dims::NONE;
+    let context = vec![
+        ContextRange {
+            name: "graetz-number".to_string(),
+            lo: QtyAny::dimensionless(case.gz_lo),
+            hi: QtyAny::dimensionless(case.gz_hi),
+        },
+        ContextRange {
+            name: "prandtl-number".to_string(),
+            lo: QtyAny::dimensionless(case.prandtl),
+            hi: QtyAny::dimensionless(case.prandtl),
+        },
+        ContextRange {
+            name: "aspect-ratio".to_string(),
+            lo: QtyAny::dimensionless(case.aspect_ratio),
+            hi: QtyAny::dimensionless(case.aspect_ratio),
+        },
+    ];
+    CorpusDataset {
+        id: case.id.to_string(),
+        title: case.title.to_string(),
+        raw_payload: PayloadRetention::DerivedOnly {
+            retained: CorpusArtifact {
+                digest: retained,
+                byte_len: CONVECTION_LEVEL_B_MANIFEST.len() as u64,
+                media_type: "text/tab-separated-values".to_string(),
+                locator: CONVECTION_LEVEL_B_MANIFEST_LOCATOR.to_string(),
+            },
+            reason: "the retained manifest tabulates an in-repo D3Q19 LBM+FV cross-code \
+                     refinement ladder; no physical sensor acquisition occurred"
+                .to_string(),
+        },
+        sensors: vec![SensorRecord {
+            id: "cross-code-average-nusselt".to_string(),
+            instrument_id: unavailable("an in-repo LBM+FV solve has no physical instrument"),
+            raw_channel: "average-nusselt-number".to_string(),
+            quantity_dims: dimensionless,
+            calibration: unavailable(
+                "a cross-code refinement ladder has a reproducible test identity, not a physical \
+                 calibration certificate",
+            ),
+            placement: unavailable(
+                "channel-average Nusselt is integrated over the numerical outlet and wall balance, \
+                 not physical sensor placements",
+            ),
+            uncertainty: MeasurementUncertainty::Unstated,
+        }],
+        geometry: unavailable(
+            "the case geometry is an idealized rectangular channel (a=0.5, L/Dh=1.5); no as-built \
+             artifact is bound",
+        ),
+        environment: unavailable(
+            "a numerical cross-code solve has no physical acquisition environment",
+        ),
+        partition: DatasetPartition::Validation,
+        preprocessing: PreprocessingLineage::Complete(vec![PreprocessingStep {
+            ordinal: 0,
+            operation: "fs-lbm-d3q19-fv-developing-duct-ladder".to_string(),
+            version: "1".to_string(),
+            input: retained,
+            output: retained,
+        }]),
+        final_artifact: retained,
+        context_of_use: context.clone(),
+        license: Availability::Available(CorpusLicense {
+            identifier: "MIT".to_string(),
+            terms: "Repository-authored LBM+FV refinement ladder; redistribution allowed"
+                .to_string(),
+            redistribution: RedistributionPolicy::Allowed,
+        }),
+        provenance: AcquisitionProvenance {
+            measured_by: "fs-lbm D3Q19 BGK + finite-volume energy solver".to_string(),
+            organization: "FrankenSim".to_string(),
+            measured_on: unavailable(
+                "the manifest records a reproducible test and lattice ladder, not a physical \
+                 acquisition date",
+            ),
+            source_record: case.source_test.to_string(),
+        },
+        retention: RetentionPolicy {
+            class: RetentionClass::Permanent,
+            preserve_raw: true,
+            preserve_calibration: true,
+            policy_id: "frankensim-vv-corpus-permanent-v1".to_string(),
+        },
+        acceptance_envelopes: vec![AcceptanceRecord {
+            metric: "average-nusselt-number".to_string(),
+            dims: dimensionless,
+            envelope: CorpusEnvelope::Tolerance {
+                atol: 0.0,
+                rtol: case.measured_discrepancy_band_rel,
             },
             regime: context,
         }],
@@ -1932,6 +2054,181 @@ fn seed_markal_kul_dataset() -> CorpusDataset {
                 "Appendix C reports 5.42-5.44 percent friction-factor uncertainty, but no registry-governed solver-comparison envelope is pinned",
             ),
         ],
+        evidence_level: EvidenceLevel::PublishedExperiment,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Keep the published record's authority gaps visible together.
+fn seed_atkins_1964_dataset() -> CorpusDataset {
+    let pack = retained_artifact(
+        ATKINS_1964_PACK,
+        "application/octet-stream",
+        "examples/system/atkins1964/al6061t6-lathe-0p30um-vacuum.fsintpk",
+    );
+    let runs = retained_artifact(
+        ATKINS_1964_RUNS,
+        "text/tab-separated-values",
+        "data/vv-corpus/level-c/atkins-1964/measured-runs.tsv",
+    );
+    let temperature = Dims([0, 0, 0, 1, 0, 0]);
+    let pressure = Dims([-1, 1, -2, 0, 0, 0]);
+    let contact_resistance = Dims([0, -1, 3, 1, 0, 0]);
+    let pressure_range = ContextRange {
+        name: "normal-pressure".to_string(),
+        lo: QtyAny::new(70_000.0, pressure),
+        hi: QtyAny::new(7_696_000.0, pressure),
+    };
+    CorpusDataset {
+        id: "atkins-1964-al6061t6-vacuum-contact".to_string(),
+        title: "Atkins (1964) Al 6061-T6 vacuum thermal contact conductance measurements".to_string(),
+        raw_payload: PayloadRetention::DerivedOnly {
+            retained: pack.clone(),
+            reason: "compiled Table II interface pack and measured-runs.tsv are retained; original strip-chart histories are not published".to_string(),
+        },
+        sensors: vec![SensorRecord {
+            id: "copper-constantan-axial-thermocouples".to_string(),
+            instrument_id: Availability::Available(
+                "four 40-gauge copper-constantan thermocouples per 6061-T6 cylinder with guarded 100 W dc heater".to_string(),
+            ),
+            raw_channel: "NASA-TM-X-56300#Table-II/runs-23-31".to_string(),
+            quantity_dims: temperature,
+            calibration: unavailable(
+                "the report states a +/-0.3 K thermocouple tolerance and 2 percent ARMCO-iron heat-flow check but retains no calibration certificate",
+            ),
+            placement: unavailable(
+                "axial thermocouple stations are extrapolated to the interface; exact station coordinates and placement uncertainty are not tabulated",
+            ),
+            uncertainty: MeasurementUncertainty::Bounded {
+                half_width: QtyAny::new(0.3, temperature),
+            },
+        }],
+        geometry: Availability::Available(GeometryRecord {
+            nominal: pack.clone(),
+            as_built: None,
+            frame: "NASA-TM-X-56300 Table I samples 13-14 (5.08 cm diameter x 7.62 cm long lathe-cut 0.30 um RMS cylinders)".to_string(),
+        }),
+        environment: Availability::Available(vec![EnvironmentCondition {
+            name: "interface-mean-temperature".to_string(),
+            value: QtyAny::new(301.0, temperature),
+            uncertainty: QtyAny::new(8.5, temperature),
+        }]),
+        partition: DatasetPartition::Validation,
+        preprocessing: PreprocessingLineage::Complete(vec![PreprocessingStep {
+            ordinal: 0,
+            operation: "table-ii-tabulation-export".to_string(),
+            version: "frankensim-level-c-v1".to_string(),
+            input: pack.digest,
+            output: runs.digest,
+        }]),
+        final_artifact: runs.digest,
+        context_of_use: vec![pressure_range.clone()],
+        license: Availability::Available(CorpusLicense {
+            identifier: "GOV_PUBLIC_USE_PERMITTED".to_string(),
+            terms: "NTRS 19660028516 (NASA-TM-X-56300) GOV_PUBLIC_USE_PERMITTED; factual rows with attribution only".to_string(),
+            redistribution: RedistributionPolicy::Allowed,
+        }),
+        provenance: AcquisitionProvenance {
+            measured_by: "H. Atkins".to_string(),
+            organization: "NASA-TM-X-56300 (Contract NAS 8-5207, NTRS 19660028516)".to_string(),
+            measured_on: unavailable(
+                "1964-02-19 is the conference publication date, not a retained acquisition date",
+            ),
+            source_record: "NASA-TM-X-56300 pp. 7-60; Table I samples 13-14; Table II runs 23-31"
+                .to_string(),
+        },
+        retention: permanent_corpus_retention(),
+        acceptance_envelopes: vec![AcceptanceRecord {
+            metric: "thermal-interface-resistance".to_string(),
+            dims: contact_resistance,
+            envelope: CorpusEnvelope::Tolerance {
+                atol: 0.0,
+                rtol: 0.045,
+            },
+            regime: vec![pressure_range],
+        }],
+        evidence_level: EvidenceLevel::PublishedExperiment,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // Keep the published record's authority gaps visible together.
+fn seed_olson_hazell_1977_dataset() -> CorpusDataset {
+    let modes = retained_artifact(
+        OLSON_HAZELL_1977_MODES,
+        "text/tab-separated-values",
+        "data/vv-corpus/level-c/olson-hazell-1977/measured-modes.tsv",
+    );
+    let frequency = Dims([0, 0, -1, 0, 0, 0]);
+    let mode_range = ContextRange {
+        name: "mode-index".to_string(),
+        lo: QtyAny::dimensionless(1.0),
+        hi: QtyAny::dimensionless(5.0),
+    };
+    CorpusDataset {
+        id: "olson-hazell-1977-stiffened-panel".to_string(),
+        title: "Olson & Hazell (1977) clamped integrally rib-stiffened panel modal frequencies"
+            .to_string(),
+        raw_payload: PayloadRetention::DerivedOnly {
+            retained: modes.clone(),
+            reason: "two-source verified factual modal frequencies are retained; original holographic plates are not published".to_string(),
+        },
+        sensors: vec![SensorRecord {
+            id: "holographic-modal-interferometry".to_string(),
+            instrument_id: Availability::Available(
+                "time-averaged holographic interferometry with acoustic/shaker excitation"
+                    .to_string(),
+            ),
+            raw_channel: "measured-modes.tsv:measured_frequency_hz".to_string(),
+            quantity_dims: frequency,
+            calibration: unavailable(
+                "secondary tabulations (Srivastava 2004 Table 4, Thinh 2013 Table 1) retain no original calibration certificate",
+            ),
+            placement: unavailable(
+                "full-field holographic interferometry has no single point-sensor coordinate",
+            ),
+            uncertainty: MeasurementUncertainty::Unstated,
+        }],
+        geometry: Availability::Available(GeometryRecord {
+            nominal: modes.clone(),
+            as_built: None,
+            frame: "203 x 203 x 1.37 mm clamped Al plate with 6.35 x 12.7 mm central integral rib"
+                .to_string(),
+        }),
+        environment: unavailable(
+            "laboratory room temperature and clamping fixture torque are not tabulated in secondary sources",
+        ),
+        partition: DatasetPartition::Validation,
+        preprocessing: PreprocessingLineage::Complete(vec![PreprocessingStep {
+            ordinal: 0,
+            operation: "two-source-verified-tabulation-import".to_string(),
+            version: "frankensim-level-c-v1".to_string(),
+            input: modes.digest,
+            output: modes.digest,
+        }]),
+        final_artifact: modes.digest,
+        context_of_use: vec![mode_range.clone()],
+        license: Availability::Available(CorpusLicense {
+            identifier: "two-source-verified-factual-frequencies".to_string(),
+            terms: "Factual modal frequency values transcribed under the two-source law (Srivastava 2004 Table 4 and Thinh 2013 Table 1)".to_string(),
+            redistribution: RedistributionPolicy::Allowed,
+        }),
+        provenance: AcquisitionProvenance {
+            measured_by: "M. D. Olson and C. R. Hazell".to_string(),
+            organization: "Journal of Sound and Vibration 51(1) (1977) via Srivastava 2004 and Thinh 2013".to_string(),
+            measured_on: unavailable(
+                "1977 is the publication year, not a retained acquisition date",
+            ),
+            source_record: "Olson & Hazell 1977; Srivastava et al. Shock Vib. 11 (2004) Table 4; Thinh et al. Vietnam J. Mech. 35 (2013) Table 1".to_string(),
+        },
+        retention: permanent_corpus_retention(),
+        acceptance_envelopes: vec![AcceptanceRecord {
+            metric: "panel-mode-frequency".to_string(),
+            dims: frequency,
+            envelope: CorpusEnvelope::Tolerance {
+                atol: 0.0,
+                rtol: 0.08,
+            },
+            regime: vec![mode_range],
+        }],
         evidence_level: EvidenceLevel::PublishedExperiment,
     }
 }

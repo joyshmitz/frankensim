@@ -8,6 +8,9 @@
 //! Nothing here integrates anything: every number comes from the kernel and its elements.
 
 mod adaptive_metric;
+mod barrier;
+mod battery;
+mod circuit;
 mod conduction;
 mod contact;
 mod dirac;
@@ -18,10 +21,12 @@ mod gas;
 mod hydraulic;
 mod materials;
 mod modal;
+mod motor_drive;
 mod phs;
 mod snapshot;
 mod solid;
 mod timeline;
+mod v1;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -90,7 +95,10 @@ use crate::json_read::JsonValue as J;
 use crate::{CommandOutput, exit};
 
 const SCHEMA: &str = "frankensim.system.v0";
+const SCHEMA_V1: &str = "frankensim.system.v1";
 const RESULT_SCHEMA: &str = "frankensim.system.result.v0";
+const RESULT_SCHEMA_V1: &str = "frankensim.system.result.v1";
+const VALIDATION_SCHEMA_V1: &str = "frankensim.system.validation.v1";
 const DIAGNOSTIC_SCHEMA: &str = "frankensim.system.diagnostic.v0";
 const MAX_SCENE_BYTES: u64 = 1024 * 1024;
 // A looped block is solved with a dense matrix over its interface inputs:
@@ -117,6 +125,7 @@ const MAX_ENTHALPY_KNOTS: usize = 4096;
 const ADAPTIVE_NO_CLAIM: &str = "step-doubling estimates control the declared state coordinates and source-work increments under the selected order assumption; they are local numerical estimates, not global error bounds or physical validation; dissipated heat and interface balances retain the kernel's separate ledger audits; no material-card resolution, contact, friction or phase change";
 
 const HELP: &str = "Usage: frankensim [--json] system <scene.json>
+       [--validate]
        [--until <time_s> [--whole-steps]] [--checkpoint <new-file>]
        [--resume <file> --resume-root <hex>]
 
@@ -143,7 +152,10 @@ For example:
   frankensim --json system scene.json --until 0.5 --checkpoint prefix.fssnap
   frankensim --json system scene.json --resume prefix.fssnap --resume-root <root>
 
-Scene schema: frankensim.system.v0. Top-level fields:
+Scene schema: frankensim.system.v1 (preferred; explicit unit-bearing quantities,
+card_catalog + matdb/card_hash material references, and echoed element IDs;
+see crates/fs-cli/SYSTEM_SCENE_V1.md) or frankensim.system.v0 (deprecated
+compatibility-only mode; frozen to v0 SI fields and path packs). Top-level fields (v0):
   duration_s        simulated time
   step_s            largest step; the kernel may take shorter ones
   sample_every_s    optional; record every element's state at the end of the
@@ -747,6 +759,82 @@ held-input owner of fs-system:
                  each port's returned mean and heat_w; adaptive tolerances
                  name <element>.x<i>. Exact for held inputs only. Its state
                  is saved by --checkpoint and resumed.)
+An OCV/SOC equivalent-circuit battery, stepped by its fs-system owner:
+  battery        capacity_c, soc_voltage = [[soc, V], ...] (soc from 0 to
+                 1), series_resistance_ohm, polarization_resistance_ohm,
+                 polarization_capacitance_f, bus_capacitance_f, soc,
+                 polarization_v = 0, bus_v, energy_tolerance_j,
+                 solve = {relative, absolute, max_iterations} (default
+                 1e-13, 1e-12, 40), backtracking_halvings = 10
+                                       [terminal, heat_series, heat_polarization]
+                 (terminal receives current, positive charging the battery,
+                 and returns the step's mean bus voltage; join it like a
+                 node_capacitor.p. Each heat port takes the temperature where
+                 that resistance's heat leaves. Reports the owner's state,
+                 remaining_charge_c, polarization_charge_c and bus_charge_c,
+                 then soc, polarization_v, bus_v, the last step's current_a,
+                 terminal_v, heat_series_w, heat_polarization_w (null
+                 initially) and the controls the run used. Adaptive
+                 tolerances name the three charges; order at most 2.
+                 Constant resistances: the owner's temperature laws are not
+                 exposed. A step leaving the curve's soc support refuses.)
+A netlist of fs-phs, stepped by its fs-system owner:
+  kirchhoff_circuit node_count (node 0 is ground), branches =
+                 [{nodes = [a, b] and exactly one of resistance_ohm,
+                 inductance_h (flux_wb = 0), capacitance_f (charge_c = 0),
+                 voltage_port or current_port (a port index below 64)},
+                 ...], mutual = [{branches = [i, j], inductance_h}, ...],
+                 transformers = [{primary = [a, b], secondary = [a, b],
+                 ratio}, ...], energy_tolerance_j
+                                       [source<p>, heat<b>]
+                 (Ports are numbered from 0 without gaps, one source branch
+                 each. A voltage port receives the voltage and returns the
+                 step's mean current into the circuit, a current port the
+                 reverse. heat<b> is resistor branch b's heat port. Reports the
+                 owner's state, flux<b>_wb for each inductor then
+                 charge<b>_c for each capacitor in branch order, then
+                 source<p>.current_a or source<p>.voltage_v, heat<b>_w (null
+                 initially) and energy_tolerance_j. Adaptive tolerances name
+                 the state coordinates; order at most 2. Constant
+                 resistances: the owner's resistance laws and operating-point
+                 iteration are not exposed.)
+A battery-fed commutated motor drive of fs-phs, stepped by its fs-system owner:
+  motor_drive    battery = {the battery's curve and four constants},
+                 lead_resistance_ohm, converter = {inductance_h,
+                 bus_capacitance_f = [input, output], winding_resistance_ohm,
+                 switch = {on_resistance_ohm, off_resistance_ohm,
+                 diode_forward_v, diode_resistance_ohm, max_reverse_v,
+                 max_channel_a, max_diode_a} or four of them (input high,
+                 input low, output high, output low)}, motor = {inductance_h,
+                 winding_resistance_ohm, rotor_inertia_kg_m2,
+                 stator_inertia_kg_m2, coupling_nm_per_a,
+                 bearing_drag_nm_s_per_rad}, output_capacitance_f = [4]
+                 (optional: the switches then store charge), program =
+                 {intervals = [{on = [4 booleans], duration_s}, ...],
+                 substeps}, start = {soc, polarization_v = 0, bus_v,
+                 converter_current_a, converter_bus_v = [2], node_v = [2]
+                 (with output_capacitance_f only), motor_current_a,
+                 shaft_rad_s = [rotor, stator]}, energy_tolerance_j, solve
+                 and backtracking_halvings as for battery, interval_tolerance
+                 = {absolute_j, relative} (default 1e-10, 1e-12), cycle =
+                 {max_intervals, absolute_j, relative} (default 64, 1e-9,
+                 1e-11)    [rotor, stator, heat_converter_winding,
+                 heat_input_high, heat_input_low, heat_output_high,
+                 heat_output_low, heat_battery_series,
+                 heat_battery_polarization, heat_lead, heat_motor_winding,
+                 heat_bearing]
+                 (A step is the whole program: step_s must be its period and
+                 duration_s a whole number of steps; fixed step_s only, and
+                 --until with --whole-steps, as the owner refuses a cut step.
+                 Each shaft receives a torque and returns its mean speed.
+                 Reports the owner's state by name, soc, polarization_v,
+                 battery_bus_v, converter_current_a, motor_current_a,
+                 rotor_rad_s, stator_rad_s, relative_rad_s, without
+                 output_capacitance_f input_bus_v and output_bus_v, each heat
+                 port's <port>_w (null initially), the controls the run used
+                 and period_s. Not exposed: the gate lane, charge-curve
+                 storage, auxiliary loads, scheduled programs, resistance and
+                 switch laws.)
 Rigid bodies in three dimensions joined by viscous connectors, stepped by the
 fs-mbd network owner. Vectors are [x, y, z] in world axes unless said
 otherwise; a body's principal axes are its own axes and its centre of mass
@@ -913,6 +1001,9 @@ pub fn run(args: &[OsString], json: bool) -> CommandOutput {
             stderr: String::new(),
         };
     }
+    if args.first().and_then(|s| s.to_str()) == Some("barrier-check") {
+        return barrier::run_barrier_check(&args[1..], json);
+    }
     let options = match SceneOptions::parse(args) {
         Ok(options) => options,
         Err(message) => return refusal(exit::USAGE, "system-usage", &message, json),
@@ -926,6 +1017,27 @@ pub fn run(args: &[OsString], json: bool) -> CommandOutput {
         Ok(scene) => scene,
         Err(error) => return refusal(error.exit_code, error.code, &error.message, json),
     };
+    if options.validate {
+        let stdout = if json {
+            scene.render_validation_json()
+        } else {
+            scene.render_validation_text()
+        };
+        return CommandOutput {
+            exit_code: exit::SUCCESS,
+            stdout,
+            stderr: String::new(),
+        };
+    }
+    execute_loaded_scene(&mut scene, &options, json)
+}
+
+fn execute_loaded_scene(
+    scene: &mut SystemScene,
+    options: &SceneOptions<'_>,
+    json: bool,
+) -> CommandOutput {
+    let path = options.scene;
     if let Some((resume, root)) = options.resume.zip(options.resume_root) {
         let bytes = match read_checkpoint(resume) {
             Ok(bytes) => bytes,
@@ -1010,6 +1122,7 @@ pub fn run(args: &[OsString], json: bool) -> CommandOutput {
 
 struct SceneOptions<'a> {
     scene: &'a Path,
+    validate: bool,
     until_s: Option<f64>,
     whole_steps: bool,
     checkpoint: Option<&'a Path>,
@@ -1027,6 +1140,7 @@ impl<'a> SceneOptions<'a> {
         }
         let mut options = Self {
             scene: Path::new(scene),
+            validate: false,
             until_s: None,
             whole_steps: false,
             checkpoint: None,
@@ -1035,7 +1149,14 @@ impl<'a> SceneOptions<'a> {
         };
         let mut rest = args[1..].iter();
         while let Some(name) = rest.next() {
-            // The one option with no value.
+            // Options with no value.
+            if name.to_str() == Some("--validate") {
+                if options.validate {
+                    return Err(format!("--validate is given twice\n{HELP}"));
+                }
+                options.validate = true;
+                continue;
+            }
             if name.to_str() == Some("--whole-steps") {
                 if options.whole_steps {
                     return Err(format!("--whole-steps is given twice\n{HELP}"));
@@ -1082,6 +1203,17 @@ impl<'a> SceneOptions<'a> {
         }
         if options.whole_steps && options.until_s.is_none() {
             return Err("--whole-steps requires --until".into());
+        }
+        if options.validate
+            && (options.until_s.is_some()
+                || options.whole_steps
+                || options.checkpoint.is_some()
+                || options.resume.is_some())
+        {
+            return Err(
+                "--validate cannot be combined with --until, --whole-steps, --checkpoint or --resume"
+                    .into(),
+            );
         }
         Ok(options)
     }
@@ -1152,6 +1284,7 @@ impl From<Refusal> for SystemSceneError {
     fn from(error: Refusal) -> Self {
         let (exit_code, code, message) = match error {
             Refusal::Input(message) => (exit::INPUT, "system-input", message),
+            Refusal::Named(code, message) => (exit::INPUT, code, message),
             Refusal::Admission(message) => (exit::REFUSED, "system-admission", message),
         };
         Self {
@@ -1203,7 +1336,8 @@ impl SystemScene {
             source_identity: *fs_blake3::hash_domain(
                 "org.frankensim.fs-cli.system-scene.source.v1",
                 text.as_bytes(),
-            ).as_bytes(),
+            )
+            .as_bytes(),
         })
     }
 
@@ -1247,8 +1381,10 @@ impl SystemScene {
     ///
     /// Returns true after acceptance and false when already finished. The
     /// caller's ceiling must be positive and finite. Adaptive retries and
-    /// component events may shorten it further. A refusal leaves the accepted
-    /// state, ledger, samples and driver statistics unchanged.
+    /// component events may shorten it further. A scene with a motor drive
+    /// steps whole periods only: a ceiling within 1e-5 of the step is the
+    /// step, and the drive's owner refuses a shorter one. A refusal leaves the
+    /// accepted state, ledger, samples and driver statistics unchanged.
     pub fn advance(&mut self, max_interval_s: f64, cx: &Cx<'_>) -> Result<bool, SystemSceneError> {
         if !max_interval_s.is_finite() || max_interval_s <= 0.0 {
             return Err(SystemSceneError {
@@ -1313,6 +1449,78 @@ impl SystemScene {
         self.device.render_text(&self.source_path)
     }
 
+    /// Project the deterministic JSON validation report for an admitted scene.
+    #[must_use]
+    pub fn render_validation_json(&self) -> String {
+        self.device.render_validation_json(&self.source_path)
+    }
+
+    /// Project the human-readable validation summary for an admitted scene.
+    #[must_use]
+    pub fn render_validation_text(&self) -> String {
+        self.device.render_validation_text(&self.source_path)
+    }
+
+    /// Declared input scene schema (`frankensim.system.v0` or `frankensim.system.v1`).
+    #[must_use]
+    pub fn scene_schema(&self) -> &'static str {
+        self.device.scene_schema.as_str()
+    }
+
+    pub(crate) fn source_identity_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in self.source_identity {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    pub(crate) fn plan_shape(&self) -> (usize, usize) {
+        self.device.system.plan_shape()
+    }
+
+    pub(crate) fn plan_loops(&self) -> Vec<(usize, usize)> {
+        self.device.system.plan_loops()
+    }
+
+    pub(crate) fn element_count(&self) -> usize {
+        self.device.elements.len()
+    }
+
+    pub(crate) fn connection_count(&self) -> usize {
+        self.device.connections
+    }
+
+    pub(crate) fn step_s(&self) -> f64 {
+        self.device.step_s
+    }
+
+    pub(crate) fn iterations(&self) -> u64 {
+        self.device.iterations
+    }
+
+    pub(crate) fn shortenings(&self) -> u64 {
+        self.device.shortenings
+    }
+
+    pub(crate) fn no_claim(&self) -> String {
+        self.device.no_claim().into_owned()
+    }
+
+    pub(crate) fn final_states(&self) -> Vec<(String, String, Vec<(String, f64)>)> {
+        self.device
+            .elements
+            .iter()
+            .map(|element| {
+                (
+                    element.name.clone(),
+                    element.kind.name().to_owned(),
+                    self.device.values(element),
+                )
+            })
+            .collect()
+    }
+
     fn run_error(&self, error: RunError) -> SystemSceneError {
         let (exit_code, code, message) = match error {
             RunError::Step(error) => (
@@ -1369,6 +1577,8 @@ enum RunError {
 enum Refusal {
     /// The file could not be read or does not follow the schema.
     Input(String),
+    /// A named schema/unit/card-reference/ID validation refusal with a stable diagnostic code.
+    Named(&'static str, String),
     /// The kernel refused the description.
     Admission(String),
 }
@@ -1569,6 +1779,16 @@ enum Kind {
     /// Authored linear port-Hamiltonian matrices, stepped exactly for held
     /// inputs by the fs-system owner, with a heat port.
     PortHamiltonian,
+    /// An OCV/SOC equivalent-circuit battery stepped by its fs-system owner,
+    /// with a terminal and a heat port for each resistance.
+    Battery,
+    /// A netlist of fs-phs stepped by its fs-system owner, with a port per
+    /// source and a heat port per resistor.
+    KirchhoffCircuit,
+    /// A battery-fed commutated motor drive of fs-phs stepped by its
+    /// fs-system owner one gate program per step, with its two shafts and
+    /// ten heat ports.
+    MotorDrive,
     /// Rigid bodies and viscous connectors, stepped by their fs-mbd owner.
     RigidNetwork,
     /// The same with Maxwell branches and actuators on the connectors.
@@ -1606,7 +1826,7 @@ enum Kind {
 }
 
 impl Kind {
-    const TABLE: [(&'static str, Self); 61] = [
+    const TABLE: [(&'static str, Self); 64] = [
         ("mass", Self::Inertance(Domain::Translation)),
         ("spring", Self::Compliance(Domain::Translation)),
         ("damper", Self::Resistance(Domain::Translation)),
@@ -1655,6 +1875,9 @@ impl Kind {
         ("modulated_transformer", Self::ModulatedTransformer),
         ("dirac_junction", Self::DiracJunction),
         ("port_hamiltonian", Self::PortHamiltonian),
+        ("battery", Self::Battery),
+        ("kirchhoff_circuit", Self::KirchhoffCircuit),
+        ("motor_drive", Self::MotorDrive),
         ("rigid_network", Self::RigidNetwork),
         ("viscoelastic_network", Self::ViscoelasticNetwork),
         ("heat_capacity", Self::HeatCapacity),
@@ -1743,6 +1966,12 @@ struct Element {
     /// A card-backed pipe, for reporting its viscosity at the temperature
     /// its heat port read.
     laminar: Option<MaterialLaminarPipe>,
+    /// A battery's capacity, capacitances and the controls its run used.
+    battery: Option<battery::Declared>,
+    /// A circuit's state coordinate names and the tolerance its run used.
+    circuit: Option<circuit::Declared>,
+    /// A motor drive's lane, period, constants and the controls its run used.
+    drive: Option<motor_drive::Declared>,
 }
 
 /// A controlled source's scalar command uses the SI unit of what its physical
@@ -1764,7 +1993,26 @@ fn controlled_quantity(element: &Element) -> Option<&'static str> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneSchema {
+    V0,
+    V1,
+}
+
+impl SceneSchema {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::V0 => SCHEMA,
+            Self::V1 => SCHEMA_V1,
+        }
+    }
+}
+
 struct Device {
+    scene_schema: SceneSchema,
+    scene_digest: String,
+    element_ids: Vec<String>,
+    card_references: Vec<v1::CardRefReport>,
     system: System,
     elements: Vec<Element>,
     materials: materials::Materials,
@@ -1793,6 +2041,8 @@ enum Coordinate {
     Network(adaptive_metric::NetworkCoordinate),
     /// One coordinate of a port-Hamiltonian element's state vector.
     State(usize),
+    /// One of a battery's three charges.
+    Charge(usize),
     /// What a gas volume holds.
     Held(Held),
     /// A gas cavity's volume, and the temperature of its gas.
@@ -1824,18 +2074,27 @@ struct ErrorAccount {
 impl ErrorAccount {
     fn read(&self, checkpoint: &Checkpoint) -> f64 {
         match self.coordinate {
-            Coordinate::Position => checkpoint.state::<Motion>(self.node)
+            Coordinate::Position => checkpoint
+                .state::<Motion>(self.node)
                 .map_or(f64::NAN, |state| state.position_m),
-            Coordinate::Velocity => checkpoint.state::<Motion>(self.node)
+            Coordinate::Velocity => checkpoint
+                .state::<Motion>(self.node)
                 .map_or(f64::NAN, |state| state.velocity_m_s),
-            Coordinate::Scalar => checkpoint.state::<f64>(self.node).copied().unwrap_or(f64::NAN),
-            Coordinate::FieldCoordinate => checkpoint.state::<gap_field::State>(self.node)
+            Coordinate::Scalar => checkpoint
+                .state::<f64>(self.node)
+                .copied()
+                .unwrap_or(f64::NAN),
+            Coordinate::FieldCoordinate => checkpoint
+                .state::<gap_field::State>(self.node)
                 .map_or(f64::NAN, |state| state.coordinate),
-            Coordinate::GapWidth => checkpoint.state::<gap_field::State>(self.node)
+            Coordinate::GapWidth => checkpoint
+                .state::<gap_field::State>(self.node)
                 .map_or(f64::NAN, |state| state.gap_m),
-            Coordinate::Enthalpy => checkpoint.state::<EquilibriumPhaseState>(self.node)
+            Coordinate::Enthalpy => checkpoint
+                .state::<EquilibriumPhaseState>(self.node)
                 .map_or(f64::NAN, |state| state.specific_enthalpy_j_kg()),
-            Coordinate::SourceWork => checkpoint.state::<SourceAccount>(self.node)
+            Coordinate::SourceWork => checkpoint
+                .state::<SourceAccount>(self.node)
                 .map_or(f64::NAN, |state| state.energy_in_j),
             Coordinate::Network(_) => f64::NAN,
             Coordinate::State(index) => checkpoint
@@ -1843,6 +2102,9 @@ impl ErrorAccount {
                 .and_then(|state| state.get(index))
                 .copied()
                 .unwrap_or(f64::NAN),
+            Coordinate::Charge(index) => checkpoint
+                .state::<[f64; 3]>(self.node)
+                .map_or(f64::NAN, |state| state[index]),
             Coordinate::Held(held) => checkpoint
                 .state::<GasContents>(self.node)
                 .and_then(|gas| match held {
@@ -1914,7 +2176,11 @@ fn gas_cavity_accounts(element: &Element) -> Vec<(String, NodeId, Coordinate)> {
     coordinates
         .into_iter()
         .map(|(field, coordinate)| {
-            (format!("{}.{field}", element.name), element.node, coordinate)
+            (
+                format!("{}.{field}", element.name),
+                element.node,
+                coordinate,
+            )
         })
         .collect()
 }
@@ -1934,6 +2200,7 @@ fn no_error_account(element: &Element) -> String {
         Kind::IdealDiode | Kind::IdealSwitch => {
             "its switching relation has no event-resolved step-doubling error metric here"
         }
+        Kind::MotorDrive => "a step is its whole gate program, which step doubling cannot halve",
         // A slider, a friction interface, a Hertz patch, a contact interface.
         _ => {
             "its force jumps where it sticks, slips or strikes, and an estimate by step \
@@ -2006,7 +2273,14 @@ fn step_order(element: &Element) -> Option<u32> {
                 2
             },
         ),
-        Kind::ModalStructure | Kind::GasVolume | Kind::GapCapacitor | Kind::GapInductor => Some(2),
+        // A battery: the owner's discrete gradient of a separable energy; a
+        // circuit: the owner's midpoint rule.
+        Kind::ModalStructure
+        | Kind::GasVolume
+        | Kind::GapCapacitor
+        | Kind::GapInductor
+        | Kind::Battery
+        | Kind::KirchhoffCircuit => Some(2),
         _ => None,
     }
 }
@@ -2016,15 +2290,22 @@ fn step_order(element: &Element) -> Option<u32> {
 fn declared_order_fits(order: f64, elements: &[Element]) -> Result<(), String> {
     for element in elements {
         if let Some(own) = step_order(element).filter(|own| order > f64::from(*own)) {
-            if matches!(
+            let held_control = matches!(
                 element.kind,
                 Kind::AffineSignal
+                    | Kind::SignalLimiter
                     | Kind::SignalSource
                     | Kind::ControlledEffort
                     | Kind::ControlledFlow
                     | Kind::ModulatedRestriction
                     | Kind::Inertance(_)
-            ) {
+            ) || (element.kind == Kind::GasCavity
+                && gas::stream_basis(&element.ports).is_none()
+                && element
+                    .ports
+                    .iter()
+                    .any(|port| port.role() == PortRole::SignalOut));
+            if held_control {
                 return Err(format!(
                     "adaptive.order: {} uses held start-of-step control signals; the supported order is 1, but the scene declares order {order}",
                     element.name,
@@ -2065,7 +2346,11 @@ impl AdaptiveSettings {
                 );
                 continue;
             }
-            let (start, full, half) = (account.read(initial), account.read(coarse), account.read(refined));
+            let (start, full, half) = (
+                account.read(initial),
+                account.read(coarse),
+                account.read(refined),
+            );
             if matches!(account.coordinate, Coordinate::SourceWork) {
                 // Work is controlled over this interval, so a large cumulative
                 // source account cannot loosen a later interval's tolerance.
@@ -2154,7 +2439,11 @@ fn waveform(value: &J, what: &str) -> Result<Waveform, String> {
     match object {
         [(key, sine)] if key == "sine" => {
             let inner = format!("{what}.sine");
-            fields(sine, &["amplitude", "frequency_hz", "phase_rad", "offset"], &inner)?;
+            fields(
+                sine,
+                &["amplitude", "frequency_hz", "phase_rad", "offset"],
+                &inner,
+            )?;
             Waveform::sine(
                 number(sine, "amplitude", &inner)?,
                 number(sine, "frequency_hz", &inner)?,
@@ -2552,10 +2841,18 @@ fn compliance(
 ) -> Result<(NodeId, Vec<PortSpec>), Refusal> {
     let names = domain.names();
     let (stiffness, cubic) = if domain == Domain::Electrical {
-        fields(definition, &["kind", names.stiffness, names.extension], what)?;
+        fields(
+            definition,
+            &["kind", names.stiffness, names.extension],
+            what,
+        )?;
         (1.0 / positive(definition, names.stiffness, what)?, 0.0)
     } else {
-        fields(definition, &["kind", names.stiffness, names.cubic, names.extension], what)?;
+        fields(
+            definition,
+            &["kind", names.stiffness, names.cubic, names.extension],
+            what,
+        )?;
         (
             number(definition, names.stiffness, what)?,
             number_or(definition, names.cubic, 0.0, what)?,
@@ -2566,7 +2863,10 @@ fn compliance(
         return Err(format!("{what}: {} must be finite", names.extension).into());
     }
     let spring = Spring::in_domain(domain.port_kind(), stiffness, cubic).map_err(|_| {
-        format!("{what}: {} must be positive and the cubic term finite", names.stiffness)
+        format!(
+            "{what}: {} must be positive and the cubic term finite",
+            names.stiffness
+        )
     })?;
     add(builder, name, spring, extension)
 }
@@ -2616,7 +2916,9 @@ fn resistance_matrix(
     let domain = definition
         .str_field("domain")
         .and_then(Domain::parse)
-        .ok_or_else(|| format!("{what}: domain is one of translation, rotation, electrical, hydraulic"))?;
+        .ok_or_else(|| {
+            format!("{what}: domain is one of translation, rotation, electrical, hydraulic")
+        })?;
     let rows = definition
         .get("matrix")
         .and_then(J::as_array)
@@ -2777,7 +3079,9 @@ fn controlled_source(
     let domain = definition
         .str_field("domain")
         .and_then(Domain::parse)
-        .ok_or_else(|| format!("{what}: domain is one of translation, rotation, electrical, hydraulic"))?;
+        .ok_or_else(|| {
+            format!("{what}: domain is one of translation, rotation, electrical, hydraulic")
+        })?;
     let source = if kind == Kind::ControlledEffort {
         ControlledSource::effort(domain.port_kind())
     } else {
@@ -2797,11 +3101,17 @@ fn gyrator(
         definition
             .str_field(key)
             .and_then(Domain::parse)
-            .ok_or_else(|| format!("{what}: {key} is one of translation, rotation, electrical, hydraulic"))
+            .ok_or_else(|| {
+                format!("{what}: {key} is one of translation, rotation, electrical, hydraulic")
+            })
     };
     let (a, b) = (side("a")?, side("b")?);
-    let gyrator = Gyrator::new(a.port_kind(), b.port_kind(), number(definition, "ratio", what)?)
-        .map_err(|e| Refusal::Input(format!("{what}: {e}")))?;
+    let gyrator = Gyrator::new(
+        a.port_kind(),
+        b.port_kind(),
+        number(definition, "ratio", what)?,
+    )
+    .map_err(|e| Refusal::Input(format!("{what}: {e}")))?;
     add(builder, name, gyrator, ())
 }
 
@@ -2816,7 +3126,9 @@ fn modulated_transformer(
         definition
             .str_field(key)
             .and_then(Domain::parse)
-            .ok_or_else(|| format!("{what}: {key} is one of translation, rotation, electrical, hydraulic"))
+            .ok_or_else(|| {
+                format!("{what}: {key} is one of translation, rotation, electrical, hydraulic")
+            })
     };
     let (a, b) = (side("a")?, side("b")?);
     add(
@@ -2840,12 +3152,7 @@ fn point(value: &J, what: &str) -> Result<[f64; 3], String> {
 }
 
 /// The three numbers of field `key`, or `default` where the field is absent.
-fn triple(
-    value: &J,
-    key: &str,
-    default: Option<[f64; 3]>,
-    what: &str,
-) -> Result<[f64; 3], String> {
+fn triple(value: &J, key: &str, default: Option<[f64; 3]>, what: &str) -> Result<[f64; 3], String> {
     match value.get(key) {
         Some(field) => point(field, &format!("{what}.{key}")),
         None => default.ok_or_else(|| format!("{what}: missing {key}")),
@@ -2945,7 +3252,12 @@ fn network_connector(
     extra: &[&str],
     what: &str,
 ) -> Result<ViscousNetworkLink, Refusal> {
-    let mut allowed = vec!["bodies", "attachments_m", "damping_n_s_m", "rotary_damping_n_m_s_rad"];
+    let mut allowed = vec![
+        "bodies",
+        "attachments_m",
+        "damping_n_s_m",
+        "rotary_damping_n_m_s_rad",
+    ];
     allowed.extend_from_slice(extra);
     fields(row, &allowed, what)?;
     let ends = match row.get("bodies").and_then(J::as_array) {
@@ -3009,7 +3321,9 @@ impl SceneShift {
         let mut identity =
             fs_blake3::DomainHasher::new("org.frankensim.fs-cli.system-scene.temperature-shift.v1");
         match self.0.model() {
-            TemperatureShiftModel::Arrhenius { activation_energy_j_mol } => {
+            TemperatureShiftModel::Arrhenius {
+                activation_energy_j_mol,
+            } => {
                 identity.update(&[0]);
                 identity.update(&activation_energy_j_mol.to_bits().to_le_bytes());
             }
@@ -3063,17 +3377,31 @@ fn scene_shift(definition: &J, what: &str) -> Result<Option<TemperatureShift>, R
     let what = format!("{what}.shift");
     let (model, body) = match shift.as_object() {
         Some([(key, body)]) if key == "arrhenius" => {
-            fields(body, &["activation_energy_j_mol", "reference_k", "valid_k"], &what)?;
+            fields(
+                body,
+                &["activation_energy_j_mol", "reference_k", "valid_k"],
+                &what,
+            )?;
             let activation_energy_j_mol = number(body, "activation_energy_j_mol", &what)?;
-            (TemperatureShiftModel::Arrhenius { activation_energy_j_mol }, body)
+            (
+                TemperatureShiftModel::Arrhenius {
+                    activation_energy_j_mol,
+                },
+                body,
+            )
         }
         Some([(key, body)]) if key == "wlf" => {
             fields(body, &["c1", "c2_k", "reference_k", "valid_k"], &what)?;
             let (c1, c2_k) = (number(body, "c1", &what)?, number(body, "c2_k", &what)?);
-            (TemperatureShiftModel::WilliamsLandelFerry { c1, c2_k }, body)
+            (
+                TemperatureShiftModel::WilliamsLandelFerry { c1, c2_k },
+                body,
+            )
         }
         _ => {
-            return Err(format!("{what}: expected {{\"arrhenius\": ...}} or {{\"wlf\": ...}}").into());
+            return Err(
+                format!("{what}: expected {{\"arrhenius\": ...}} or {{\"wlf\": ...}}").into(),
+            );
         }
     };
     let valid = match body.get("valid_k").and_then(J::as_array) {
@@ -3082,9 +3410,13 @@ fn scene_shift(definition: &J, what: &str) -> Result<Option<TemperatureShift>, R
     };
     let (lowest, highest) =
         valid.ok_or_else(|| format!("{what}: valid_k is [lowest, highest] in kelvin"))?;
-    TemperatureShift::new(model, number(body, "reference_k", &what)?, [lowest, highest])
-        .map(Some)
-        .map_err(|e| Refusal::Input(format!("{what}: {e}")))
+    TemperatureShift::new(
+        model,
+        number(body, "reference_k", &what)?,
+        [lowest, highest],
+    )
+    .map(Some)
+    .map_err(|e| Refusal::Input(format!("{what}: {e}")))
 }
 
 /// What the two network elements share in a scene: gravity, the bodies and
@@ -3121,8 +3453,13 @@ fn network_base<'a>(
         what,
     )?;
     let shift = scene_shift(definition, what)?;
-    let gravity = Gravity::new(vec3(triple(definition, "gravity_m_s2", Some([0.0; 3]), what)?))
-        .map_err(|e| format!("{what}.gravity_m_s2: {e}"))?;
+    let gravity = Gravity::new(vec3(triple(
+        definition,
+        "gravity_m_s2",
+        Some([0.0; 3]),
+        what,
+    )?))
+    .map_err(|e| format!("{what}.gravity_m_s2: {e}"))?;
     let rows = definition
         .get("bodies")
         .and_then(J::as_array)
@@ -3375,7 +3712,9 @@ fn viscoelastic_network(
     // With a shift, every connector's Kelvin viscosity and relaxation
     // times follow its own `temperature<e>` signal.
     if let Some(shift) = base.shift {
-        network = network.shifted(Rc::new(SceneShift(shift))).map_err(refused)?;
+        network = network
+            .shifted(Rc::new(SceneShift(shift)))
+            .map_err(refused)?;
     }
     for &body in &base.torques {
         network = network.torqued(body).map_err(refused)?;
@@ -3451,7 +3790,8 @@ fn element(
     let kind_name = definition
         .str_field("kind")
         .ok_or_else(|| format!("{what}: missing kind"))?;
-    let kind = Kind::parse(kind_name).ok_or_else(|| format!("{what}: unknown kind {kind_name:?}"))?;
+    let kind =
+        Kind::parse(kind_name).ok_or_else(|| format!("{what}: unknown kind {kind_name:?}"))?;
     let invalid = |e: fs_system::elements::ElementError| Refusal::Input(format!("{what}: {e}"));
     let mut temperature_k = None;
     let mut port_temperatures_k = Vec::new();
@@ -3470,12 +3810,22 @@ fn element(
     let mut modal = None;
     let mut ohmic = None;
     let mut laminar = None;
+    let mut battery_declared = None;
+    let mut circuit_declared = None;
+    let mut drive_declared = None;
     let (node, ports) = match kind {
         Kind::Inertance(domain) => {
             let names = domain.names();
             fields(
                 definition,
-                &["kind", names.inertance, names.displacement, names.flow, "publish", "publish_state"],
+                &[
+                    "kind",
+                    names.inertance,
+                    names.displacement,
+                    names.flow,
+                    "publish",
+                    "publish_state",
+                ],
                 &what,
             )?;
             let state = Motion {
@@ -3502,9 +3852,16 @@ fn element(
             let publish = flag("publish")?;
             let publish_state = flag("publish_state")?;
             if matches!((publish, publish_state), (Some(a), Some(b)) if a != b) {
-                return Err(format!("{what}: publish and publish_state must agree when both are supplied").into());
+                return Err(format!(
+                    "{what}: publish and publish_state must agree when both are supplied"
+                )
+                .into());
             }
-            let node = if publish.or(publish_state).unwrap_or(false) { node.publishing() } else { node };
+            let node = if publish.or(publish_state).unwrap_or(false) {
+                node.publishing()
+            } else {
+                node
+            };
             add(builder, name, node, state)?
         }
         Kind::Compliance(domain) => compliance(builder, name, definition, domain, &what)?,
@@ -3517,7 +3874,11 @@ fn element(
         }
         Kind::Resistance(domain) => {
             let names = domain.names();
-            fields(definition, &["kind", names.resistance, "dissipation_law"], &what)?;
+            fields(
+                definition,
+                &["kind", names.resistance, "dissipation_law"],
+                &what,
+            )?;
             let resistance = number(definition, names.resistance, &what)?;
             let damper = Damper::in_domain(domain.port_kind(), resistance)
                 .map_err(|_| format!("{what}: {} must be positive", names.resistance))?;
@@ -3553,8 +3914,8 @@ fn element(
             let wave = definition
                 .get("velocity_m_s")
                 .ok_or_else(|| format!("{what}: missing velocity_m_s"))?;
-            let source = FlowSource::new(waveform(wave, &format!("{what}.velocity_m_s"))?)
-                .publishing();
+            let source =
+                FlowSource::new(waveform(wave, &format!("{what}.velocity_m_s"))?).publishing();
             add(builder, name, source, SourceAccount::default())?
         }
         Kind::Slider => slider(builder, name, definition, &what)?,
@@ -3639,27 +4000,43 @@ fn element(
             add(builder, name, pipe, ())?
         }
         Kind::NonlinearCapacitor => {
-            fields(definition, &["kind", "charge_voltage_curve", "charge_c"], &what)?;
+            fields(
+                definition,
+                &["kind", "charge_voltage_curve", "charge_c"],
+                &what,
+            )?;
             let curve = CapacitorChargeCurve::try_new(storage_knots(
-                definition, "charge_voltage_curve", "[charge_c, voltage_v]",
-                MAX_CAPACITOR_KNOTS, &what,
+                definition,
+                "charge_voltage_curve",
+                "[charge_c, voltage_v]",
+                MAX_CAPACITOR_KNOTS,
+                &what,
             )?)
             .map_err(|error| format!("{what}.charge_voltage_curve: {error:?}"))?;
             let charge = number_or(definition, "charge_c", 0.0, &what)?;
-            curve.voltage_v(charge)
+            curve
+                .voltage_v(charge)
                 .map_err(|error| format!("{what}.charge_c: {error:?}"))?;
             charge_voltage_curve = Some(curve.clone());
             add(builder, name, NonlinearCapacitor::new(curve), charge)?
         }
         Kind::NonlinearInductor => {
-            fields(definition, &["kind", "flux_current_curve", "flux_wb"], &what)?;
+            fields(
+                definition,
+                &["kind", "flux_current_curve", "flux_wb"],
+                &what,
+            )?;
             let curve = InductorFluxCurve::try_new(storage_knots(
-                definition, "flux_current_curve", "[flux_wb, current_a]",
-                MAX_INDUCTOR_KNOTS, &what,
+                definition,
+                "flux_current_curve",
+                "[flux_wb, current_a]",
+                MAX_INDUCTOR_KNOTS,
+                &what,
             )?)
             .map_err(|error| format!("{what}.flux_current_curve: {error:?}"))?;
             let flux = number_or(definition, "flux_wb", 0.0, &what)?;
-            curve.current_a(flux)
+            curve
+                .current_a(flux)
                 .map_err(|error| format!("{what}.flux_wb: {error:?}"))?;
             flux_current_curve = Some(curve.clone());
             add(builder, name, NonlinearInductor::new(curve), flux)?
@@ -3675,6 +4052,31 @@ fn element(
             coordinates = state.len();
             add(builder, name, owner, state)?
         }
+        Kind::Battery => {
+            let (owner, state, declared) = battery::battery(definition, &what)?;
+            battery_declared = Some(declared);
+            // The owner offers no port tangent: it is added plainly.
+            let ports = owner.ports().to_vec();
+            let node = builder
+                .add(name, owner, state)
+                .map_err(|e| Refusal::Admission(e.to_string()))?;
+            (node, ports)
+        }
+        Kind::KirchhoffCircuit => {
+            let (owner, state, declared) = circuit::circuit(definition, &what)?;
+            circuit_declared = Some(declared);
+            // As the battery: no port tangent.
+            let ports = owner.ports().to_vec();
+            let node = builder
+                .add(name, owner, state)
+                .map_err(|e| Refusal::Admission(e.to_string()))?;
+            (node, ports)
+        }
+        Kind::MotorDrive => {
+            let (node, ports, declared) = motor_drive::add(builder, name, definition, &what)?;
+            drive_declared = Some(declared);
+            (node, ports)
+        }
         Kind::RigidNetwork | Kind::ViscoelasticNetwork => {
             let parts = if kind == Kind::RigidNetwork {
                 rigid_network(builder, name, definition, scene, &what)?
@@ -3687,7 +4089,11 @@ fn element(
             (parts.node, parts.ports)
         }
         Kind::HeatCapacity => {
-            fields(definition, &["kind", "capacity_j_k", "temperature_k"], &what)?;
+            fields(
+                definition,
+                &["kind", "capacity_j_k", "temperature_k"],
+                &what,
+            )?;
             let start = positive(definition, "temperature_k", &what)?;
             temperature_k = Some(start);
             // Every heat capacity of a scene has the signal output
@@ -3735,7 +4141,11 @@ fn element(
             add(builder, name, conductor, ())?
         }
         Kind::HeatNode => {
-            fields(definition, &["kind", "conductances_w_k", "temperature_k"], &what)?;
+            fields(
+                definition,
+                &["kind", "conductances_w_k", "temperature_k"],
+                &what,
+            )?;
             let rows = definition
                 .get("conductances_w_k")
                 .and_then(J::as_array)
@@ -3758,7 +4168,12 @@ fn element(
             if definition.get("temperature_k").is_some() {
                 temperature_k = Some(positive(definition, "temperature_k", &what)?);
             }
-            add(builder, name, HeatNode::new(&conductances).map_err(invalid)?, ())?
+            add(
+                builder,
+                name,
+                HeatNode::new(&conductances).map_err(invalid)?,
+                (),
+            )?
         }
         Kind::ThermalTimeline => {
             let parts = timeline::timeline(builder, name, definition, materials, &what)?;
@@ -3798,7 +4213,8 @@ fn element(
             let wave = definition
                 .get("power_w")
                 .ok_or_else(|| format!("{what}: missing power_w"))?;
-            let heater = Heater::new(waveform(wave, &format!("{what}.power_w"))?).map_err(invalid)?;
+            let heater =
+                Heater::new(waveform(wave, &format!("{what}.power_w"))?).map_err(invalid)?;
             add(builder, name, heater, SourceAccount::default())?
         }
         Kind::GasCavity => {
@@ -3831,6 +4247,9 @@ fn element(
         modal,
         ohmic,
         laminar,
+        battery: battery_declared,
+        circuit: circuit_declared,
+        drive: drive_declared,
     })
 }
 
@@ -4042,11 +4461,8 @@ fn restriction(
         )
         .into());
     }
-    Restriction::new(
-        conductance,
-        carried as usize,
-    )
-    .map_err(|e| Refusal::Input(format!("{what}: {e}")))
+    Restriction::new(conductance, carried as usize)
+        .map_err(|e| Refusal::Input(format!("{what}: {e}")))
 }
 
 /// A `gas_volume`: the gas, and what it holds at the start.
@@ -4115,11 +4531,7 @@ struct Resolved {
     temperature_k: Option<f64>,
 }
 
-fn resolve(
-    builder: &SystemBuilder,
-    elements: &[Element],
-    text: &str,
-) -> Result<Resolved, Refusal> {
+fn resolve(builder: &SystemBuilder, elements: &[Element], text: &str) -> Result<Resolved, Refusal> {
     let (name, port) = text
         .rsplit_once('.')
         .ok_or_else(|| format!("port {text:?}: write it as element.port"))?;
@@ -4262,7 +4674,10 @@ fn join(
         )
         .into());
     }
-    let setter = ports.iter().position(|port| is_node(port)).unwrap_or_default();
+    let setter = ports
+        .iter()
+        .position(|port| is_node(port))
+        .unwrap_or_default();
     let setter_role = ports[setter].role;
     if ratios[setter].is_some() {
         return Err(format!(
@@ -4379,7 +4794,11 @@ fn route(
     what: &str,
 ) -> Result<(), Refusal> {
     fields(connection, &["route", "to", "rest", "temperature"], what)?;
-    let source = resolve(builder, elements, &port_text(connection.get("route").unwrap_or(&J::Null), what)?)?;
+    let source = resolve(
+        builder,
+        elements,
+        &port_text(connection.get("route").unwrap_or(&J::Null), what)?,
+    )?;
     let mut sinks = Vec::new();
     // Receivers' starting temperatures, for the source's starting value.
     let mut weights = Vec::new();
@@ -4392,7 +4811,8 @@ fn route(
                 Some([port, fraction]) => (port_text(port, what)?, fraction.as_f64()),
                 _ => (String::new(), None),
             };
-            let fraction = fraction.ok_or_else(|| format!("{what}: to is an array of [port, fraction]"))?;
+            let fraction =
+                fraction.ok_or_else(|| format!("{what}: to is an array of [port, fraction]"))?;
             let sink = resolve(builder, elements, &port)?;
             if let Some(kelvin) = sink.temperature_k {
                 weights.push((fraction, kelvin));
@@ -4686,10 +5106,18 @@ fn solver(definition: &J) -> Result<SolveConfig, String> {
         what,
     )?;
     let mut config = SolveConfig::default();
-    config.relative_tolerance =
-        number_or(definition, "relative_tolerance", config.relative_tolerance, what)?;
-    config.absolute_tolerance =
-        number_or(definition, "absolute_tolerance", config.absolute_tolerance, what)?;
+    config.relative_tolerance = number_or(
+        definition,
+        "relative_tolerance",
+        config.relative_tolerance,
+        what,
+    )?;
+    config.absolute_tolerance = number_or(
+        definition,
+        "absolute_tolerance",
+        config.absolute_tolerance,
+        what,
+    )?;
     let iterations = number_or(
         definition,
         "max_iterations",
@@ -4708,10 +5136,19 @@ fn solver(definition: &J) -> Result<SolveConfig, String> {
 }
 
 fn adaptive(definition: &J, elements: &[Element], step_s: f64) -> Result<AdaptiveSettings, String> {
-    fields(definition, &["order", "min_step_s", "max_attempts", "tolerances"], "adaptive")?;
+    fields(
+        definition,
+        &["order", "min_step_s", "max_attempts", "tolerances"],
+        "adaptive",
+    )?;
     let defaults = AdaptiveConfig::default();
     let order = number_or(definition, "order", f64::from(defaults.order), "adaptive")?;
-    let attempts = number_or(definition, "max_attempts", f64::from(defaults.max_attempts), "adaptive")?;
+    let attempts = number_or(
+        definition,
+        "max_attempts",
+        f64::from(defaults.max_attempts),
+        "adaptive",
+    )?;
     let minimum = number_or(definition, "min_step_s", defaults.min_step_s, "adaptive")?;
     if !(1.0..=32.0).contains(&order) || order.fract() != 0.0 {
         return Err("adaptive.order must be a whole number from 1 to 32".into());
@@ -4720,10 +5157,13 @@ fn adaptive(definition: &J, elements: &[Element], step_s: f64) -> Result<Adaptiv
         return Err("adaptive.max_attempts must be a positive whole number fitting u32".into());
     }
     if !(minimum.is_finite() && minimum > 0.0 && minimum <= step_s) {
-        return Err("adaptive.min_step_s must be positive, finite and no larger than step_s".into());
+        return Err(
+            "adaptive.min_step_s must be positive, finite and no larger than step_s".into(),
+        );
     }
-    let tolerances = definition.get("tolerances").and_then(J::as_object)
-        .ok_or("adaptive.tolerances must name every dynamic state coordinate and source-work account")?;
+    let tolerances = definition.get("tolerances").and_then(J::as_object).ok_or(
+        "adaptive.tolerances must name every dynamic state coordinate and source-work account",
+    )?;
     let mut expected = Vec::new();
     for element in elements {
         let coordinates = match element.kind {
@@ -4745,6 +5185,11 @@ fn adaptive(definition: &J, elements: &[Element], step_s: f64) -> Result<Adaptiv
             ],
             Kind::HeatCapacity => vec![("temperature_k", Coordinate::Scalar)],
             Kind::EnthalpyBody => vec![("specific_enthalpy_j_kg", Coordinate::Enthalpy)],
+            Kind::Battery => battery::CHARGES
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| (name, Coordinate::Charge(index)))
+                .collect(),
             Kind::Source(_)
             | Kind::VelocitySource
             | Kind::CurrentSource(_)
@@ -4774,6 +5219,21 @@ fn adaptive(definition: &J, elements: &[Element], step_s: f64) -> Result<Adaptiv
                 for index in 0..element.coordinates {
                     expected.push((
                         format!("{}.x{index}", element.name),
+                        element.node,
+                        Coordinate::State(index),
+                    ));
+                }
+                Vec::new()
+            }
+            Kind::KirchhoffCircuit => {
+                // The reported names of the owner's coordinates, in its order.
+                let names = element
+                    .circuit
+                    .iter()
+                    .flat_map(|declared| &declared.coordinates);
+                for (index, name) in names.enumerate() {
+                    expected.push((
+                        format!("{}.{name}", element.name),
                         element.node,
                         Coordinate::State(index),
                     ));
@@ -4829,25 +5289,37 @@ fn adaptive(definition: &J, elements: &[Element], step_s: f64) -> Result<Adaptiv
             | Kind::SpeedController
             | Kind::IdealDiode
             | Kind::IdealSwitch
+            | Kind::MotorDrive
             | Kind::ThermalTimeline => return Err(no_error_account(element)),
         };
         for (field, coordinate) in coordinates {
-            expected.push((format!("{}.{field}", element.name), element.node, coordinate));
+            expected.push((
+                format!("{}.{field}", element.name),
+                element.node,
+                coordinate,
+            ));
         }
     }
     declared_order_fits(order, elements)?;
     if expected.is_empty() {
-        return Err("adaptive stepping needs at least one dynamic state or source-work account".into());
+        return Err(
+            "adaptive stepping needs at least one dynamic state or source-work account".into(),
+        );
     }
     for (name, _) in tolerances {
         if !expected.iter().any(|(known, _, _)| known == name) {
-            return Err(format!("adaptive.tolerances.{name}: not a dynamic state coordinate or source-work account"));
+            return Err(format!(
+                "adaptive.tolerances.{name}: not a dynamic state coordinate or source-work account"
+            ));
         }
     }
     let mut accounts = Vec::with_capacity(expected.len());
     for (name, node, coordinate) in expected {
         let what = format!("adaptive.tolerances.{name}");
-        let value = tolerances.iter().find(|(key, _)| key == &name).map(|(_, value)| value)
+        let value = tolerances
+            .iter()
+            .find(|(key, _)| key == &name)
+            .map(|(_, value)| value)
             .ok_or_else(|| format!("{what}: missing explicit tolerance"))?;
         fields(value, &["absolute", "relative"], &what)?;
         let absolute = positive(value, "absolute", &what)?;
@@ -4855,10 +5327,18 @@ fn adaptive(definition: &J, elements: &[Element], step_s: f64) -> Result<Adaptiv
         if !(relative.is_finite() && relative >= 0.0) {
             return Err(format!("{what}.relative must be finite and nonnegative"));
         }
-        accounts.push(ErrorAccount { node, coordinate, tolerance: ErrorTolerance { absolute, relative } });
+        accounts.push(ErrorAccount {
+            node,
+            coordinate,
+            tolerance: ErrorTolerance { absolute, relative },
+        });
     }
     Ok(AdaptiveSettings {
-        config: AdaptiveConfig { order: order as u32, min_step_s: minimum, max_attempts: attempts as u32 },
+        config: AdaptiveConfig {
+            order: order as u32,
+            min_step_s: minimum,
+            max_attempts: attempts as u32,
+        },
         accounts,
         attempts: 0,
         trial_steps: 0,
@@ -4868,26 +5348,83 @@ fn adaptive(definition: &J, elements: &[Element], step_s: f64) -> Result<Adaptiv
     })
 }
 
-fn load_text(text: &str, source_path: &Path) -> Result<Device, Refusal> {
-    let root = J::parse(text).map_err(|e| e.to_string())?;
-    fields(
-        &root,
-        &[
-            "schema",
-            "duration_s",
-            "step_s",
-            "sample_every_s",
-            "solver",
-            "adaptive",
-            "materials",
-            "elements",
-            "connections",
-        ],
-        "scene",
-    )?;
-    if root.str_field("schema") != Some(SCHEMA) {
-        return Err(format!("scene: schema must be {SCHEMA:?}").into());
+struct ParsedScene {
+    schema: SceneSchema,
+    root: J,
+    materials: Option<materials::Materials>,
+    card_references: Vec<v1::CardRefReport>,
+    element_ids: Vec<String>,
+}
+
+fn parse_scene_document(text: &str, source_path: &Path) -> Result<ParsedScene, Refusal> {
+    let raw_root = J::parse(text).map_err(|e| e.to_string())?;
+    if raw_root.as_object().is_none() {
+        return Err("scene: expected an object".into());
     }
+    match raw_root.str_field("schema") {
+        Some(SCHEMA) => {
+            fields(
+                &raw_root,
+                &[
+                    "schema",
+                    "duration_s",
+                    "step_s",
+                    "sample_every_s",
+                    "solver",
+                    "adaptive",
+                    "materials",
+                    "elements",
+                    "connections",
+                ],
+                "scene",
+            )?;
+            let element_ids = raw_root
+                .get("elements")
+                .and_then(J::as_object)
+                .map_or_else(Vec::new, |entries| {
+                    entries.iter().map(|(name, _)| name.clone()).collect()
+                });
+            Ok(ParsedScene {
+                schema: SceneSchema::V0,
+                root: raw_root,
+                materials: None,
+                card_references: Vec::new(),
+                element_ids,
+            })
+        }
+        Some(SCHEMA_V1) => {
+            let lowered = v1::lower_scene(&raw_root, source_path)?;
+            Ok(ParsedScene {
+                schema: SceneSchema::V1,
+                root: lowered.root,
+                materials: Some(lowered.materials),
+                card_references: lowered.card_references,
+                element_ids: lowered.element_ids,
+            })
+        }
+        Some(other) => Err(Refusal::Named(
+            "system-schema-version",
+            format!(
+                "scene.schema: unsupported schema {other:?}; expected {SCHEMA:?} or {SCHEMA_V1:?}"
+            ),
+        )),
+        None => Err(Refusal::Named(
+            "system-schema-version",
+            format!(
+                "scene.schema: missing or non-string schema; expected {SCHEMA:?} or {SCHEMA_V1:?}"
+            ),
+        )),
+    }
+}
+
+fn load_text(text: &str, source_path: &Path) -> Result<Device, Refusal> {
+    let scene_digest = fs_blake3::hash_domain(
+        "org.frankensim.fs-cli.system-scene.source.v1",
+        text.as_bytes(),
+    )
+    .to_hex();
+    let parsed = parse_scene_document(text, source_path)?;
+    let root = parsed.root;
     let duration_s = positive(&root, "duration_s", "scene")?;
     let step_s = positive(&root, "step_s", "scene")?;
     if duration_s / step_s > MAX_STEPS {
@@ -4910,7 +5447,10 @@ fn load_text(text: &str, source_path: &Path) -> Result<Device, Refusal> {
         return Err(format!("scene: from 1 to {MAX_ELEMENTS} elements").into());
     }
     let mut builder = SystemBuilder::new();
-    let materials = materials::load(&root, source_path)?;
+    let materials = match parsed.materials {
+        Some(prepared) => prepared,
+        None => materials::load(&root, source_path)?,
+    };
     // A trace contact is computed from two bodies, so those are built first.
     let mut prepared = conduction::prepare(definitions, &materials, source_path)?;
     let mut elements = Vec::with_capacity(definitions.len());
@@ -4937,6 +5477,12 @@ fn load_text(text: &str, source_path: &Path) -> Result<Device, Refusal> {
             elements.push(added);
         }
     }
+    for element in &elements {
+        if let Some(declared) = &element.drive {
+            let what = format!("elements.{}", element.name);
+            motor_drive::admit(declared, step_s, duration_s, &what)?;
+        }
+    }
     let connections = root
         .get("connections")
         .and_then(J::as_array)
@@ -4949,7 +5495,11 @@ fn load_text(text: &str, source_path: &Path) -> Result<Device, Refusal> {
             .or_else(|| connection.get("common_effort"))
         {
             let common_effort = connection.get("common_effort").is_some();
-            let operation = if common_effort { "common_effort" } else { "join" };
+            let operation = if common_effort {
+                "common_effort"
+            } else {
+                "join"
+            };
             fields(connection, &[operation], &what)?;
             let ports = list
                 .as_array()
@@ -4989,9 +5539,15 @@ fn load_text(text: &str, source_path: &Path) -> Result<Device, Refusal> {
     for (port, values) in guesses {
         system.guess(port, &values);
     }
-    let adaptive = root.get("adaptive")
-        .map(|definition| adaptive(definition, &elements, step_s)).transpose()?;
+    let adaptive = root
+        .get("adaptive")
+        .map(|definition| adaptive(definition, &elements, step_s))
+        .transpose()?;
     let mut device = Device {
+        scene_schema: parsed.schema,
+        scene_digest,
+        element_ids: parsed.element_ids,
+        card_references: parsed.card_references,
         system,
         elements,
         materials,
@@ -5331,9 +5887,7 @@ impl Device {
         if self.elements.iter().any(|element| {
             matches!(
                 element.kind,
-                Kind::AffineSignal
-                    | Kind::SignalSource
-                    | Kind::SampledController
+                Kind::AffineSignal | Kind::SignalSource | Kind::SampledController
             )
         }) {
             description = std::borrow::Cow::Owned(format!(
@@ -5344,7 +5898,11 @@ impl Device {
                  power-supply dynamics or control stability is inferred"
             ));
         }
-        if self.elements.iter().any(|element| element.kind == Kind::SignalLimiter) {
+        if self
+            .elements
+            .iter()
+            .any(|element| element.kind == Kind::SignalLimiter)
+        {
             description = std::borrow::Cow::Owned(format!(
                 "{description}; signal_limiter enforces authored coordinate bounds with no \
                  physical storage, actuator dynamics or anti-windup; its port tangent selects \
@@ -5382,6 +5940,41 @@ impl Device {
                  is exact only for inputs held over each step: inputs from other elements are \
                  the kernel's step means, so a coupled scene is not exact; quadratic storage \
                  only, no nonlinear storage or switching"
+            ));
+        }
+        if self
+            .elements
+            .iter()
+            .any(|element| element.kind == Kind::Battery)
+        {
+            let base = description.replace(
+                "constant parameters or",
+                "constant parameters, authored battery OCV/SOC curves or",
+            );
+            description = std::borrow::Cow::Owned(format!(
+                "{base}; a battery is stepped by its fs-system owner on its authored curve with \
+                 constant resistances: no temperature-dependent OCV or resistance, reversible \
+                 entropic heat, ageing or protection events"
+            ));
+        }
+        if self
+            .elements
+            .iter()
+            .any(|element| element.kind == Kind::KirchhoffCircuit)
+        {
+            description = std::borrow::Cow::Owned(format!(
+                "{description}; a kirchhoff_circuit is fs-phs's descriptor circuit, stepped by \
+                 its fs-system owner on the midpoint rule with constant resistances: no \
+                 resistance laws or operating-point iteration, no switching, saturation or \
+                 parasitic elements"
+            ));
+        }
+        if self.elements.iter().any(|element| element.drive.is_some()) {
+            description = std::borrow::Cow::Owned(format!(
+                "{description}; a motor_drive is fs-phs's battery-fed commutated drive, \
+                 stepped by its fs-system owner one authored gate program per step at its \
+                 authored resistances and switches: no gate drivers, charge curves, \
+                 auxiliary loads, scheduled programs or resistance and switch laws"
             ));
         }
         if self
@@ -5545,7 +6138,11 @@ impl Device {
                  propagated"
             ));
         }
-        if self.elements.iter().any(|element| element.nonlinear_dissipation) {
+        if self
+            .elements
+            .iter()
+            .any(|element| element.nonlinear_dissipation)
+        {
             let base = description.replacen(
                 "constant parameters",
                 "constant parameters or authored passive dissipation",
@@ -5558,9 +6155,11 @@ impl Device {
                  band and confer no material-card provenance or extra heat storage"
             ));
         }
-        if self.elements.iter().any(|element| {
-            matches!(element.kind, Kind::GapCapacitor | Kind::GapInductor)
-        }) {
+        if self
+            .elements
+            .iter()
+            .any(|element| matches!(element.kind, Kind::GapCapacitor | Kind::GapInductor))
+        {
             description = std::borrow::Cow::Owned(format!(
                 "{description}; moving-gap fields use fs-system's native discrete gradient \
                  to exchange electrical and mechanical work between one fixed and one guided \
@@ -5612,10 +6211,17 @@ impl Device {
             adaptive.record(&report);
             report.time_s
         } else {
-            let report = self
-                .system
-                .step(self.step_s.min(remaining), cx)
-                .map_err(RunError::Step)?;
+            // A motor drive's owner refuses to cut its period, so an interval
+            // within 1e-5 of the step (the summed time's rounding at the end,
+            // or a ceiling at a period's end) is the step.
+            let whole = remaining > self.step_s * (1.0 - 1e-5)
+                && self.elements.iter().any(|element| element.drive.is_some());
+            let dt_s = if whole {
+                self.step_s
+            } else {
+                self.step_s.min(remaining)
+            };
+            let report = self.system.step(dt_s, cx).map_err(RunError::Step)?;
             self.iterations += u64::from(report.iterations);
             self.shortenings += u64::from(report.shortenings);
             report.time_s
@@ -5694,6 +6300,15 @@ impl Device {
         if element.kind == Kind::PortHamiltonian {
             return self.phs_values(element);
         }
+        if let Some(declared) = &element.battery {
+            return battery::values(&self.system, element.node, declared);
+        }
+        if let Some(declared) = &element.circuit {
+            return circuit::values(&self.system, element.node, &element.ports, declared);
+        }
+        if let Some(declared) = &element.drive {
+            return motor_drive::values(&self.system, element.node, declared);
+        }
         if element.kind == Kind::DiracJunction {
             return self.dirac_values(element);
         }
@@ -5771,7 +6386,10 @@ impl Device {
                     .map_or(f64::NAN, |amplitude| {
                         0.5 * amplitude.iter().map(|a| a * a).sum::<f64>()
                     });
-                values.push((format!("connector{connector}.branch{branch}.energy_j"), energy_j));
+                values.push((
+                    format!("connector{connector}.branch{branch}.energy_j"),
+                    energy_j,
+                ));
             }
         }
         values
@@ -5933,15 +6551,24 @@ impl Device {
         match element.kind {
             Kind::Inertance(domain) => {
                 let names = domain.names();
-                let motion = system.state::<Motion>(element.node).copied().unwrap_or(Motion {
-                    position_m: f64::NAN,
-                    velocity_m_s: f64::NAN,
-                });
-                vec![(names.displacement, motion.position_m), (names.flow, motion.velocity_m_s)]
+                let motion = system
+                    .state::<Motion>(element.node)
+                    .copied()
+                    .unwrap_or(Motion {
+                        position_m: f64::NAN,
+                        velocity_m_s: f64::NAN,
+                    });
+                vec![
+                    (names.displacement, motion.position_m),
+                    (names.flow, motion.velocity_m_s),
+                ]
             }
             Kind::Compliance(domain) => vec![(
                 domain.names().extension,
-                system.state::<f64>(element.node).copied().unwrap_or(f64::NAN),
+                system
+                    .state::<f64>(element.node)
+                    .copied()
+                    .unwrap_or(f64::NAN),
             )],
             Kind::NodeCapacitor(domain) => {
                 let names = domain.names();
@@ -5964,15 +6591,27 @@ impl Device {
                 ("closed", input("closed")),
             ],
             Kind::NonlinearCapacitor => {
-                let charge = system.state::<f64>(element.node).copied().unwrap_or(f64::NAN);
-                let voltage = element.charge_voltage_curve.as_ref()
-                    .and_then(|curve| curve.voltage_v(charge).ok()).unwrap_or(f64::NAN);
+                let charge = system
+                    .state::<f64>(element.node)
+                    .copied()
+                    .unwrap_or(f64::NAN);
+                let voltage = element
+                    .charge_voltage_curve
+                    .as_ref()
+                    .and_then(|curve| curve.voltage_v(charge).ok())
+                    .unwrap_or(f64::NAN);
                 vec![("charge_c", charge), ("voltage_v", voltage)]
             }
             Kind::NonlinearInductor => {
-                let flux = system.state::<f64>(element.node).copied().unwrap_or(f64::NAN);
-                let current = element.flux_current_curve.as_ref()
-                    .and_then(|curve| curve.current_a(flux).ok()).unwrap_or(f64::NAN);
+                let flux = system
+                    .state::<f64>(element.node)
+                    .copied()
+                    .unwrap_or(f64::NAN);
+                let current = element
+                    .flux_current_curve
+                    .as_ref()
+                    .and_then(|curve| curve.current_a(flux).ok())
+                    .unwrap_or(f64::NAN);
                 vec![("flux_wb", flux), ("current_a", current)]
             }
             Kind::GapCapacitor | Kind::GapInductor => {
@@ -5980,15 +6619,30 @@ impl Device {
             }
             Kind::HeatCapacity => vec![(
                 "temperature_k",
-                system.state::<f64>(element.node).copied().unwrap_or(f64::NAN),
+                system
+                    .state::<f64>(element.node)
+                    .copied()
+                    .unwrap_or(f64::NAN),
             )],
             Kind::EnthalpyBody => {
                 let state = system.state::<EquilibriumPhaseState>(element.node);
                 vec![
-                    ("specific_enthalpy_j_kg", state.map_or(f64::NAN, |s| s.specific_enthalpy_j_kg())),
-                    ("temperature_k", state.map_or(f64::NAN, |s| s.temperature_k())),
-                    ("liquid_mass_fraction", state.map_or(f64::NAN, |s| s.liquid_mass_fraction())),
-                    ("bulk_density_kg_m3", state.map_or(f64::NAN, |s| s.bulk_density_kg_m3())),
+                    (
+                        "specific_enthalpy_j_kg",
+                        state.map_or(f64::NAN, |s| s.specific_enthalpy_j_kg()),
+                    ),
+                    (
+                        "temperature_k",
+                        state.map_or(f64::NAN, |s| s.temperature_k()),
+                    ),
+                    (
+                        "liquid_mass_fraction",
+                        state.map_or(f64::NAN, |s| s.liquid_mass_fraction()),
+                    ),
+                    (
+                        "bulk_density_kg_m3",
+                        state.map_or(f64::NAN, |s| s.bulk_density_kg_m3()),
+                    ),
                 ]
             }
             Kind::Source(_) | Kind::VelocitySource | Kind::CurrentSource(_) | Kind::Heater => {
@@ -6002,7 +6656,8 @@ impl Device {
             Kind::ControlledEffort | Kind::ControlledFlow => {
                 let mut values = vec![(
                     "energy_in_j",
-                    system.state::<SourceAccount>(element.node)
+                    system
+                        .state::<SourceAccount>(element.node)
                         .map_or(f64::NAN, |account| account.energy_in_j),
                 )];
                 if let Some(quantity) = controlled_quantity(element) {
@@ -6043,8 +6698,14 @@ impl Device {
             Kind::Slider => {
                 let state = system.state::<Slip>(element.node);
                 vec![
-                    ("slip_m_s", state.map_or(f64::NAN, |state| -state.slip_m_s())),
-                    ("stuck", state.map_or(f64::NAN, |state| if state.is_stuck() { 1.0 } else { 0.0 })),
+                    (
+                        "slip_m_s",
+                        state.map_or(f64::NAN, |state| -state.slip_m_s()),
+                    ),
+                    (
+                        "stuck",
+                        state.map_or(f64::NAN, |state| if state.is_stuck() { 1.0 } else { 0.0 }),
+                    ),
                     ("force_n", output("a")),
                     ("heat_w", -output("heat")),
                 ]
@@ -6116,7 +6777,11 @@ impl Device {
                     Some(port) if system.steps() > 0 => system.last_input(port)[0],
                     _ => f64::NAN,
                 };
-                vec![("ratio", ratio), ("effort_a", output("a")), ("flow_b", output("b"))]
+                vec![
+                    ("ratio", ratio),
+                    ("effort_a", output("a")),
+                    ("flow_b", output("b")),
+                ]
             }
             Kind::Conductance | Kind::GrayRadiation | Kind::LayerConductor => {
                 vec![("heat_rate_w", output("a"))]
@@ -6129,7 +6794,10 @@ impl Device {
                     Some(port) if system.steps() > 0 => system.last_output(port),
                     _ => &[f64::NAN, f64::NAN][..],
                 };
-                vec![("mass_rate_kg_s", crossing[0]), ("enthalpy_rate_w", crossing[1])]
+                vec![
+                    ("mass_rate_kg_s", crossing[0]),
+                    ("enthalpy_rate_w", crossing[1]),
+                ]
             }
             // Read by their vector-valued report functions.
             Kind::RigidNetwork
@@ -6143,6 +6811,9 @@ impl Device {
             | Kind::ResistanceMatrix
             | Kind::DiracJunction
             | Kind::PortHamiltonian
+            | Kind::Battery
+            | Kind::KirchhoffCircuit
+            | Kind::MotorDrive
             | Kind::ModalStructure
             | Kind::ThermalTimeline
             | Kind::ConductionBody
@@ -6232,8 +6903,12 @@ impl Device {
             let _ = writeln!(
                 out,
                 "adaptive order {}: {} attempts, {} trial steps; last normalized error {:.6e}, maximum accepted {:.6e}; suggested next interval {:.6e} s\n",
-                adaptive.config.order, adaptive.attempts, adaptive.trial_steps,
-                adaptive.last_error_norm, adaptive.max_error_norm, adaptive.suggested_dt_s
+                adaptive.config.order,
+                adaptive.attempts,
+                adaptive.trial_steps,
+                adaptive.last_error_norm,
+                adaptive.max_error_norm,
+                adaptive.suggested_dt_s
             );
         }
         let _ = writeln!(out, "{:<16} {:<14} state", "element", "kind");
@@ -6244,7 +6919,12 @@ impl Device {
                 .map(|(key, value)| format!("{key} = {value:.9e}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let _ = writeln!(out, "{:<16} {:<14} {state}", element.name, element.kind.name());
+            let _ = writeln!(
+                out,
+                "{:<16} {:<14} {state}",
+                element.name,
+                element.kind.name()
+            );
         }
         let _ = writeln!(
             out,
@@ -6272,7 +6952,12 @@ impl Device {
             );
         }
         for sink in &ledger.sinks {
-            let _ = writeln!(out, "sink {}: heat {:.6e} J", sink.name, sink.heat_j.value());
+            let _ = writeln!(
+                out,
+                "sink {}: heat {:.6e} J",
+                sink.name,
+                sink.heat_j.value()
+            );
         }
         let _ = writeln!(
             out,
@@ -6292,7 +6977,11 @@ impl Device {
         );
         stream_ledger_text(&mut out, ledger);
         if !self.samples.is_empty() {
-            let _ = writeln!(out, "\n{} samples (use --json to read them)", self.samples.len());
+            let _ = writeln!(
+                out,
+                "\n{} samples (use --json to read them)",
+                self.samples.len()
+            );
         }
         if !self.materials.is_empty() {
             let _ = writeln!(
@@ -6318,28 +7007,118 @@ impl Device {
                 }
             }
         }
+        if self.scene_schema == SceneSchema::V1 {
+            v1::append_card_references_text(&mut out, &self.card_references);
+        }
         out.push_str(&solid::text_report(&self.elements));
         out.push_str(&conduction::text_report(&self.elements));
         let _ = writeln!(out, "\nNo claim: {}.", self.no_claim());
         out
     }
 
-    fn render_json(&self, path: &Path, checkpoint: Option<(&Path, &str)>) -> String {
-        let system = &self.system;
-        let ledger = system.ledger();
-        let (blocks, loops) = system.plan_shape();
+    fn render_validation_text(&self, path: &Path) -> String {
+        let (blocks, loops) = self.system.plan_shape();
+        let mut out = String::new();
+        let _ = writeln!(out, "scene: {}", path.display());
+        let _ = writeln!(out, "schema: {}", self.scene_schema.as_str());
+        let _ = writeln!(out, "scene_digest: {}", self.scene_digest);
+        let _ = writeln!(out, "valid: true");
+        if self.scene_schema == SceneSchema::V0 {
+            let _ = writeln!(
+                out,
+                "deprecated: true (frankensim.system.v0 is compatibility-only; migrate to frankensim.system.v1)"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "horizon: duration = {} s, step = {} s, blocks = {blocks}, loops = {loops}, connections = {}",
+            self.duration_s, self.step_s, self.connections
+        );
+        let _ = writeln!(
+            out,
+            "elements ({}): {}",
+            self.element_ids.len(),
+            self.element_ids.join(", ")
+        );
+        v1::append_card_references_text(&mut out, &self.card_references);
+        out
+    }
+
+    fn render_validation_json(&self, path: &Path) -> String {
+        let (blocks, loops) = self.system.plan_shape();
         let mut out = String::new();
         let _ = write!(
             out,
-            "{{\"schema\":{},\"scene\":{},\"time_s\":{},\"steps\":{},\"iterations\":{},\"shortenings\":{},\"ledger_steps\":{},\"plan\":{{\"blocks\":{blocks},\"loops\":{loops}}},\"elements\":[",
-            quote(RESULT_SCHEMA),
+            "{{\"schema\":{},\"scene_schema\":{},\"scene_digest\":{},\"scene\":{},\"valid\":true,\"deprecated\":{},\"duration_s\":{},\"step_s\":{},\"element_ids\":{},\"elements\":[",
+            quote(VALIDATION_SCHEMA_V1),
+            quote(self.scene_schema.as_str()),
+            quote(&self.scene_digest),
             quote(&path.display().to_string()),
-            num(system.time_s()),
-            system.steps(),
-            self.iterations,
-            self.shortenings,
-            ledger.steps
+            self.scene_schema == SceneSchema::V0,
+            num(self.duration_s),
+            num(self.step_s),
+            v1::render_string_array_json(&self.element_ids),
         );
+        for (index, element) in self.elements.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"id\":{},\"name\":{},\"kind\":{}}}",
+                quote(&element.name),
+                quote(&element.name),
+                quote(element.kind.name()),
+            );
+        }
+        let _ = writeln!(
+            out,
+            "],\"connection_count\":{},\"plan\":{{\"blocks\":{blocks},\"loops\":{loops}}},\"card_references\":{}}}",
+            self.connections,
+            v1::render_card_references_json(&self.card_references),
+        );
+        out
+    }
+
+    fn write_json_header(&self, out: &mut String, path: &Path) {
+        let system = &self.system;
+        let ledger = system.ledger();
+        let (blocks, loops) = system.plan_shape();
+        if self.scene_schema == SceneSchema::V1 {
+            let _ = write!(
+                out,
+                "{{\"schema\":{},\"scene_schema\":{},\"scene_digest\":{},\"scene\":{},\"time_s\":{},\"steps\":{},\"iterations\":{},\"shortenings\":{},\"ledger_steps\":{},\"plan\":{{\"blocks\":{blocks},\"loops\":{loops}}},\"element_ids\":{},\"elements\":[",
+                quote(RESULT_SCHEMA_V1),
+                quote(SCHEMA_V1),
+                quote(&self.scene_digest),
+                quote(&path.display().to_string()),
+                num(system.time_s()),
+                system.steps(),
+                self.iterations,
+                self.shortenings,
+                ledger.steps,
+                v1::render_string_array_json(&self.element_ids),
+            );
+        } else {
+            let _ = write!(
+                out,
+                "{{\"schema\":{},\"scene\":{},\"time_s\":{},\"steps\":{},\"iterations\":{},\"shortenings\":{},\"ledger_steps\":{},\"plan\":{{\"blocks\":{blocks},\"loops\":{loops}}},\"elements\":[",
+                quote(RESULT_SCHEMA),
+                quote(&path.display().to_string()),
+                num(system.time_s()),
+                system.steps(),
+                self.iterations,
+                self.shortenings,
+                ledger.steps
+            );
+        }
+    }
+
+    fn render_json(&self, path: &Path, checkpoint: Option<(&Path, &str)>) -> String {
+        let ledger = self.system.ledger();
+        let is_v1 = self.scene_schema == SceneSchema::V1;
+        let mut out = String::new();
+        self.write_json_header(&mut out, path);
         for (index, (element, account)) in self.elements.iter().zip(&ledger.nodes).enumerate() {
             if index > 0 {
                 out.push(',');
@@ -6355,9 +7134,14 @@ impl Device {
                     )
                 },
             );
+            let id_prefix = if is_v1 {
+                format!("\"id\":{},", quote(&element.name))
+            } else {
+                String::new()
+            };
             let _ = write!(
                 out,
-                "{{\"name\":{},\"kind\":{},\"state\":{},\"ledger\":{{\"port_energy_in_j\":{},\"stored_change_j\":{},\"dissipated_j\":{},\"numerical_loss_j\":{},\"entropy_generated_j_per_k\":{},\"balance_defect_j\":{},\"has_streams\":{},\"mass\":{},\"carried_kg\":{}}}",
+                "{{{id_prefix}\"name\":{},\"kind\":{},\"state\":{},\"ledger\":{{\"port_energy_in_j\":{},\"stored_change_j\":{},\"dissipated_j\":{},\"numerical_loss_j\":{},\"entropy_generated_j_per_k\":{},\"balance_defect_j\":{},\"has_streams\":{},\"mass\":{},\"carried_kg\":{}}}",
                 quote(&element.name),
                 quote(element.kind.name()),
                 object(self.values(element).into_iter()),
@@ -6465,6 +7249,13 @@ impl Device {
                 num(adaptive.last_error_norm),
                 num(adaptive.max_error_norm),
                 num(adaptive.suggested_dt_s)
+            );
+        }
+        if is_v1 {
+            let _ = write!(
+                out,
+                ",\"card_references\":{}",
+                v1::render_card_references_json(&self.card_references),
             );
         }
         if !self.materials.is_empty() {
@@ -6688,19 +7479,44 @@ fn quote(text: &str) -> String {
 }
 
 fn refusal(exit_code: u8, code: &str, message: &str, json: bool) -> CommandOutput {
-    CommandOutput {
-        exit_code,
-        stdout: String::new(),
-        stderr: if json {
+    let is_legacy_code = matches!(
+        code,
+        "system-input"
+            | "system-admission"
+            | "system-usage"
+            | "system-until"
+            | "system-step"
+            | "system-adaptive"
+            | "system-steps"
+            | "system-checkpoint"
+            | "system-checkpoint-file"
+            | "system-interval"
+            | "system-probe"
+    );
+    let stderr = if json {
+        if !is_legacy_code && let Some((field, _)) = message.split_once(": ") {
+            format!(
+                "{{\"schema\":{},\"code\":{},\"field\":{},\"message\":{}}}\n",
+                quote(DIAGNOSTIC_SCHEMA),
+                quote(code),
+                quote(field),
+                quote(message)
+            )
+        } else {
             format!(
                 "{{\"schema\":{},\"code\":{},\"message\":{}}}\n",
                 quote(DIAGNOSTIC_SCHEMA),
                 quote(code),
                 quote(message)
             )
-        } else {
-            format!("{code}: {message}\n")
-        },
+        }
+    } else {
+        format!("{code}: {message}\n")
+    };
+    CommandOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr,
     }
 }
 
@@ -6739,6 +7555,94 @@ mod tests {
             unused.is_empty(),
             "no element of the {scenes} scenes in examples/system has kind {unused:?}: \
              add a scene that uses each, so that a test saves and resumes it"
+        );
+    }
+
+    #[test]
+    fn declared_order_fits_names_held_controls_for_limiter_and_published_closed_cavity() {
+        use fs_ports::StableId;
+        use fs_ports::component::{PortRole, PortSpec, StreamBasis};
+        use fs_system::SystemBuilder;
+        use fs_system::elements::{Mass, Motion};
+        use std::num::NonZeroUsize;
+
+        let mut builder = SystemBuilder::new();
+        let rest = Motion {
+            position_m: 0.0,
+            velocity_m_s: 0.0,
+        };
+        let node = builder.add("n", Mass::new(1.0).unwrap(), rest).unwrap();
+        let make = |name: &str, kind: Kind, ports: Vec<PortSpec>| super::Element {
+            name: name.to_owned(),
+            kind,
+            node,
+            ports,
+            point_sampled_command: false,
+            nonlinear_dissipation: false,
+            temperature_k: None,
+            port_temperatures_k: Vec::new(),
+            node_capacity: None,
+            charge_voltage_curve: None,
+            flux_current_curve: None,
+            bodies: Vec::new(),
+            branches: Vec::new(),
+            gas: None,
+            material_sources: Vec::new(),
+            solids: Vec::new(),
+            coordinates: 0,
+            radius_m: None,
+            contact: None,
+            enthalpy: None,
+            modal: None,
+            ohmic: None,
+            laminar: None,
+            battery: None,
+            circuit: None,
+            drive: None,
+        };
+        let sig_out = PortSpec::signal_out(StableId::new("pressure").unwrap(), NonZeroUsize::MIN);
+        let basis = StreamBasis::new(
+            StableId::new("m").unwrap(),
+            StableId::new("d").unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        let stream_port =
+            PortSpec::identified_stream(StableId::new("s").unwrap(), PortRole::FlowIn, basis)
+                .unwrap();
+
+        let lim_err = super::declared_order_fits(2.0, &[make("lim", Kind::SignalLimiter, vec![])])
+            .unwrap_err();
+        assert!(
+            lim_err
+                .contains("lim uses held start-of-step control signals; the supported order is 1"),
+            "unexpected limiter message: {lim_err}"
+        );
+
+        let pub_closed = make("cav_pub", Kind::GasCavity, vec![sig_out.clone()]);
+        let pub_err = super::declared_order_fits(2.0, &[pub_closed]).unwrap_err();
+        assert!(
+            pub_err.contains(
+                "cav_pub uses held start-of-step control signals; the supported order is 1"
+            ),
+            "unexpected published closed cavity message: {pub_err}"
+        );
+
+        let streaming_cav = make("cav_open", Kind::GasCavity, vec![stream_port, sig_out]);
+        let open_err = super::declared_order_fits(2.0, &[streaming_cav]).unwrap_err();
+        assert!(
+            open_err.contains("cav_open is a gas_cavity, whose step is of order 1"),
+            "unexpected streaming cavity message: {open_err}"
+        );
+
+        let plain_closed = make("cav_closed", Kind::GasCavity, vec![]);
+        assert!(super::declared_order_fits(2.0, &[plain_closed]).is_ok());
+        let plain_err =
+            super::declared_order_fits(3.0, &[make("cav_closed", Kind::GasCavity, vec![])])
+                .unwrap_err();
+        assert!(
+            plain_err.contains("cav_closed is a gas_cavity, whose step is of order 2"),
+            "unexpected unpublished closed cavity message: {plain_err}"
         );
     }
 }

@@ -22,6 +22,9 @@
 //! - `tanh`: expm1(2x)/(expm1(2x)+2) (odd symmetry; saturates for |x| > 20).
 
 mod extended;
+#[cfg(target_arch = "x86_64")]
+mod fma;
+pub mod no_fma;
 pub use extended::sin_cos_dd;
 
 /// ULP budget for [`exp`] (measured max observed: see tests).
@@ -70,8 +73,11 @@ pub fn exp(x: f64) -> f64 {
         return 0.0;
     }
     let k = (x * LOG2_E).round();
+    if k == 0.0 {
+        return exp_core(x);
+    }
     // r = x − k·ln2, in two exact-ish parts to keep |r| ≤ ln2/2 accurate.
-    let r = (-k).mul_add(LN2_LO, (-k).mul_add(LN2_HI, x));
+    let r = (-k).fused_mul_add(LN2_LO, (-k).fused_mul_add(LN2_HI, x));
     scale_by_2k(exp_core(r), k as i64)
 }
 
@@ -123,30 +129,24 @@ pub fn ln(x: f64) -> f64 {
     let s = (m - 1.0) / (m + 1.0);
     let z = s * s;
     // Terms through z⁹/19: truncation z¹⁰/21 ≈ 2e-17 relative at |s| ≤ 0.1716.
-    let poly = z.mul_add(
-        z.mul_add(
-            z.mul_add(
-                z.mul_add(
-                    z.mul_add(
-                        z.mul_add(
-                            z.mul_add(
-                                z.mul_add(z.mul_add(1.0 / 19.0, 1.0 / 17.0), 1.0 / 15.0),
-                                1.0 / 13.0,
-                            ),
-                            1.0 / 11.0,
-                        ),
-                        1.0 / 9.0,
-                    ),
-                    1.0 / 7.0,
-                ),
-                1.0 / 5.0,
-            ),
-            1.0 / 3.0,
-        ),
+    const C: [f64; 10] = [
         1.0,
-    );
+        1.0 / 3.0,
+        1.0 / 5.0,
+        1.0 / 7.0,
+        1.0 / 9.0,
+        1.0 / 11.0,
+        1.0 / 13.0,
+        1.0 / 15.0,
+        1.0 / 17.0,
+        1.0 / 19.0,
+    ];
+    let mut poly = C[9];
+    for &c in C[..9].iter().rev() {
+        poly = horner_step(z, poly, c);
+    }
     let kf = k as f64;
-    kf.mul_add(LN2_LO, (2.0 * s).mul_add(poly, kf * LN2_HI))
+    kf.fused_mul_add(LN2_LO, (2.0 * s).fused_mul_add(poly, kf * LN2_HI))
 }
 
 /// sin(x), deterministic strict mode; ULP budget valid for |x| ≤ [`TRIG_DOMAIN`].
@@ -196,6 +196,18 @@ pub fn cos(x: f64) -> f64 {
 /// unchanged.
 #[must_use]
 pub fn sin_cos(x: f64) -> (f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        fma::evaluate(x)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        sin_cos_body(x)
+    }
+}
+
+#[inline(always)]
+fn sin_cos_body(x: f64) -> (f64, f64) {
     if x.is_nan() || x.is_infinite() {
         return (f64::NAN, f64::NAN);
     }
@@ -246,6 +258,55 @@ pub fn sqrt(x: f64) -> f64 {
 // Cores (pure Horner/mul_add — no table lookups, no platform calls).
 // ---------------------------------------------------------------------------
 
+/// `mul_add` as [`crate::eft::fused_mul_add`]: the same correctly rounded value everywhere,
+/// computed inline on wasm32 (which has no fused multiply-add) instead of by the software `fma`.
+/// The trig, exponential and logarithm cores and their reductions use it.
+trait FusedMulAdd {
+    fn fused_mul_add(self, a: f64, b: f64) -> f64;
+}
+
+impl FusedMulAdd for f64 {
+    #[inline(always)]
+    fn fused_mul_add(self, a: f64, b: f64) -> f64 {
+        crate::eft::fused_mul_add(self, a, b)
+    }
+}
+
+/// One correctly rounded Horner step. Native targets retain their FMA.
+#[inline(always)]
+fn horner_step(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        horner_step_emulated(a, b, c)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    a.mul_add(b, c)
+}
+
+// With U = ulp(c), sums in [3c/4, 5c/4] have spacing at least U/2.
+// Every rounding midpoint there, translated by -c, is a multiple of U/4.
+// The product grid for |p| <= c/4 is at least that fine, so rounding a*b
+// to p cannot cross such a midpoint. It can land on one. FastTwoSum gives
+// the exact residual of c+p. Twice a nonzero residual reaches the adjacent
+// float exactly iff this is a tie, including at a power-of-two boundary.
+// Only then do we need the missing product bits. The coefficient bounds
+// keep the midpoint grid normal and the sums far from overflow.
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(always)]
+fn horner_step_emulated(a: f64, b: f64, c: f64) -> f64 {
+    let p = a * b;
+    if !(c >= 1e-12 && c <= 1.0 && p.abs() <= 0.25 * c) {
+        return a.mul_add(b, c);
+    }
+    let sum = c + p;
+    let twice = 2.0 * (p - (sum - c));
+    if twice != 0.0 && (sum + twice) - sum == twice {
+        a.mul_add(b, c)
+    } else {
+        sum
+    }
+}
+
 /// exp on |r| ≤ ln2/2 ≈ 0.347: Taylor to r¹³ (tail < 4e-17 relative).
 fn exp_core(r: f64) -> f64 {
     expm1_core(r) + 1.0
@@ -269,24 +330,28 @@ fn expm1_core(r: f64) -> f64 {
     ];
     let mut p = C[11];
     for c in C[..11].iter().rev() {
-        p = p.mul_add(r, *c);
+        p = horner_step(p, r, *c);
     }
-    r.mul_add(r * p, r) // r + r²·(poly) keeps the leading term exact
+    r.fused_mul_add(r * p, r) // r + r²·(poly) keeps the leading term exact
 }
 
 /// sin on |r| ≤ π/4: r − r³·P(r²), Taylor through r¹⁷ — the r¹⁹/19! tail is
 /// ≈ 8e-20 at π/4 (≈ 0.001 ULP). A shorter r¹³ core measured 166 ULP at the
 /// interval edge (0.785¹⁵/15! ≈ 2e-14); the core-only regression test below
 /// keeps that mistake dead.
+#[inline(always)]
 fn sin_core(r: f64) -> f64 {
     let z = r * r;
-    let p = z.mul_add(
-        z.mul_add(
-            z.mul_add(
-                z.mul_add(
-                    z.mul_add(
-                        z.mul_add(
-                            z.mul_add(-1.0 / 355_687_428_096_000.0, 1.0 / 1_307_674_368_000.0),
+    let p = z.fused_mul_add(
+        z.fused_mul_add(
+            z.fused_mul_add(
+                z.fused_mul_add(
+                    z.fused_mul_add(
+                        z.fused_mul_add(
+                            z.fused_mul_add(
+                                -1.0 / 355_687_428_096_000.0,
+                                1.0 / 1_307_674_368_000.0,
+                            ),
                             -1.0 / 6_227_020_800.0,
                         ),
                         1.0 / 39_916_800.0,
@@ -299,18 +364,19 @@ fn sin_core(r: f64) -> f64 {
         ),
         1.0 / 6.0,
     );
-    (-(z * r)).mul_add(p, r) // r − r³·P(z), leading term exact
+    (-(z * r)).fused_mul_add(p, r) // r − r³·P(z), leading term exact
 }
 
 /// cos on |r| ≤ π/4: 1 − z/2 + z²·(1/24 + z·Q(z)), Taylor through r¹⁶ —
 /// the r¹⁸/18! tail is ≈ 1.2e-18 at π/4 (≈ 0.01 ULP).
+#[inline(always)]
 fn cos_core(r: f64) -> f64 {
     let z = r * r;
-    let q = z.mul_add(
-        z.mul_add(
-            z.mul_add(
-                z.mul_add(
-                    z.mul_add(1.0 / 20_922_789_888_000.0, -1.0 / 87_178_291_200.0),
+    let q = z.fused_mul_add(
+        z.fused_mul_add(
+            z.fused_mul_add(
+                z.fused_mul_add(
+                    z.fused_mul_add(1.0 / 20_922_789_888_000.0, -1.0 / 87_178_291_200.0),
                     1.0 / 479_001_600.0,
                 ),
                 -1.0 / 3_628_800.0,
@@ -320,14 +386,19 @@ fn cos_core(r: f64) -> f64 {
         -1.0 / 720.0,
     );
     // 1 − z/2 + z²/24 + z³·q, with the z²/24 term folded into the Horner tail:
-    let tail = z.mul_add(q, 1.0 / 24.0);
-    (z * z).mul_add(tail, 1.0 - 0.5 * z)
+    let tail = z.fused_mul_add(q, 1.0 / 24.0);
+    (z * z).fused_mul_add(tail, 1.0 - 0.5 * z)
 }
 
 /// Cody–Waite three-part π/2 reduction: returns (r, quadrant mod 4).
 /// Accurate while |x|·ulp(π/2 error) stays below the core's tolerance —
 /// the documented |x| ≤ 2²⁰ domain.
+#[inline(always)]
 fn reduce_pio2(x: f64) -> (f64, u8) {
+    if x.abs() < std::f64::consts::FRAC_PI_4 {
+        // The rounded quadrant index is zero. Keep the old sum's +0.0 at zero.
+        return (x + 0.0, 0);
+    }
     // fdlibm's classic 33-bit split of π/2 as EXACT bit patterns (trailing
     // zeros make j·PIO2_* exact for |j| ≤ 2²⁰); summed they carry ~99 bits,
     // so the residual reduction error stays ≈ 2⁻⁷⁹ — far below core needs.
@@ -341,9 +412,12 @@ fn reduce_pio2(x: f64) -> (f64, u8) {
     const PIO2_LO2: f64 = 8.478_427_660_368_9e-32;
     const TWO_OVER_PI: f64 = std::f64::consts::FRAC_2_PI;
     let j = (x * TWO_OVER_PI).round();
-    let r = (-j).mul_add(
+    let r = (-j).fused_mul_add(
         PIO2_LO2,
-        (-j).mul_add(PIO2_LO, (-j).mul_add(PIO2_MID, (-j).mul_add(PIO2_HI, x))),
+        (-j).fused_mul_add(
+            PIO2_LO,
+            (-j).fused_mul_add(PIO2_MID, (-j).fused_mul_add(PIO2_HI, x)),
+        ),
     );
     let q = ((j as i64) & 3) as u8;
     (r, q)
@@ -841,4 +915,45 @@ pub fn powi(x: f64, n: i32) -> f64 {
         return unsigned(1.0 / x, b);
     }
     reciprocal
+}
+
+#[cfg(test)]
+mod horner_tests {
+    use super::horner_step_emulated;
+
+    #[test]
+    fn double_rounding_at_both_midpoints_of_one_needs_product_bits() {
+        let a = 1.0 + f64::EPSILON;
+        for half in [0.5 * f64::EPSILON, -0.25 * f64::EPSILON] {
+            let b = (1.0 - 0.5 * f64::EPSILON) * half;
+            assert_eq!(a * b + 1.0, 1.0);
+            assert_ne!(a.mul_add(b, 1.0), 1.0);
+            assert_eq!(horner_step_emulated(a, b, 1.0), a.mul_add(b, 1.0));
+        }
+    }
+
+    #[test]
+    fn horner_matches_fma_for_ties_neighbors_and_guard_boundaries() {
+        let mut seed = 0x5e1e_c712_u64;
+        for c in [1e-12, 1.0 / 479_001_600.0, 1.0 / 19.0, 0.5, 1.0] {
+            for a in [0.0, -0.0, f64::from_bits(1), c * 0.25, -c * 0.25, -c] {
+                for b in [1.0_f64.next_down(), 1.0, 1.0_f64.next_up()] {
+                    assert_eq!(
+                        horner_step_emulated(a, b, c).to_bits(),
+                        a.mul_add(b, c).to_bits()
+                    );
+                }
+            }
+            for i in 0..100_000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let a = (seed as i64 as f64) * (c / (1_u64 << 63) as f64);
+                let b = 2.0_f64.powi(-(i % 65));
+                let b = b * (1.0 + (seed >> 11) as f64 / (1_u64 << 53) as f64);
+                assert_eq!(
+                    horner_step_emulated(a, b, c).to_bits(),
+                    a.mul_add(b, c).to_bits()
+                );
+            }
+        }
+    }
 }

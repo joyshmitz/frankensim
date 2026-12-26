@@ -56,20 +56,25 @@ pub mod wall_exchange;
 pub use crate::dynamics::{
     Boundaries, Boundary, CaloricDomain, Mesh1d, Primitive, Reconstruction, StepControl,
 };
-pub use eos::MixtureGas;
-pub use evolve::{IsothermalMixtureGravity, MixtureEuler1d, MixtureGravityStep, StepReport, Totals};
-pub use flux::{EntropyFaceReport, FaceFlux};
 /// Actual source entropy and boundary supply of prescribed exterior gas states.
-pub use dissipation::entropy::ExteriorMixtureEntropyReport;
+pub use dissipation::entropy::{
+    ClosedStorageEntropy, ExteriorMixtureEntropyReport, StorageExteriorFace, StorageExteriorTrial,
+    StorageOutletTransfer, StorageOutletTrial,
+};
 /// Original ideal-mixture state entropy controls shared by flow and molecular transport.
 pub use dissipation::{
     MolecularEntropyControl as MixtureEntropyControl,
     MolecularEntropyReport as MixtureEntropyReport,
 };
+pub use eos::MixtureGas;
+pub use evolve::{
+    IsothermalMixtureGravity, MixtureEuler1d, MixtureGravityStep, StepReport, Totals,
+};
+pub use flux::{EntropyFaceReport, FaceFlux, PreparedEntropyFluxState, Quasi1dEntropyFaceReport};
 pub use normal::{NormalCell, NormalPrimitive, SpatialCell, SpatialPrimitive};
 pub use piston::{
-    SharedPistonGasReport, SharedPistonHeatReport, SharedPistonThermal,
-    SharedPistonThermalError, SharedPistonThermalStepReport,
+    SharedPistonGasReport, SharedPistonHeatReport, SharedPistonThermal, SharedPistonThermalError,
+    SharedPistonThermalStepReport,
 };
 
 use fs_thermochem::{ThermochemErrorV1, kinetics::KineticsErrorV1};
@@ -152,8 +157,21 @@ pub enum Error {
     EntropyDomain(&'static str),
     /// Actual inventory-corrected state entropy fell beyond its absolute allowance.
     EntropyDecrease { change_j_k: f64, tolerance_j_k: f64 },
+    /// A local oriented entropy balance violated its relative allowance.
+    LocalEntropyDecrease {
+        /// Zero-based element or control-volume index.
+        element: usize,
+        /// Physical entropy produced after accounting for transport [J/K].
+        produced_j_k: f64,
+        /// Local thermodynamic and transport scale [J/K].
+        scale_j_k: f64,
+    },
     /// A conservative step violated one species' individual inventory allowance.
-    SpeciesInventoryDrift { species: usize, residual_kg: f64, tolerance_kg: f64 },
+    SpeciesInventoryDrift {
+        species: usize,
+        residual_kg: f64,
+        tolerance_kg: f64,
+    },
     /// All atomic time-step retries failed.
     StepRetries { attempts: usize, last: Box<Error> },
     /// Bounded workspace reservation failed.

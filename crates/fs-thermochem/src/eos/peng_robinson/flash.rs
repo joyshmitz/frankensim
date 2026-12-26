@@ -63,6 +63,7 @@ impl From<PengRobinsonErrorV1> for PengRobinsonFlashErrorV1 {
 pub struct PengRobinsonFlashV1 {
     temperature: Temperature,
     pressure: Pressure,
+    liquid_fraction_mol: f64,
     vapor_fraction_mol: f64,
     liquid_mole_fractions: Vec<f64>,
     vapor_mole_fractions: Vec<f64>,
@@ -85,6 +86,12 @@ impl PengRobinsonFlashV1 {
     #[must_use]
     pub const fn vapor_fraction_mol(&self) -> f64 {
         self.vapor_fraction_mol
+    }
+    /// Liquid amount retained by the material-balance solve. Near the dew
+    /// boundary this preserves digits lost by subtracting vapor amount from 1.
+    #[must_use]
+    pub const fn liquid_fraction_mol(&self) -> f64 {
+        self.liquid_fraction_mol
     }
     #[must_use]
     pub fn liquid_mole_fractions(&self) -> &[f64] {
@@ -231,6 +238,16 @@ impl PengRobinsonMixtureV1 {
         let mut x = vec![0.0; z.len()];
         let mut y = vec![0.0; z.len()];
         let mut target = vec![0.0; z.len()];
+        let mut step = vec![0.0; z.len()];
+        let mut prev_step = vec![0.0; z.len()];
+        let mut has_prev_step = false;
+        let mut since_accel = 0usize;
+        let mut rollback: Option<(f64, f64, Vec<f64>)> = None;
+        let feed_potential: Vec<_> = z
+            .iter()
+            .zip(feed.log_fugacity_coefficients())
+            .map(|(&zi, &lp)| if zi > 0.0 { det::ln(zi) + lp } else { 0.0 })
+            .collect();
         let mut last_residual = f64::INFINITY;
         for iteration in 0..options.maximum_iterations {
             if cancelled() {
@@ -248,15 +265,17 @@ impl PengRobinsonMixtureV1 {
             // Endpoint iterates describe an incipient phase, not a published
             // two-phase equilibrium. This permits the real EOS to correct a
             // Wilson estimate outside its approximate bubble/dew bracket.
-            let beta = match rachford_rice(z, &k, options.rachford_rice_iterations) {
-                Ok(beta) => beta,
+            let fractions = match rachford_rice(z, &k, options.rachford_rice_iterations) {
+                Ok(fractions) => fractions,
                 Err(PengRobinsonFlashErrorV1::NoTwoPhaseBracket { f_liquid, .. }) => {
-                    if f_liquid <= 0.0 { 0.0 } else { 1.0 }
+                    PhaseFractions::from_vapor(if f_liquid <= 0.0 { 0.0 } else { 1.0 })
                 }
                 Err(error) => return Err(error),
             };
+            let alpha = fractions.liquid;
+            let beta = fractions.vapor;
             for i in 0..z.len() {
-                let denominator = 1.0 + beta * (k[i] - 1.0);
+                let denominator = alpha + beta * k[i];
                 if !denominator.is_finite() || denominator <= 0.0 {
                     return Err(PengRobinsonFlashErrorV1::Unrepresentable(
                         "phase denominator",
@@ -302,6 +321,35 @@ impl PengRobinsonMixtureV1 {
                 residual = residual.max((value - log_k[i]).abs());
                 target[i] = value;
             }
+            let mut current_gibbs = 0.0_f64;
+            if beta > 0.0 && beta < 1.0 {
+                for i in 0..z.len() {
+                    if z[i] > 0.0 {
+                        if x[i] > 0.0 && y[i] > 0.0 {
+                            current_gibbs +=
+                                alpha * x[i] * (det::ln(x[i]) + lp[i] - feed_potential[i])
+                                    + beta * y[i] * (det::ln(y[i]) + vp[i] - feed_potential[i]);
+                        } else {
+                            current_gibbs = f64::NAN;
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((prev_gibbs, prev_res, fallback)) = rollback.take() {
+                let collapsed = beta <= 0.0 || beta >= 1.0;
+                let bad_gibbs = !current_gibbs.is_finite()
+                    || current_gibbs > prev_gibbs + 1.0e-12 * (1.0 + prev_gibbs.abs());
+                let bad_step = (collapsed && prev_gibbs < -1.0e-12)
+                    || bad_gibbs
+                    || (residual > prev_res && current_gibbs >= prev_gibbs - 1.0e-12);
+                if bad_step {
+                    log_k = fallback;
+                    has_prev_step = false;
+                    since_accel = 0;
+                    continue;
+                }
+            }
             last_residual = residual;
             if residual <= options.log_k_tolerance {
                 if beta <= 0.0 || beta >= 1.0 {
@@ -324,7 +372,7 @@ impl PengRobinsonMixtureV1 {
                 let mut material = 0.0_f64;
                 let mut gibbs_change = 0.0;
                 for i in 0..z.len() {
-                    material = material.max(((1.0 - beta) * x[i] + beta * y[i] - z[i]).abs());
+                    material = material.max((alpha * x[i] + beta * y[i] - z[i]).abs());
                     if z[i] > 0.0 {
                         if x[i] <= 0.0 || y[i] <= 0.0 {
                             return Err(PengRobinsonFlashErrorV1::Unrepresentable(
@@ -332,7 +380,7 @@ impl PengRobinsonMixtureV1 {
                             ));
                         }
                         let reference = det::ln(z[i]) + feed.log_fugacity_coefficients()[i];
-                        gibbs_change += (1.0 - beta) * x[i] * (det::ln(x[i]) + lp[i] - reference)
+                        gibbs_change += alpha * x[i] * (det::ln(x[i]) + lp[i] - reference)
                             + beta * y[i] * (det::ln(y[i]) + vp[i] - reference);
                     }
                 }
@@ -357,6 +405,7 @@ impl PengRobinsonMixtureV1 {
                 return Ok(PengRobinsonFlashV1 {
                     temperature,
                     pressure,
+                    liquid_fraction_mol: alpha,
                     vapor_fraction_mol: beta,
                     liquid_mole_fractions: x,
                     vapor_mole_fractions: y,
@@ -368,8 +417,87 @@ impl PengRobinsonMixtureV1 {
                     gibbs_change_over_rt: gibbs_change,
                 });
             }
+            let mut max_step = 0.0_f64;
             for i in 0..log_k.len() {
-                log_k[i] = 0.5 * (log_k[i] + target[i]);
+                if z[i] > 0.0 {
+                    step[i] = 0.5 * (target[i] - log_k[i]);
+                    max_step = max_step.max(step[i].abs());
+                } else {
+                    step[i] = 0.0;
+                }
+            }
+            // Safeguarded 1-parameter GDEM (Michelsen 1982, Part II) on
+            // interior two-phase iterates after three consecutive damped
+            // steps once slow collinear contraction is observed.
+            let mut accelerated = false;
+            if beta > 0.0
+                && beta < 1.0
+                && current_gibbs.is_finite()
+                && has_prev_step
+                && since_accel >= 3
+                && max_step > 0.0
+            {
+                let mut denom = 0.0;
+                let mut dot = 0.0;
+                let mut step2 = 0.0;
+                for i in 0..z.len() {
+                    if z[i] > 0.0 {
+                        denom += prev_step[i] * prev_step[i];
+                        dot += step[i] * prev_step[i];
+                        step2 += step[i] * step[i];
+                    }
+                }
+                if denom > 0.0 && step2 > 0.0 {
+                    let mu = dot / denom;
+                    let mut diff2 = 0.0;
+                    for i in 0..z.len() {
+                        if z[i] > 0.0 {
+                            let d = step[i] - mu * prev_step[i];
+                            diff2 += d * d;
+                        }
+                    }
+                    if mu > 0.5 && mu < 1.0 - 1.0e-12 && diff2 <= 0.01 * step2 {
+                        let factor = (1.0 / (1.0 - mu)).min(5.0 / max_step);
+                        if factor > 1.0 && factor.is_finite() {
+                            let mut candidate = log_k.clone();
+                            let mut safe = true;
+                            for i in 0..z.len() {
+                                if z[i] > 0.0 {
+                                    candidate[i] += factor * step[i];
+                                    if !candidate[i].is_finite() || candidate[i].abs() > 650.0 {
+                                        safe = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if safe {
+                                let mut fallback = log_k.clone();
+                                for i in 0..z.len() {
+                                    if z[i] > 0.0 {
+                                        fallback[i] += step[i];
+                                    }
+                                }
+                                log_k = candidate;
+                                rollback = Some((current_gibbs, residual, fallback));
+                                has_prev_step = false;
+                                since_accel = 0;
+                                accelerated = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !accelerated {
+                for i in 0..log_k.len() {
+                    if z[i] > 0.0 {
+                        log_k[i] += step[i];
+                    } else {
+                        log_k[i] = 0.5 * (log_k[i] + target[i]);
+                    }
+                    prev_step[i] = step[i];
+                }
+                has_prev_step = true;
+                since_accel += 1;
             }
         }
         Err(PengRobinsonFlashErrorV1::FugacityIterationStalled {
@@ -442,26 +570,71 @@ fn normalize(values: &mut [f64]) -> Result<(), PengRobinsonFlashErrorV1> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PhaseFractions {
+    liquid: f64,
+    vapor: f64,
+}
+impl PhaseFractions {
+    fn from_vapor(vapor: f64) -> Self {
+        Self {
+            liquid: 1.0 - vapor,
+            vapor,
+        }
+    }
+
+    fn from_minor(minor: f64, vapor_is_minor: bool) -> Self {
+        if vapor_is_minor {
+            Self::from_vapor(minor)
+        } else {
+            Self {
+                liquid: minor,
+                vapor: 1.0 - minor,
+            }
+        }
+    }
+}
+
 fn rr_value(z: &[f64], k: &[f64], beta: f64) -> Result<f64, PengRobinsonFlashErrorV1> {
+    rr_residual_and_slope(z, k, PhaseFractions::from_vapor(beta)).map(|(value, _)| value)
+}
+
+// The denominator is a sum of positive phase contributions. The algebraic
+// form 1+beta*(K-1) erases a finite small K at the vapor endpoint and also
+// loses the independently resolved liquid amount near that endpoint.
+fn rr_residual_and_slope(
+    z: &[f64],
+    k: &[f64],
+    fractions: PhaseFractions,
+) -> Result<(f64, f64), PengRobinsonFlashErrorV1> {
     let mut value = 0.0;
+    let mut slope = 0.0;
     for i in 0..z.len() {
-        let denominator = 1.0 + beta * (k[i] - 1.0);
+        let denominator = fractions.liquid + fractions.vapor * k[i];
         if !denominator.is_finite() || denominator <= 0.0 {
             return Err(PengRobinsonFlashErrorV1::Unrepresentable(
                 "Rachford-Rice denominator",
             ));
         }
-        value += z[i] * (k[i] - 1.0) / denominator;
+        let term = z[i] * (k[i] - 1.0) / denominator;
+        value += term;
+        slope -= term * ((k[i] - 1.0) / denominator);
     }
     if !value.is_finite() {
         return Err(PengRobinsonFlashErrorV1::Unrepresentable(
             "Rachford-Rice residual",
         ));
     }
-    Ok(value)
+    // A non-finite Newton slope disables acceleration; it does not alter the
+    // original finite residual, bracket or final acceptance tolerance.
+    Ok((value, slope))
 }
 
-fn rachford_rice(z: &[f64], k: &[f64], iterations: usize) -> Result<f64, PengRobinsonFlashErrorV1> {
+fn rachford_rice(
+    z: &[f64],
+    k: &[f64],
+    iterations: usize,
+) -> Result<PhaseFractions, PengRobinsonFlashErrorV1> {
     let f0 = rr_value(z, k, 0.0)?;
     let f1 = rr_value(z, k, 1.0)?;
     if f0 <= 0.0 || f1 >= 0.0 {
@@ -470,26 +643,55 @@ fn rachford_rice(z: &[f64], k: &[f64], iterations: usize) -> Result<f64, PengRob
             f_vapor: f1,
         });
     }
+    let half = rr_residual_and_slope(z, k, PhaseFractions::from_vapor(0.5))?;
+    let vapor_is_minor = half.0 <= 0.0;
     let mut lo = 0.0;
-    let mut hi = 1.0;
-    for _ in 0..iterations {
-        let mid = 0.5 * (lo + hi);
-        if rr_value(z, k, mid)? > 0.0 {
-            lo = mid;
+    let mut hi = 0.5;
+    let mut minor = 0.5;
+    let tolerance = 64.0 * f64::EPSILON * z.len() as f64;
+    for iteration in 0..iterations {
+        let fractions = PhaseFractions::from_minor(minor, vapor_is_minor);
+        let (residual, vapor_slope) = if iteration == 0 {
+            half
         } else {
-            hi = mid;
+            rr_residual_and_slope(z, k, fractions)?
+        };
+        let slope = if vapor_is_minor {
+            vapor_slope
+        } else {
+            -vapor_slope
+        };
+        let correction = residual / slope;
+        // Near an azeotrope K values can all approach 1, making the residual
+        // flat. A small residual alone then says little about phase amount.
+        let amount_tolerance = 64.0 * f64::EPSILON * minor;
+        let amount_resolved =
+            (slope.is_finite() && correction.is_finite() && correction.abs() <= amount_tolerance)
+                || hi - lo <= amount_tolerance;
+        if residual.abs() <= tolerance
+            && amount_resolved
+            && fractions.liquid > 0.0
+            && fractions.liquid < 1.0
+            && fractions.vapor > 0.0
+            && fractions.vapor < 1.0
+        {
+            return Ok(fractions);
         }
+        // Solve for the smaller phase amount directly. Both fractions remain
+        // available for composition recovery and the conservative balances.
+        if (residual > 0.0) == vapor_is_minor {
+            lo = minor;
+        } else {
+            hi = minor;
+        }
+        let newton = minor - correction;
+        minor = if newton.is_finite() && newton > lo && newton < hi {
+            newton
+        } else {
+            lo + 0.5 * (hi - lo)
+        };
     }
-    let beta = 0.5 * (lo + hi);
-    let residual = rr_value(z, k, beta)?;
-    if !beta.is_finite()
-        || beta <= 0.0
-        || beta >= 1.0
-        || residual.abs() > 64.0 * f64::EPSILON * z.len() as f64
-    {
-        return Err(PengRobinsonFlashErrorV1::RachfordRiceUnresolved);
-    }
-    Ok(beta)
+    Err(PengRobinsonFlashErrorV1::RachfordRiceUnresolved)
 }
 
 #[cfg(test)]
@@ -512,6 +714,117 @@ mod tests {
             critical_pressure: Pressure::new(4.8722e6),
             acentric_factor: 0.0995,
             molar_mass: MolarMass::new(0.030_069_04),
+        }
+    }
+
+    #[test]
+    fn rachford_rice_retains_finite_tiny_distribution_coefficients() {
+        // Binary equilibrium independently gives x=(1/2,1/2), y=(1,0)
+        // as K_heavy tends to zero, hence beta=1/4 for this feed.
+        let fractions = rachford_rice(&[0.625, 0.375], &[2.0, 1.0e-20], 80).unwrap();
+        assert!((fractions.vapor - 0.25).abs() < 2.0e-15);
+    }
+
+    #[test]
+    fn rachford_rice_resolves_phase_amount_when_distribution_coefficients_approach_one() {
+        let contrast = 1.0 / 16_777_216.0;
+        // Exactly representable binary data give x=(1/2,1/2) and beta=1/4.
+        // The residual at beta=1/2 is already below the residual tolerance;
+        // accepting it would double the physical vapor amount.
+        let fractions = rachford_rice(
+            &[0.5 + contrast / 8.0, 0.5 - contrast / 8.0],
+            &[1.0 + contrast, 1.0 - contrast],
+            80,
+        )
+        .unwrap();
+        assert!((fractions.vapor - 0.25).abs() < 2.0e-15);
+    }
+
+    #[test]
+    fn rachford_rice_resolves_near_dew_phase_amount_without_residual_floor() {
+        // Solve x_light+x_heavy = K_light*x_light+K_heavy*x_heavy = 1,
+        // then use the heavy component's independent lever rule. This avoids
+        // cancelling the nearly unit vapor fraction in the oracle.
+        for (trace, k_heavy) in [(1.0e-8, 1.0e-12), (1.0e-12, 1.0e-20), (1.0e-16, 1.0e-20)] {
+            let z = [1.0 - trace, trace];
+            let k = [2.0, k_heavy];
+            let x_heavy = (k[0] - 1.0) / (k[0] - k[1]);
+            let y_heavy = k[1] * x_heavy;
+            let liquid = (z[1] - y_heavy) / (x_heavy - y_heavy);
+            let fractions = rachford_rice(&z, &k, 80).unwrap();
+            assert!((fractions.vapor - (1.0 - liquid)).abs() <= f64::EPSILON);
+            assert!((fractions.liquid / liquid - 1.0).abs() < 2.0e-13);
+            let recovered_x = z[1] / (fractions.liquid + fractions.vapor * k[1]);
+            assert!((recovered_x / x_heavy - 1.0).abs() < 2.0e-13);
+
+            // Reversing the two phase roles gives the near-bubble problem.
+            let reversed = rachford_rice(&z, &[k[0].recip(), k[1].recip()], 80).unwrap();
+            assert!((reversed.vapor / liquid - 1.0).abs() < 2.0e-13);
+            assert!(matches!(
+                rachford_rice(&z, &k, 1),
+                Err(PengRobinsonFlashErrorV1::RachfordRiceUnresolved)
+            ));
+        }
+    }
+
+    #[test]
+    fn high_volatility_contrast_flash_closes_original_fugacities() {
+        // Manufactured original PR components, not an empirical fluid claim.
+        // The heavy component has a finite Wilson K below machine epsilon.
+        let light = PengRobinsonComponentV1 {
+            critical_temperature: Temperature::new(120.0),
+            critical_pressure: Pressure::new(4.0e6),
+            acentric_factor: 0.0,
+            molar_mass: MolarMass::new(0.02),
+        };
+        let heavy = PengRobinsonComponentV1 {
+            critical_temperature: Temperature::new(1200.0),
+            critical_pressure: Pressure::new(5.0e6),
+            acentric_factor: 0.6,
+            molar_mass: MolarMass::new(0.2),
+        };
+        let model = PengRobinsonMixtureV1::new(vec![light, heavy], vec![0.5, 0.5], vec![]).unwrap();
+        let t = Temperature::new(200.0);
+        let p = Pressure::new(1.0e6);
+        let seed = wilson_log_k(&model, t, p).unwrap();
+        assert!(det::exp(seed[1]) > 0.0 && det::exp(seed[1]) < f64::EPSILON);
+        let flash = model.two_phase_flash_pt(t, p, Default::default()).unwrap();
+        let beta = flash.vapor_fraction_mol();
+        let alpha = flash.liquid_fraction_mol();
+        assert!(beta > 0.0 && beta < 1.0);
+        for i in 0..2 {
+            let x = flash.liquid_mole_fractions()[i];
+            let y = flash.vapor_mole_fractions()[i];
+            assert!(x > 0.0 && y > 0.0);
+            assert!((alpha * x + beta * y - 0.5).abs() < 1.0e-12);
+            let left = det::ln(x) + flash.liquid().log_fugacity_coefficients()[i];
+            let right = det::ln(y) + flash.vapor().log_fugacity_coefficients()[i];
+            assert!((left - right).abs() < 2.0e-10);
+        }
+        assert!(flash.gibbs_change_over_rt() < 0.0);
+
+        // At the same T,p, the binary tie line is independent of feed amount.
+        // Approach its dew boundary using an independently authored lever rule.
+        let expected_liquid = 1.0e-8;
+        let feed = (0..2)
+            .map(|i| {
+                let x = flash.liquid_mole_fractions()[i];
+                let y = flash.vapor_mole_fractions()[i];
+                (x - y).mul_add(expected_liquid, y)
+            })
+            .collect();
+        let near_dew = PengRobinsonMixtureV1::new(model.components().to_vec(), feed, vec![])
+            .unwrap()
+            .two_phase_flash_pt(t, p, Default::default())
+            .unwrap();
+        assert!((near_dew.liquid_fraction_mol() / expected_liquid - 1.0).abs() < 2.0e-8);
+        assert!(near_dew.material_balance_residual() < 1.0e-12);
+        for i in 0..2 {
+            let left = det::ln(near_dew.liquid_mole_fractions()[i])
+                + near_dew.liquid().log_fugacity_coefficients()[i];
+            let right = det::ln(near_dew.vapor_mole_fractions()[i])
+                + near_dew.vapor().log_fugacity_coefficients()[i];
+            assert!((left - right).abs() < 2.0e-10);
         }
     }
 
@@ -701,5 +1014,28 @@ mod tests {
             ),
             Err(PengRobinsonFlashErrorV1::StabilityIterationStalled { iterations: 1, .. })
         ));
+    }
+
+    #[test]
+    fn g1_stability_converges_near_critical_envelope_within_default_budget() {
+        use super::super::stability::PengRobinsonStabilityOptionsV1;
+        let model =
+            PengRobinsonMixtureV1::new(vec![ethane(), methane()], vec![0.5, 0.5], vec![]).unwrap();
+        let options = PengRobinsonStabilityOptionsV1 {
+            stationarity_tolerance: 1e-12,
+            tangent_plane_tolerance: 1e-12,
+            ..Default::default()
+        };
+        for (t_k, p_pa) in [
+            (250.0, 5_335_710.0),
+            (260.0, 5_335_710.0),
+            (247.0, 4_800_000.0),
+        ] {
+            let stability = model
+                .stability_pt(Temperature::new(t_k), Pressure::new(p_pa), options)
+                .unwrap();
+            assert!(stability.vapor_seed().stationarity_residual() <= 1e-12);
+            assert!(stability.liquid_seed().stationarity_residual() <= 1e-12);
+        }
     }
 }

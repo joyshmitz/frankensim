@@ -9,6 +9,9 @@ manufactured DG card whose shortening is worked by hand. These tests exercise th
 """
 import importlib.util
 import math
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -28,18 +31,18 @@ def live_card(open_flags):
     return f"frankensim-reed-performance-v1\nreed 1 2 3\n{rows}\ncompile_limits 1 2\n"
 
 
-def dg_card(segment_lengths, faces, gas, elements=None, xs=None, closed=(3,)):
+def dg_card(segment_lengths, faces, gas, elements=None, xs=None, closed=(3,), ports=(2, 4), uniform=False):
     """A DG card: cylinders of the given lengths, two chimneys on the faces (z from the reed), gas stations at z."""
     total = sum(segment_lengths)
     k = elements if elements is not None else len(segment_lengths) + len([z for z in gas if 1e-9 < z < total - 1e-9])
     lines = ["frankensim-material-modal-dg-valve-v1", "audio 96000 96000 100 20",
-             f"dg_bore {len(segment_lengths)} baffled {k} 1 4 50 2000 0.01 1e-11 1000 2 min_poles"]
+             f"dg_bore {len(segment_lengths)} baffled {k} 1 4 50 2000 0.01 1e-11 1000 2 min_poles gas_field {len(gas)} mole 1 N2"]
     lines += [f"dg_segment cylinder {A!r} {length!r}" for length in segment_lengths]
-    lines += [f"gas_station {z!r} 300.0 1.0 0.1" for z in gas]
+    lines += [f"gas_station {z!r} {300.0 if uniform else 300.0 + z!r} 1.0" for z in gas]
     lines.append(f"dg_side_openings {len(faces)}")
     for n, face in enumerate(faces):
         x = xs[n] if xs else total - face
-        lines.append(f"dg_side_chimney {n + 2} {n + 3} {x!r} 0 {B!r} {T!r} 1 1")
+        lines.append(f"dg_side_chimney {n + 2} {ports[n]} {x!r} 0 {B!r} {T!r} 1 1")
         lines.append("dg_chimney_gas pack x")
     lines.append(f"dg_terminal_channels {len(closed)} 0")
     lines += [f"dg_terminal_closed {p}" for p in closed]
@@ -92,11 +95,97 @@ class PrintedSeriesLengths(unittest.TestCase):
                 a, b = o.split(" "), n.split(" ")
                 self.assertEqual([a[i] for i in (0, 1, 2, 4, 5, 6, 7, 8)], [b[i] for i in (0, 1, 2, 4, 5, 6, 7, 8)])
 
+    def test_shortening_remaps_junctions_at_three_refinements(self):
+        # Four equal binary lengths, only the first and third shortened. First
+        # and second spans win the original tie; second and fourth win afterwards.
+        for elements, original, expected in [(6, (2, 5), [1, 4]),
+                                              (10, (3, 8), [2, 7]),
+                                              (14, (4, 11), [3, 10])]:
+            card = dg_card([0.0625] * 4, [0.0625, 0.1875], [0.0, 0.25],
+                           elements=elements, ports=original)
+            lowered, *_ = lower.lower(live_card([True, False]), card)
+            chimneys = [line.split() for line in lowered.splitlines() if line.startswith("dg_side_chimney ")]
+            self.assertEqual([int(row[2]) for row in chimneys], expected)
+            self.assertAlmostEqual(float(chimneys[0][3]), 0.1875 + TA_CLOSED, delta=1e-12)
+            self.assertAlmostEqual(float(chimneys[1][3]), 0.0625, delta=1e-12)
+
+    def test_uniform_gas_uses_native_geometry_only_mesh(self):
+        # With a uniform primitive field, even an interior gas station does
+        # not split the native DG mesh. Changing that station's temperature
+        # activates the split, changing which element is at the hole.
+        for uniform, original in [(True, (1, 3)), (False, (2, 4))]:
+            card = dg_card([0.10, 0.05, 0.05, 0.11], [0.10, 0.20], [0.0, 0.075, 0.31],
+                           elements=5, ports=original, uniform=uniform)
+            lowered, *_ = lower.lower(live_card([True, False]), card)
+            self.assertEqual([int(row.split()[2]) for row in lowered.splitlines()
+                              if row.startswith("dg_side_chimney ")], list(original))
+
+    def test_cli_emits_multiple_meshes_from_one_unshortened_card(self):
+        # Adapt the shipped complete DG card to the segmented bore convention
+        # of the printed-hole lowering. The valve, schedule, observer, gas and
+        # independent chimney mesh stay exactly as in the native example.
+        root = Path(__file__).resolve().parents[3]
+        example = root / "crates/fs-couple/examples/material_modal_valve/paired-dg-chimney.performance"
+        template = example.read_text().replace(
+            "dg_tube 0.05 0.001 baffled 2 2 8 50 2000 0.01 1e-11 256",
+            "dg_bore 2 baffled 2 2 8 50 2000 0.01 1e-11 1024 4\ndg_segment cylinder 0.001 0.025\ndg_segment cylinder 0.001 0.025",
+        ).replace("dg_side_chimney 7 1 0.004 ", "dg_side_chimney 2 1 0.025 ")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            dg, live = work / "source.performance", work / "live.performance"
+            dg.write_text(template)
+            live.write_text("frankensim-reed-performance-v1\nhole 0.0006 0.012 0.001 1\n")
+            cmd = [sys.executable, "-I", lower.__file__, str(live), str(dg)]
+            for count in (2, 4, 8):
+                out = work / f"{count}.performance"
+                subprocess.run([*cmd, str(out), "--elements", str(count)], check=True, capture_output=True)
+                lines = out.read_text().splitlines()
+                self.assertIn(f"dg_bore 2 baffled {count} 2 8 50 2000 0.01 1e-11 1024 4", lines)
+                chimney = next(line.split() for line in lines if line.startswith("dg_side_chimney "))
+                self.assertEqual(int(chimney[2]), count // 2)
+                self.assertAlmostEqual(float(chimney[3]), 0.025)
+                self.assertEqual(chimney[4:], ["0", "0.0006", "0.012", "1", "2"])
+                self.assertEqual(out.read_text().split("valve ", 1)[1], template.split("valve ", 1)[1])
+            self.assertEqual(dg.read_text(), template)
+            for count in (1, 0, 513):
+                out = work / "refused.performance"
+                result = subprocess.run([*cmd, str(out), "--elements", str(count)], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(out.exists())
+
+    def test_native_whitespace_preserves_field_and_face_positions(self):
+        card = dg_card(SEGMENTS, [0.10, 0.20], GAS)
+        # Rust's native reader permits repeated/leading ASCII spaces and tabs
+        # on all of these rows, including the closed-port declaration.
+        def irregular(text):
+            first, *rest = text.splitlines()
+            return first + "\n" + "\n".join("\t  " + "  \t ".join(line.split()) + "   " for line in rest) + "\n"
+
+        live = live_card([True, False])
+        canonical, *_ = lower.lower(live, card, target_elements=11)
+        spaced, *_ = lower.lower(irregular(live), irregular(card), target_elements=11)
+        self.assertEqual([line.split() for line in spaced.splitlines()],
+                         [line.split() for line in canonical.splitlines()])
+        with self.assertRaisesRegex(SystemExit, "flush openings"):
+            lower.lower(live, card + " \tdg_side_opening\t8  1\t0.02 0 0.001\n")
+
+    def test_upstream_and_chimney_wall_coordinates_belong_to_independent_meshes(self):
+        live = live_card([True, False])
+        main = dg_card(SEGMENTS, [0.10, 0.20], GAS)
+        walls = "dg_wall assembly 2\ndg_wall_main rigid\ndg_wall_chimney 2 regions 1\n"
+        tract = "\t upstream_tract \n" + "\n".join(main.splitlines()[2:]) + "\ndg_wall regions 2\n"
+        lowered, *_ = lower.lower(live, main + walls + tract, target_elements=8)
+        self.assertTrue(lowered.endswith(walls + tract))
+        for regional in ("dg_wall regions 1", "dg_wall assembly 1\ndg_wall_main regions 1"):
+            with self.assertRaisesRegex(SystemExit, "regional main-bore wall"):
+                lower.lower(live, main + regional + "\n", target_elements=8)
+
     def test_a_card_that_breaks_an_invariant_is_refused_by_name(self):
         live = live_card([True, False])
         cases = {
             "not a segment boundary": dg_card(SEGMENTS, [0.10, 0.20], GAS, xs=[0.2005, 0.10]),
-            "spans for": dg_card(SEGMENTS, [0.10, 0.20], GAS, elements=7),
+            "spans for": dg_card(SEGMENTS, [0.10, 0.20], GAS, elements=4),
+            "does not select the interior boundary": dg_card(SEGMENTS, [0.10, 0.20], GAS, ports=(3, 4)),
             "dg_terminal_closed list says the opposite": dg_card(SEGMENTS, [0.10, 0.20], GAS, closed=(2,)),
             "more than half": dg_card([0.10, 0.05, 0.0002, 0.1498], [0.10, 0.1502], GAS, xs=[0.2, 0.1498]),
             "sits on a segment boundary": dg_card(SEGMENTS, [0.10, 0.20], [0.0, 0.10, 0.30]),

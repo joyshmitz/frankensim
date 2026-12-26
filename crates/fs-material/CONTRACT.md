@@ -17,6 +17,264 @@
 
 ## New sections (newest first)
 
+## Modal strain energy and structural loss
+
+`visco::ModalLossFactor` weights a measured loss tangent by the fraction
+of elastic energy in the dissipative region. At angular frequency ω the
+equivalent viscous rate is ηω. `RayleighDamping::modal_zeta_hz` combines
+this share with independent mass and stiffness damping at a frequency in
+Hz. The G1 coated mount checks the cycle work against the layer stiffness.
+The caller supplies a consistent mode, frequency and energy partition.
+The light-damping approximation gives no broadband constitutive law.
+
+## Free membrane resultants of a flat laminate
+
+`laminate::free_membrane::FreeMembrane` reduces a perfectly bonded,
+plane-stress stack at one supplied state. Coated housing panels, sensor
+diaphragms and free coupons use the same three engineering curvature
+coordinates. Each elastic or reduced layer supplies one passive loss
+matrix in its material axes. Resolve frequency-dependent storage and loss
+together before admission. Raw Prony layers are refused on this path.
+
+The section integrates the complex resultants in spatial order. A single
+complex LU factorization of A enforces zero in-plane resultant. Bending
+uses D − B A⁻¹ B. Recovered layer work must reproduce the condensed work
+to 1e-10 relative error, with an additional 64 machine epsilons of storage
+allowed for the imaginary part. Work ratios use the same curvature on
+both sections and translational inertia only. Decay times assume light
+damping. These estimates exclude membrane restraint, curvature of the
+reference surface, radiation and a change of mode shape.
+
+G0 checks indefinite loss and zero loss. G1 checks a rotated coupon against
+its neutral axis and closed-form bending rigidity. G3 shifts the reference
+plane of a skew three-layer stack under complex bending and twist, checking
+zero membrane force, frequency ratio and loss.
+
+## Rate-free upper bound on molecular relaxation attenuation (`frankensim-irp-v5-instrument-realism-pexfp.371`)
+
+`relaxation::RateFreeRelaxationBound`, `relaxation::rate_free_reservoir_bound`,
+`relaxation::rate_free_vibrational_bound`, `relaxation::vibrational_heat_capacity_j_kg_k`,
+and `relaxation::known_species_vibrational_modes` bound omitted acoustic molecular relaxation
+from gas composition and public spectroscopic vibrational mode frequencies alone (zero
+relaxation-rate data required, zero enumeration-ratchet additions):
+
+- **Exact multi-reservoir cross-term proof:** For `z(ω) = c_v(ω)/R_s = a + Σ_j s_j/(1 − iωτ_j)`
+  with `a = c_v∞/R_s >= 3/2` and `S = Σ_j s_j`, every positive set of relaxation times maps `z(ω)`
+  into the closed upper half-disk `|z − (a + S/2)| <= S/2, Im z >= 0`, which `w = z/(z+1)` maps
+  bijectively onto the right-half-plane upper half-disk with diameter `[r_1, r_2] = [a/(a+1),
+  (a+S)/(a+S+1)]`. Because `Im(sqrt(w))` is harmonic on that compact domain, the maximum principle
+  guarantees `Im(ω/c(ω)) <= (ω/sqrt(R_s T)) (r_2 − r_1)/sqrt(8(r_1 + r_2))`, attained by the single
+  lumped reservoir at `ω τ* = ((a+S+1)/(a+1)) sqrt((r_1 + 3 r_2)/(3 r_1 + r_2))` — multi-reservoir
+  cross terms never exceed the single-reservoir envelope.
+- **Public mode facts (`known_species_vibrational_modes`):** monatomic noble gases (`He`, `Ne`,
+  `Ar`, `Kr`, `Xe`, `Rn`: 0 modes), `O2` (`2239.1 K × 1`), `N2` (`3352.0 K × 1`), `CO2`
+  (`960.0 K × 2`, `1997.0 K × 1`, `3380.0 K × 1`), `H2O` (NIST CCCBDB / Shimanouchi: `1595`,
+  `3657`, `3756 cm⁻¹` -> `2294.8`, `5261.6`, `5404.0 K`), and `SF6` (`O_h` 15 modes: `347×3`,
+  `525×3`, `615×3`, `642×2`, `774×1`, `948×3 cm⁻¹` -> `499.3`, `755.4`, `884.8`, `923.7`, `1113.6`,
+  `1364.0 K`). Any unlisted present species returns `Ok(None)` so callers retain the standard-air
+  convention instead of silently omitting unknown modes.
+- **Gates (`tests/relaxation_absorption.rs`):** G0 single-reservoir peak attainment (`<= 1e-12`)
+  and 3-reservoir cross-term sweep across 6 decades; G1 dominance over ISO 9613-1 across its
+  entire table domain (`-20..+50 °C`, `10..100% RH`, `50 Hz..24 kHz`); planted negative proving
+  omitting CO2 modes falls below the exact 4% CO2 law while full modes and SF6 bound it strictly.
+
+## Phase E6 Active-Materials Release Gate (`e6.active_materials`, `frankensim-ext-active-materials-wccu`)
+
+`crates/fs-material/tests/active_materials_e6.rs` (wired into the consolidated
+`em_piezo_optics` integration binary) and
+`tests/e2e/new_domains/contributions/wccu/e6.toml` register the `e6.active_materials`
+release gate over the landed production constitutive owners without adding new
+`src/` symbols or violating the `fs-material` enumeration ratchet:
+- **Piezoelectric (`LongitudinalPiezoelectric`, `TensorPiezoelectric`):** card-identity
+  lineage, convex stored-energy identity (`< 1e-13`), Maxwell cross-derivative
+  reciprocity (`< 1e-11`), and 3-D `SO(3)` Mandel frame-rotation equivariance
+  (`< 1e-11`, improper reflection refused);
+- **Magnetostrictive (`LongitudinalMagnetostrictive`):** explicit nonzero `bias_H`
+  (`A/m`), positive perturbation energy (`< 1e-13`), Maxwell symmetry (`< 1e-11`),
+  and zero-bias / unstable-coupling refusals;
+- **Thermoelectric (`ResolvedSeebeckSpan`):** variable piecewise-linear absolute
+  `S(T)` integral EMF (`< 1e-14`), Kelvin First-Law energy and Second-Law entropy
+  closure across terminals and bulk store (`< 1e-13`), nonzero distributed Thomson
+  bulk heat vs exact zero constant-`S` control, and nonzero-`B` / `T <= 0` refusals;
+- **Replay & refusals:** independent bitwise BLAKE3 replay and 6/6 hostile typed
+  refusals. Synthetic fixtures make no measured-material claim.
+
+## Process simulator migration to L3 physics owners (`frankensim-rc-1109-root-3gc12.9.7`)
+
+Time-marching process simulation leaves `fs-material` for L3 physics owners (`fs-gas`,
+`fs-porous`) as zero-allocation `fs_ports::Component` v1 elements with stream and heat ports,
+while `fs-material` stays restricted to constitutive laws, property/state models, the card
+bridge, and identifiability:
+
+- **No new system steppers in `fs-material`:** Adding any new `advance`, `step`, or `march`
+  over a multi-part process system in `fs-material` is forbidden. New reactor, membrane,
+  adsorption, and separation dynamics land in L3 physics owners (`fs-gas::process_components`,
+  `fs-porous::adsorption_bed`) and compose through `fs-system::System`.
+- **Moved Components:**
+  - `fs_gas::process_components::ReactionVolume` (`crates/fs-gas/src/process_components.rs`,
+    1,584 lines combined with `MembraneSeparator`): multicomponent reacting gas control volume
+    (`2..=8` species, `1..=4` elementary reactions, construct-time atomic & mass stoichiometry
+    proofs, implicit midpoint + analytical `PortTangent`, `observed_order = 2.000722`).
+  - `fs_gas::process_components::MembraneSeparator`: stateless permselective two-stream
+    membrane (`side_a`/`side_b` `EffortIn`, exact species/enthalpy conservation, non-negative
+    permeation entropy, `observed_order = 1.999256`).
+  - `fs_porous::adsorption_bed::AdsorptionBed` (`crates/fs-porous/src/adsorption_bed.rs`,
+    1,008 lines): packed-bed competitive Langmuir + Van't Hoff + LDF adsorber (`stream` +
+    `heat` `FlowIn`, exact gas+adsorbed species & exothermic energy accounting,
+    `observed_order = 2.000291`).
+- **Additional unreached timelines frozen behind `frozen-process-plants`:**
+  `sublimation::gas::timeline` (17 files, 8,654 lines) and `evaporation::gas::timeline`
+  (9 files, 5,220 lines) had zero consumers outside themselves and are gated behind
+  `#[cfg(feature = "frozen-process-plants")]` (zero files deleted per Owner Ruling 2026-11-11).
+  Active legacy submodules still imported by `fs-airflow` / `apps/pocket-watch` (`sublimation::gas`,
+  `evaporation::gas`, `thermochemical_gas::energy::parcel::transfer::species`, `adsorption`)
+  remain retained as compatibility references and are frozen against extension.
+- **Recorded line counts (2026-12-06):**
+  - `crates/fs-material/src`: 640,102 total lines (1,535 files) = 575,893 default-active lines
+    (1,408 files) + 64,209 frozen lines (127 files: 50,335 from `.8.4` + 13,874 from `.9.7`).
+  - `crates/fs-gas/src`: 229,678 lines (533 files; +1,584 in `process_components.rs`).
+  - `crates/fs-porous/src`: 14,602 lines (7 files; +1,008 in `adsorption_bed.rs`).
+  - `crates/fs-thermochem/src`: 116,558 lines (252 files; Layer `L1` thermochemical/property
+    substrate — does not depend on L3 `fs-ports`).
+
+## Longitudinal Piezoelectric Transducer Component (`frankensim-rc-1109-root-3gc12.9.6`)
+
+Under `--features component`, `fs_material::piezoelectric::component::PiezoTransducer` wraps the
+source-owned [`LongitudinalPiezoelectric`](src/piezoelectric.rs) constitutive law as a
+zero-allocation, `Class::ExactLinear`, two-domain reciprocal `fs_ports::Component` v1 with
+analytical `PortTangent` (`jvp`/`vjp`) and `StateIdentityCharterV2` snapshot serialization:
+
+- **Ports:** `"mechanical"` (`PortKind::MechanicalForceVelocity`, `FlowIn`: velocity `v` [m/s] ->
+  midpoint axial tensile force `F` [N]) and `"electrical"` (`PortKind::ElectricalVoltageCurrent`,
+  `FlowIn`: current `i` [A] -> midpoint terminal voltage `V` [V]).
+- **Orthogonal energy coordinates:** `PiezoState { extension_m, free_charge_c }` stores
+  `q_free = Q - alpha * x = C_S * V`, yielding a diagonal positive-definite Helmholtz energy
+  `U(x, q_free) = 0.5 * k_E * x^2 + 0.5 / C_S * q_free^2`, exact midpoint energy conservation
+  (`numerical_loss_j = 0.0`, `dissipated_j = 0.0`), and zero catastrophic cancellation across all
+  passive electrical terminations from short circuit (`R -> 0`) to open circuit (`R -> inf`).
+- **Stability & error model:** Refuses `k_33^2 >= 1` (`epsilon_axial <= 0`) and non-finite or
+  non-positive geometry/material inputs via the existing `PiezoelectricError` (zero new error types).
+- **Validated oracle:** Registered in `data/validation/component_oracles.json` with measured
+  second-order midpoint convergence (`observed_order = 1.998982`), IEEE Std 176 open-circuit (`f_p`)
+  and short-circuit (`f_s`) resonance recovery (`k_33^2 = 1 - (f_s/f_p)^2`), resistive shunt energy
+  harvesting, and zero warm allocations (`electrical_family_migration::piezo_transducer_conformance_and_ieee176_resonance_antiresonance`).
+
+## Frozen unreached process-plant and reference modules (`frankensim-rc-1109-root-3gc12.8.4`)
+
+The 10 unreached `U`-class modules from `docs/coupling-triage/triage.tsv` with no production
+consumers outside their own examples/tests (49,908 lines) are gated behind non-default opt-in
+features and **frozen**:
+
+- **Freeze rule:** No new entry points or process-plant extensions may be added to any frozen
+  module. Changes are limited to compile repairs and migration onto physics-owner `Component` v1
+  implementations (track `.9.7`). No files are deleted by this freeze.
+- **Feature map** (all enabled together by `--features frozen-unreached`, which `xtask`'s
+  `[dev-dependencies]` enables for its catalog/mining tests):
+  - `frozen-process-plants`: `cyanide_leach`, `comminution`, `recovery`, `reaction_batch`,
+    `solvent_extraction`, `reaction_flow`, `separation`.
+  - `frozen-material-references`: `axial_reference`, `compression_reference`.
+  - `frozen-active-tissue`: `active_tissue`.
+- **Triaged `U`-class modules retained on default features (active consumers / core authority):**
+  `identifiability` (retained by `.9.7` Do 1 and registered in `xtask/src/identities.rs`),
+  `calibrate` (re-exported at crate root), and `wood_moisture` (consumed by
+  `fs-couple/examples/grand_piano/steinway_d.rs` and `xtask/tests/material_wood_moisture.rs`).
+- **Measured default check reduction (`--jobs 4`, warm single-crate `lcheck --lib`):**
+  `63.32 s` (`--features frozen-unreached`) -> `42.80 s` (default), **-32.4% (-20.52 s)**.
+
+## Zener thermoelastic damping beam Component (`visco::slab_ted::component`)
+
+Under feature `component`, `visco::slab_ted::component::ZenerThermoelasticBeam`
+exposes the exact 1-D through-thickness slab thermoelastic bending spectrum
+(`SlabThermoelasticBending::new_coupled` + `lower_to_prony`) as a `Component`
+implementing `PortTangent`, zero-unknown `StageResidual`, `STATE_CHARTER`,
+`encode_state`/`decode_state`/`identity_words`, and `output_input_mask` /
+`output_nonlinear_mask` (enabling `linear_core_cached = true` on coupled
+mechanical-thermal blocks). Inline `Copy` state `ZenerBeamState` stores modal
+displacement and up to `MAX_BEAM_BRANCHES = 16` Prony internal stretches with
+zero heap allocations on the step path. Each implicit-midpoint step closes the
+first law (`stored_change_j + dissipated_j == port_energy_in`) and second law
+(`entropy_generated_j_per_k = dissipated_j / T >= 0`) to machine precision,
+reusing `ViscoError` for all parameter and state refusals. Verified in
+`crates/fs-system/tests/owner_component_oracles.rs::zener_thermoelastic_beam_loss_peak_order2_and_lowering`
+(`observed_order = 1.999183`, Lifshitz-Roukes slab loss match `< 1e-3` across
+`0.1x..10x` Debye peak, `alpha = 0` zero-dissipation ablation). No claim:
+multi-mode coupling, axial thermal diffusion, or finite-strain geometry.
+
+## Instantaneous impact heat on the original enthalpy chart
+
+`phase::component::UniformEnthalpyBody::receive_heat_impulse` accepts
+nonnegative finite joules on its existing `heat` port. The same native
+chart inversion and `thermodynamic_mean_temperature` used by a finite
+heat-rate step determine the complete post-impact phase state and delivery
+temperature. An impulse can melt through the latent interval and heat the
+liquid in one atomic reset, without introducing a timestep or a second
+thermal law. Smooth stepping and its tangent retain their arithmetic.
+
+The receipt stores the represented `m (h1 - h0)`, books the remaining
+input as numerical loss, and generates no entropy inside the receiver.
+The returned entropy-conjugate temperature lets the kernel reconcile the
+impact's entropy with the material's sensible and latent absorption.
+Zero or unrepresentably small heat retains the original state identity.
+
+An unknown port returns `None`. Negative/nonfinite heat, foreign chart
+state, departure from the original chart, unrepresentable accounts and
+cancellation refuse before writing the candidate. A failed receiver makes
+the hybrid driver restore the complete pre-event system and ledger.
+
+The existing `thermal_phase` test target, module
+`phase_temperature_derivative::body`, includes analytic sensible/latent
+entropy cases, a bouncing mass that melts a chart body, whole-event
+rollback on chart-domain exit, and candidate atomicity at refusal.
+These fixtures use manufactured charts and make no measured-material claim.
+
+
+## Standard LawRegistry factories and ComponentParameterBlock
+
+`graph::register_standard_laws` (and `graph::standard_law_registry`) registers
+16 version-1 constitutive laws across all component physics families in
+`LawRegistry`: hyperelastic solids (5), `isotropic-linear-elastic`,
+`prony-viscoelastic-1d`, `fourier-thermal-conduction`,
+`sensible-heat-capacity`, `vft-viscosity`, `stribeck-friction`,
+`thermal-contact-conductance`, `linear-ohmic-resistivity`,
+`langevin-magnetization`, `ideal-gas-eos`, and `enthalpy-phase-change`. Every
+factory validates exact parameter names and `Dims`, refuses unknown parameters
+or out-of-domain reference points, enforces `card.validity` on every evaluation
+with typed `GraphError` refusals (never extrapolating), evaluates deterministic
+transcendentals via `fs_math::det`, and supplies analytic consistent tangents
+(plus free energy / nonnegative dissipation rates) verified by
+`check_consistent_tangent`, `check_free_energy_consistency`, and
+`ConstitutiveGraph::{linearize, adjoint}`.
+
+`graph::ComponentParameterBlock` lowers a provenance-bearing parameter block
+from any `MaterialCard` or `InterfaceSystemCard`, retaining SI values,
+tabulated curve knots, analytic piecewise-linear axis sensitivities,
+intersected `ValidityDomain`, complete `PropertyUsageReceipt`s, and explicit
+`has_unstated_uncertainty` / `unstated_properties` flags whenever any source
+claim carries `UncertaintyModel::Unstated` (plus `uncertainty_half_width_si`
+for stated `HalfWidth`/`RelativeHalfWidth` claims). `refresh_material` and
+`refresh_interface` re-evaluate at live port states and refuse domain exit
+atomically; `build_model_card` bridges directly into `LawRegistry::instantiate`
+with chained card and receipt source hashes. Under feature `component`,
+`graph::CardViscousDamper` implements `Component` + `PortTangent` by refreshing
+its `ComponentParameterBlock` (tabulated `dynamic_viscosity` or `vft-viscosity`
+law) at the live heat-port temperature inside every `propose` call with exact
+energy/entropy receipts and atomic OOD refusal. Verified in
+`crates/fs-material/tests/standard_law_registry.rs` and
+`crates/fs-material/tests/card_damper_component.rs`.
+
+## Reverse-mode cotangent propagation on `ConstitutiveGraph` (`graph::GraphAdjoint`, `ConstitutiveGraph::adjoint`)
+
+`ConstitutiveGraph::adjoint` propagates declared output cotangents backward through
+transposed per-node consistent tangents at the exact same trial inputs and committed
+history as `ConstitutiveGraph::linearize`, returning `GraphAdjoint { value, input_cotangent }`.
+A forward pass in topological order evaluates each node, audits dissipation, and caches
+its consistent tangent; a reverse pass in reverse topological order multiplies each node's
+accumulated output cotangent by `tangent^T` and sums into upstream node outputs (handling
+DAG fan-out identically to reverse-mode AD) or unconnected external inputs. Omitted output
+cotangents are zero; undeclared output endpoints, missing tangents, nonfinite values, and
+cooperative cancellation refuse atomically without publishing partial history. Tested in
+`crates/fs-material/tests/graph_linearized.rs` against `linearize` via the exact dot-product
+transpose identity on chain and diamond fan-out DAGs plus central finite differences.
 ## Durable variable-inventory gas states
 
 `ClosedGasParcel::{admit_inventory_state, encode_inventory_state,

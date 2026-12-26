@@ -16,11 +16,13 @@ use fs_math::det;
 
 mod harmonic;
 pub use harmonic::{
-    MechanicalHarmonicDirection, MechanicalHarmonicDirectionControls, MechanicalRelaxationDirection,
-    PreparedMechanicalHarmonicDirection,
+    MechanicalHarmonicDirection, MechanicalHarmonicDirectionControls,
+    MechanicalRelaxationDirection, PreparedMechanicalHarmonicDirection,
 };
 mod impulse;
 pub use impulse::{MechanicalImpulse, MechanicalImpulseControls};
+mod mutual;
+pub use mutual::{LinearLoad, MutualLoad, PortMotion};
 mod sensitivity;
 pub use sensitivity::{MechanicalDampingDirection, PreparedMechanicalDampingSensitivity};
 mod transfer;
@@ -33,6 +35,139 @@ pub use transfer::{
 /// Maximum complete state dimension of this bounded dense source adapter.
 /// Exact-propagation owners impose their own additional preparation budgets.
 pub const MAX_MECHANICAL_STATES: usize = crate::linear_exact::MAX_LINEAR_EXPONENTIAL_BLOCK_DIM;
+
+/// Piecewise-linear motion on a triangular face, paired with one
+/// constant pressure. Its area mean is the exact value at the centroid.
+/// Use the same trace for the return load through
+/// [`crate::harmonic::impedance::surface_effort`].
+#[derive(Clone, Copy, Debug)]
+pub enum TriangleTrace {
+    /// Three node numbers in a packed xyz field and the outward unit normal.
+    Cartesian {
+        /// Node indices in the original field.
+        nodes: [usize; 3],
+        /// Unit direction of positive flow.
+        normal: [f64; 3],
+    },
+    /// Scalar motion along the face normal. Each index addresses the
+    /// reduced field directly. A constrained vertex has zero velocity.
+    Transverse([Option<usize>; 3]),
+}
+
+impl TriangleTrace {
+    /// Mean normal motion, in the units of the input field. Rotations in
+    /// a higher-order sheet are outside this linear interpolation.
+    ///
+    /// # Errors
+    /// Refuses missing coordinates, non-unit normals and nonfinite results.
+    pub fn mean_normal(self, field: &[f64]) -> Result<f64, PhsError> {
+        let missing = PhsError::Dimension {
+            what: "triangle references a missing motion coordinate",
+        };
+        let mean = match self {
+            Self::Cartesian { nodes, normal } => {
+                if nodes.iter().any(|&v| v >= field.len() / 3) {
+                    return Err(missing);
+                }
+                let norm2 = normal.iter().map(|x| x * x).sum::<f64>();
+                if !norm2.is_finite() || (norm2 - 1.).abs() > 64. * f64::EPSILON {
+                    return Err(PhsError::Unadmitted {
+                        what: "triangle needs a finite unit normal",
+                    });
+                }
+                nodes
+                    .iter()
+                    .map(|&v| (0..3).map(|c| field[3 * v + c] * normal[c]).sum::<f64>())
+                    .sum::<f64>()
+                    / 3.
+            }
+            Self::Transverse(dofs) => {
+                if dofs.iter().flatten().any(|&i| i >= field.len()) {
+                    return Err(missing);
+                }
+                // Apply the equal shape weights before gathering the sum.
+                dofs.iter().map(|d| d.map_or(0., |i| field[i]) / 3.).sum()
+            }
+        };
+        mean.is_finite()
+            .then_some(mean)
+            .ok_or(PhsError::Unadmitted {
+                what: "nonfinite triangle motion",
+            })
+    }
+}
+
+/// Reciprocal pressure and volume port on a four-node face. A hydraulic
+/// piston, a tank wall and a compliant duct lining can all use this map.
+/// It pairs one uniform pressure with one signed volume flow.
+#[derive(Clone, Copy, Debug)]
+pub struct PressureQuad {
+    area_m2: [f64; 3],
+    fraction: f64,
+}
+
+impl PressureQuad {
+    /// Vertices in cyclic order [m]. The winding sets the positive normal.
+    /// The caller supplies a valid face and the fraction exposed to pressure.
+    /// One-point quadrature uses the whole face's mean motion even for a
+    /// partially covered face. It does not resolve a moving wet boundary.
+    ///
+    /// # Errors
+    /// Refuses zero projected area, nonfinite geometry or invalid coverage.
+    pub fn new(points: [[f64; 3]; 4], fraction: f64) -> Result<Self, PhsError> {
+        let [p00, p10, p11, p01] = points;
+        let u: [f64; 3] = core::array::from_fn(|c| p11[c] - p00[c]);
+        let v: [f64; 3] = core::array::from_fn(|c| p01[c] - p10[c]);
+        let area_m2 = [
+            0.5 * (u[1] * v[2] - u[2] * v[1]),
+            0.5 * (u[2] * v[0] - u[0] * v[2]),
+            0.5 * (u[0] * v[1] - u[1] * v[0]),
+        ];
+        if !(fraction > 0. && fraction <= 1.)
+            || !area_m2.iter().all(|a| a.is_finite())
+            || area_m2.iter().all(|a| a * fraction == 0.)
+        {
+            return Err(PhsError::Unadmitted {
+                what: "invalid pressure face or covered area",
+            });
+        }
+        Ok(Self { area_m2, fraction })
+    }
+
+    /// Apply the signed area to nodal velocities for flow [m³/s], or to
+    /// displacements for swept volume [m³], in the same vertex order.
+    ///
+    /// # Errors
+    /// Refuses an unrepresentable projection.
+    pub fn project(self, motion: [[f64; 3]; 4]) -> Result<f64, PhsError> {
+        let volume = self.fraction
+            * (0..3)
+                .map(|c| self.area_m2[c] * motion.iter().map(|p| p[c]).sum::<f64>() / 4.)
+                .sum::<f64>();
+        volume
+            .is_finite()
+            .then_some(volume)
+            .ok_or(PhsError::Unadmitted {
+                what: "nonfinite pressure-face projection",
+            })
+    }
+
+    /// Force [N] on each of the four vertices, the transpose of `project`.
+    ///
+    /// # Errors
+    /// Refuses an unrepresentable force.
+    pub fn force_per_vertex(self, pressure_pa: f64) -> Result<[f64; 3], PhsError> {
+        let f = self
+            .area_m2
+            .map(|a| (0.25 * self.fraction * a) * pressure_pa);
+        f.iter()
+            .all(|x| x.is_finite())
+            .then_some(f)
+            .ok_or(PhsError::Unadmitted {
+                what: "nonfinite pressure-face force",
+            })
+    }
+}
 
 /// Original structural matrices in canonical physical coordinates.
 ///
@@ -405,4 +540,28 @@ fn admit_relaxed_stiffness(matrix: &[f64], n: usize) -> Result<(), PhsError> {
     }
     require_symmetric(&normalized, n, "normalized mechanical relaxed stiffness")?;
     require_psd(&normalized, n, "normalized mechanical relaxed stiffness")
+}
+
+#[test]
+fn g1_inclined_tank_wall_transfers_pressure_work_in_both_directions() {
+    // Edges (2,0,1) and (0,3,0) give signed area (-3,0,6) m².
+    // Mean velocity (1,0,1.5) on the full face gives 6 m³/s.
+    let points = [[0., 0., 0.], [2., 0., 1.], [2., 3., 1.], [0., 3., 0.]];
+    for (order, sign) in [([0, 1, 2, 3], 1.), ([0, 3, 2, 1], -1.)] {
+        let vertices = order.map(|i| points[i]);
+        let port = PressureQuad::new(vertices, 1.).unwrap();
+        let v = vertices.map(|p| [1., 0., 1. + p[2]]);
+        assert_eq!(port.project(v).unwrap(), 6. * sign);
+        let f = port.force_per_vertex(8.).unwrap();
+        let work: f64 = v
+            .iter()
+            .flat_map(|p| p.iter().zip(f))
+            .map(|(u, f)| u * f)
+            .sum();
+        assert_eq!(work, 48. * sign);
+        let half = PressureQuad::new(vertices, 0.5).unwrap();
+        assert_eq!(half.project([[0., 0., 1.]; 4]).unwrap(), 3. * sign);
+    }
+    assert!(PressureQuad::new([[0.; 3]; 4], 1.).is_err());
+    assert!(PressureQuad::new(points, 1.1).is_err());
 }

@@ -18,19 +18,26 @@
 //! Their signed work is retained separately from driven-port work and losses.
 //!
 //! This bounded harmonic model has a rigid exterior except at the selected
-//! openings. Other FE ports are explicitly driven interior feeds, not exterior
-//! radiators. Each opening is planar and must use identical physical triangles
-//! on both sides. The exterior uses their P0 velocity projection; pressure FE,
-//! signed trace and BEM mesh/route convergence remain separate requirements.
+//! openings. Other FE ports are explicitly driven interior feeds. The dense
+//! and causal owners bind planar openings. The sparse harmonic owner also
+//! admits curved patches with identical outward-oriented triangles on both
+//! sides. The exterior uses their P0 velocity projection. Pressure FE, trace
+//! and BEM route resolution have separate convergence requirements.
 //! The [`causal`] child constructs source-bound full-field exact-ZOH loads
 //! from these same original opening traces and native BEM matrices.
 
 /// Source-bound BEM bake, native rational realization and full-field time closure.
 pub mod causal;
+mod projection;
+mod sparse;
+pub use projection::{ApertureChart, OpeningProjection};
+pub use sparse::{
+    PreparedExteriorRadiation, PreparedSparseRadiatingInterior, SparseRadiatingInterior,
+};
 
 use super::{BoundaryLayerGeometry, GasState, HelmholtzFe, boundary_layer_transport};
 use fs_bem::helmholtz::aperture::{
-    Aperture, ApertureError, ApertureImpedance, ApertureRoute, aperture_impedance,
+    Aperture, ApertureError, ApertureImpedance, ApertureRoute, ApertureRow, aperture_impedance,
 };
 use fs_bem::helmholtz::{HelmholtzError, Medium};
 use fs_bem::panel3d::SpherePanels;
@@ -43,12 +50,13 @@ use fs_feec::acoustics::helmholtz::heterogeneous::{
 };
 use fs_feec::acoustics::helmholtz::multiport::{
     BoundaryMode, InteriorMultiport, InteriorPortResponse, MAX_PORT_MODES,
-    PreparedInteriorScattering,
+    PreparedInteriorScattering, sparse::SparseInteriorError,
 };
 use fs_la::eigen_complex::{LuComplex, LuComplexError, lu_complex_with_cancel};
 use fs_math::c64::C64;
 use fs_math::det;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Default relative backward-error ceiling for the original physical port
 /// constraints, measured in the declared real-reference power coordinates.
@@ -57,7 +65,7 @@ pub const DEFAULT_PORT_RELATIVE_TOLERANCE: f64 = 1e-8;
 /// Explicit complete-field and exterior-work ceilings; exceeding one refuses.
 #[derive(Clone, Copy, Debug)]
 pub struct RadiationBudget {
-    /// All original pressure DOFs, bounded by the FE owner's dense ceiling.
+    /// All original pressure DOFs, subject to the chosen FE owner's limit.
     pub maximum_pressure_dofs: usize,
     /// Actual closed exterior panels, before geometry-map allocation.
     pub maximum_panels: usize,
@@ -73,6 +81,8 @@ pub struct RadiationBudget {
 pub enum RadiationError {
     Invalid(&'static str),
     Interior(AcousticFeError),
+    /// Bounded sparse pressure or Robin residual refusal.
+    SparseInterior(SparseInteriorError),
     Source(HeterogeneousError),
     Geometry(HelmholtzError),
     Exterior(ApertureError),
@@ -88,6 +98,14 @@ impl std::error::Error for RadiationError {}
 impl From<AcousticFeError> for RadiationError {
     fn from(error: AcousticFeError) -> Self {
         Self::Interior(error)
+    }
+}
+impl From<SparseInteriorError> for RadiationError {
+    fn from(error: SparseInteriorError) -> Self {
+        match error {
+            SparseInteriorError::Acoustic(AcousticFeError::Cancelled) => Self::Cancelled,
+            error => Self::SparseInterior(error),
+        }
     }
 }
 impl From<HeterogeneousError> for RadiationError {
@@ -123,11 +141,15 @@ fn face_key(mut face: [u32; 3]) -> [u32; 3] {
 /// Source-bound complete FE pressure field and its physical exterior openings.
 pub struct RadiatingInterior<'surface> {
     interior: InteriorMultiport,
+    openings: BoundOpenings<'surface>,
+}
+
+struct BoundOpenings<'surface> {
     surface: &'surface SpherePanels,
     gas: GasState,
     radiating_modes: Vec<usize>,
     driven_modes: Vec<usize>,
-    apertures: Vec<Aperture>,
+    apertures: Arc<[Aperture]>,
 }
 
 /// One original loaded FE factor, one full BEM row and one small port closure.
@@ -135,11 +157,27 @@ pub struct RadiatingInterior<'surface> {
 pub struct PreparedRadiatingInterior<'model, 'surface> {
     model: &'model RadiatingInterior<'surface>,
     interior: PreparedInteriorScattering<'model>,
-    source: ApertureImpedance,
+    coupling: RadiationClosure,
+    frequency_hz: f64,
+}
+
+#[derive(Clone)]
+struct ExteriorSample {
+    source: Arc<ApertureImpedance>,
+    index: usize,
+}
+
+impl ExteriorSample {
+    fn row(&self) -> &ApertureRow {
+        &self.source.rows[self.index]
+    }
+}
+
+struct RadiationClosure {
+    sample: ExteriorSample,
     reaction_impedance: Vec<C64>,
     roots: Vec<f64>,
-    closure: LuComplex,
-    frequency_hz: f64,
+    factor: LuComplex,
 }
 
 /// Original complete pressure field and independently evaluated radiation work.
@@ -190,6 +228,38 @@ fn bind_openings(
     budget: RadiationBudget,
     gate: &CancelGate,
 ) -> Result<(Vec<usize>, Vec<Aperture>), RadiationError> {
+    bind_opening_geometry(
+        fe,
+        ports,
+        radiating_modes,
+        surface,
+        gas,
+        budget,
+        MAX_PORT_MODES,
+        OpeningGeometry::Planar,
+        gate,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum OpeningGeometry<'a> {
+    Planar,
+    MatchingFacets,
+    Projected(OpeningProjection<'a>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_opening_geometry(
+    fe: &HelmholtzFe<'_>,
+    ports: &[BoundaryMode],
+    radiating_modes: &[usize],
+    surface: &SpherePanels,
+    gas: &GasState,
+    budget: RadiationBudget,
+    maximum_ports: usize,
+    geometry: OpeningGeometry<'_>,
+    gate: &CancelGate,
+) -> Result<(Vec<usize>, Vec<Aperture>), RadiationError> {
     poll(gate)?;
     boundary_layer_transport(gas)?;
     let medium = fe.medium();
@@ -204,7 +274,7 @@ fn bind_openings(
     let count = radiating_modes.len();
     let terms = panels as u128 * count as u128 * count as u128;
     if ports.is_empty()
-        || ports.len() > MAX_PORT_MODES
+        || ports.len() > maximum_ports
         || count == 0
         || count > ports.len()
         || panels == 0
@@ -266,6 +336,18 @@ fn bind_openings(
     let triangles = surface
         .triangles()
         .ok_or_else(|| bad("exterior requires original retained triangles"))?;
+    if let OpeningGeometry::Projected(projection) = geometry {
+        let apertures = projection::bind(
+            fe,
+            ports,
+            radiating_modes,
+            surface,
+            triangles,
+            projection,
+            gate,
+        )?;
+        return Ok((driven_modes, apertures));
+    }
     let mut panel_by_triangle = BTreeMap::new();
     for (i, &triangle) in triangles.iter().enumerate() {
         poll(gate)?;
@@ -290,31 +372,41 @@ fn bind_openings(
                 .get(&triangle_key(points))
                 .ok_or_else(|| bad("opening FE triangle is absent from original exterior"))?;
             let (_, face_normal, _) = fe.boundary_geometry(face)?;
-            if face_normal
-                .iter()
-                .zip(normal)
-                .any(|(a, b)| (a - b).abs() > 1e-12)
-                || surface.normals()[panel]
+            if matches!(geometry, OpeningGeometry::Planar) {
+                if face_normal
                     .iter()
                     .zip(normal)
                     .any(|(a, b)| (a - b).abs() > 1e-12)
+                    || surface.normals()[panel]
+                        .iter()
+                        .zip(normal)
+                        .any(|(a, b)| (a - b).abs() > 1e-12)
+                {
+                    return Err(bad(
+                        "opening must share its planar outward normal with the exterior",
+                    ));
+                }
+                for point in points {
+                    let offset: f64 = (0..3)
+                        .map(|c| normal[c] * (point[c] - reference_point[c]))
+                        .sum();
+                    let scale = point
+                        .iter()
+                        .chain(&reference_point)
+                        .map(|x| x.abs())
+                        .fold(f64::MIN_POSITIVE, f64::max);
+                    if !offset.is_finite() || offset.abs() > 64.0 * f64::EPSILON * scale {
+                        return Err(bad("each radiating mode must lie on one physical plane"));
+                    }
+                }
+            } else if surface.normals()[panel]
+                .iter()
+                .zip(face_normal)
+                .any(|(a, b)| (a - b).abs() > 1e-12)
             {
                 return Err(bad(
-                    "opening must share its planar outward normal with the exterior",
+                    "matched opening facets must share the local outward normal",
                 ));
-            }
-            for point in points {
-                let offset: f64 = (0..3)
-                    .map(|c| normal[c] * (point[c] - reference_point[c]))
-                    .sum();
-                let scale = point
-                    .iter()
-                    .chain(&reference_point)
-                    .map(|x| x.abs())
-                    .fold(f64::MIN_POSITIVE, f64::max);
-                if !offset.is_finite() || offset.abs() > 64.0 * f64::EPSILON * scale {
-                    return Err(bad("each radiating mode must lie on one physical plane"));
-                }
             }
             // Exact area mean of the original real P1 trace, retaining its
             // sign. Never divide by the mode's possibly zero net volume.
@@ -374,11 +466,13 @@ impl<'surface> RadiatingInterior<'surface> {
         poll(gate)?;
         Ok(Self {
             interior,
-            surface,
-            gas: *gas,
-            radiating_modes: radiating_modes.to_vec(),
-            driven_modes,
-            apertures,
+            openings: BoundOpenings {
+                surface,
+                gas: *gas,
+                radiating_modes: radiating_modes.to_vec(),
+                driven_modes,
+                apertures: apertures.into(),
+            },
         })
     }
 
@@ -388,17 +482,17 @@ impl<'surface> RadiatingInterior<'surface> {
         &self.interior
     }
     pub fn radiating_modes(&self) -> &[usize] {
-        &self.radiating_modes
+        &self.openings.radiating_modes
     }
     /// Remaining original mode indices, in original order. A solve requires
     /// one explicit complex inward flow for each; zero means a sealed mode.
     pub fn driven_modes(&self) -> &[usize] {
-        &self.driven_modes
+        &self.openings.driven_modes
     }
     /// Actual dimensionless signed P0 velocity traces submitted to the BEM.
     /// Physical outward velocities are `shape * U / geometric_support_area`.
     pub fn apertures(&self) -> &[Aperture] {
-        &self.apertures
+        &self.openings.apertures
     }
 
     /// Assemble the complete native radiation matrix, convert its convention
@@ -417,27 +511,77 @@ impl<'surface> RadiatingInterior<'surface> {
         let interior =
             self.interior
                 .prepare_scattering(frequency_hz, reference_resistance, &cancelled)?;
-        let omega = core::f64::consts::TAU * frequency_hz;
+        let coupling = self.openings.prepare(
+            frequency_hz,
+            reference_resistance,
+            self.interior.port_areas_m2(),
+            route,
+            || interior.scattering(&cancelled).map_err(Into::into),
+            gate,
+        )?;
+        Ok(PreparedRadiatingInterior {
+            model: self,
+            interior,
+            coupling,
+            frequency_hz,
+        })
+    }
+}
+
+impl BoundOpenings<'_> {
+    fn prepare(
+        &self,
+        frequency_hz: f64,
+        reference_resistance: &[f64],
+        areas: &[f64],
+        route: &ApertureRoute,
+        scattering: impl FnOnce() -> Result<Vec<C64>, RadiationError>,
+        gate: &CancelGate,
+    ) -> Result<RadiationClosure, RadiationError> {
+        let sample = self.native_sample(frequency_hz, route, gate)?;
+        self.prepare_sample(sample, reference_resistance, areas, scattering, gate)
+    }
+
+    fn native_sample(
+        &self,
+        frequency_hz: f64,
+        route: &ApertureRoute,
+        gate: &CancelGate,
+    ) -> Result<ExteriorSample, RadiationError> {
+        let source = self.native_source(&[core::f64::consts::TAU * frequency_hz], route, gate)?;
+        Ok(ExteriorSample { source, index: 0 })
+    }
+
+    fn native_source(
+        &self,
+        omegas: &[f64],
+        route: &ApertureRoute,
+        gate: &CancelGate,
+    ) -> Result<Arc<ApertureImpedance>, RadiationError> {
+        poll(gate)?;
         let source = aperture_impedance(
             self.surface,
             &self.apertures,
-            &[omega],
-            Medium {
-                density: self.gas.density,
-                sound_speed: self.gas.sound_speed,
-            },
+            omegas,
+            Medium::from(&self.gas),
             route,
             gate,
         )
         .map_err(RadiationError::Exterior)?;
-        let row = &source.rows[0];
-        if !row.passivity_margin.is_finite() || row.passivity_margin < -1e-12 {
-            return Err(bad(
-                "original exterior radiation matrix has a resolved passivity deficit",
-            ));
-        }
+        checked_exterior_source(source, omegas)
+    }
+
+    pub(super) fn prepare_sample(
+        &self,
+        sample: ExteriorSample,
+        reference_resistance: &[f64],
+        areas: &[f64],
+        scattering: impl FnOnce() -> Result<Vec<C64>, RadiationError>,
+        gate: &CancelGate,
+    ) -> Result<RadiationClosure, RadiationError> {
+        poll(gate)?;
+        let row = sample.row();
         let nr = self.radiating_modes.len();
-        let areas = self.interior.port_areas_m2();
         // Preserve native dimensionless shape and N s/m artifact units. The
         // work-conjugate FE pressure/volume coordinates require TWO geometric
         // support areas; zero signed net-flow gains play no role here.
@@ -454,9 +598,10 @@ impl<'surface> RadiatingInterior<'surface> {
         if reaction_impedance.iter().any(|&z| !finite(z)) {
             return Err(bad("geometric opening-area conversion is unrepresentable"));
         }
-        let scattering = interior.scattering(&cancelled)?;
+        let scattering = scattering()?;
+        let cancelled = || gate.is_requested();
         let roots: Vec<_> = reference_resistance.iter().map(|&r| det::sqrt(r)).collect();
-        let n = self.interior.port_mode_count();
+        let n = reference_resistance.len();
         let mut matrix = vec![C64::ZERO; n * n];
         for &i in &self.driven_modes {
             poll(gate)?;
@@ -487,27 +632,52 @@ impl<'surface> RadiatingInterior<'surface> {
         let closure =
             lu_complex_with_cancel(&matrix, n, &cancelled).map_err(RadiationError::Closure)?;
         poll(gate)?;
-        Ok(PreparedRadiatingInterior {
-            model: self,
-            interior,
-            source,
+        Ok(RadiationClosure {
+            sample,
             reaction_impedance,
             roots,
-            closure,
-            frequency_hz,
+            factor: closure,
         })
     }
+}
+
+fn checked_exterior_source(
+    source: ApertureImpedance,
+    omegas: &[f64],
+) -> Result<Arc<ApertureImpedance>, RadiationError> {
+    if source.rows.is_empty()
+        || source.rows.len() != omegas.len()
+        || source
+            .rows
+            .iter()
+            .zip(omegas)
+            .any(|(row, omega)| row.omega.to_bits() != omega.to_bits())
+    {
+        return Err(bad(
+            "exterior radiation rows do not match the requested band",
+        ));
+    }
+    if source
+        .rows
+        .iter()
+        .any(|row| !row.passivity_margin.is_finite() || row.passivity_margin < -1e-12)
+    {
+        return Err(bad(
+            "original exterior radiation matrix has a resolved passivity deficit",
+        ));
+    }
+    Ok(Arc::new(source))
 }
 
 impl PreparedRadiatingInterior<'_, '_> {
     /// Unmodified native BEM artifact, including signed net-flow diagnostics,
     /// every matrix entry, route, source declaration and passivity/reciprocity.
     pub fn source(&self) -> &ApertureImpedance {
-        &self.source
+        &self.coupling.sample.source
     }
     /// Full modal pressure/flow impedance in the FE exp(+i omega t) convention.
     pub fn reaction_impedance(&self) -> &[C64] {
-        &self.reaction_impedance
+        &self.coupling.reaction_impedance
     }
 
     /// Solve simultaneous prescribed inward flows in `driven_modes()` order.
@@ -588,27 +758,13 @@ impl PreparedRadiatingInterior<'_, '_> {
         maximum_port_relative_residual: f64,
         gate: &CancelGate,
     ) -> Result<RadiationResponse, RadiationError> {
-        poll(gate)?;
-        if !maximum_port_relative_residual.is_finite()
-            || maximum_port_relative_residual <= 0.0
-            || maximum_port_relative_residual >= 1.0
-        {
-            return Err(bad(
-                "finite positive physical port residual tolerance below one required",
-            ));
-        }
-        if driven_inward_flow_m3_s.len() != self.model.driven_modes.len()
-            || driven_inward_flow_m3_s.iter().any(|&q| !finite(q))
-        {
-            return Err(bad(
-                "one finite complex flow per original driven mode required",
-            ));
-        }
+        let mut incident = self.coupling.driven_incident(
+            &self.model.openings,
+            driven_inward_flow_m3_s,
+            maximum_port_relative_residual,
+            gate,
+        )?;
         let cancelled = || gate.is_requested();
-        let mut incident = vec![C64::ZERO; self.model.interior.port_mode_count()];
-        for (&i, &q) in self.model.driven_modes.iter().zip(driven_inward_flow_m3_s) {
-            incident[i] = q.scale(self.roots[i]);
-        }
         let has_sources = !boundary.is_empty() || !volume.is_empty();
         if has_sources {
             let outgoing = self
@@ -618,37 +774,101 @@ impl PreparedRadiatingInterior<'_, '_> {
             // Driven rows require (I-S)a = sqrt(R)Q + e. Radiating rows
             // require [(I+S)+Zbar(I-S)]a = -e + Zbar e, Zbar=R^-1/2 Z R^-1/2.
             // These are affine loads on the original factor, not new impedance.
-            for &i in &self.model.driven_modes {
+            for &i in &self.model.openings.driven_modes {
                 poll(gate)?;
                 incident[i] = incident[i] + outgoing[i];
             }
-            let nr = self.model.radiating_modes.len();
-            for (r, &i) in self.model.radiating_modes.iter().enumerate() {
+            let nr = self.model.openings.radiating_modes.len();
+            for (r, &i) in self.model.openings.radiating_modes.iter().enumerate() {
                 poll(gate)?;
                 let mut value = -outgoing[i];
-                for (s, &k) in self.model.radiating_modes.iter().enumerate() {
+                for (s, &k) in self.model.openings.radiating_modes.iter().enumerate() {
                     value = value
-                        + self.reaction_impedance[r * nr + s]
-                            .scale(self.roots[i].recip() * self.roots[k].recip())
+                        + self.coupling.reaction_impedance[r * nr + s]
+                            .scale(self.coupling.roots[i].recip() * self.coupling.roots[k].recip())
                             * outgoing[k];
                 }
                 incident[i] = value;
             }
         }
-        if incident.iter().any(|&z| !finite(z)) {
-            return Err(bad("source power coordinates overflow"));
-        }
-        self.closure
-            .solve_with_cancel(&mut incident, &cancelled)
-            .map_err(RadiationError::Closure)?;
+        self.coupling.solve_incident(&mut incident, gate)?;
         let interior = if has_sources {
             self.interior
                 .response_with_sources(&incident, boundary, volume, &cancelled)?
         } else {
             self.interior.response(&incident, &cancelled)?
         };
-        let outward_flow_m3_s: Vec<_> = self
-            .model
+        self.coupling.finish_response(
+            &self.model.openings,
+            driven_inward_flow_m3_s,
+            interior,
+            |pressure| {
+                self.model
+                    .interior
+                    .boundary_layer_power(self.frequency_hz, pressure)
+                    .map_err(Into::into)
+            },
+            maximum_port_relative_residual,
+            gate,
+        )
+    }
+}
+
+impl RadiationClosure {
+    fn driven_incident(
+        &self,
+        openings: &BoundOpenings<'_>,
+        driven_inward_flow_m3_s: &[C64],
+        maximum_port_relative_residual: f64,
+        gate: &CancelGate,
+    ) -> Result<Vec<C64>, RadiationError> {
+        poll(gate)?;
+        if !maximum_port_relative_residual.is_finite()
+            || maximum_port_relative_residual <= 0.0
+            || maximum_port_relative_residual >= 1.0
+        {
+            return Err(bad(
+                "finite positive physical port residual tolerance below one required",
+            ));
+        }
+        if driven_inward_flow_m3_s.len() != openings.driven_modes.len()
+            || driven_inward_flow_m3_s.iter().any(|&q| !finite(q))
+        {
+            return Err(bad(
+                "one finite complex flow per original driven mode required",
+            ));
+        }
+        let mut incident = vec![C64::ZERO; self.roots.len()];
+        for (&i, &q) in openings.driven_modes.iter().zip(driven_inward_flow_m3_s) {
+            incident[i] = q.scale(self.roots[i]);
+        }
+        Ok(incident)
+    }
+
+    fn solve_incident(
+        &self,
+        incident: &mut [C64],
+        gate: &CancelGate,
+    ) -> Result<(), RadiationError> {
+        if incident.iter().any(|&z| !finite(z)) {
+            return Err(bad("source power coordinates overflow"));
+        }
+        self.factor
+            .solve_with_cancel(incident, || gate.is_requested())
+            .map_err(RadiationError::Closure)?;
+        Ok(())
+    }
+
+    fn finish_response(
+        &self,
+        openings: &BoundOpenings<'_>,
+        driven_inward_flow_m3_s: &[C64],
+        interior: InteriorPortResponse,
+        wall_power: impl FnOnce(&[[f64; 2]]) -> Result<BoundaryLayerPower, RadiationError>,
+        maximum_port_relative_residual: f64,
+        gate: &CancelGate,
+    ) -> Result<RadiationResponse, RadiationError> {
+        let outward_flow_m3_s: Vec<_> = openings
             .radiating_modes
             .iter()
             .map(|&i| interior.inward_flow_m3_s[i].scale(-1.0))
@@ -670,8 +890,7 @@ impl PreparedRadiatingInterior<'_, '_> {
                 .map(|(&p, &q)| (q.conj() * p).re)
                 .sum::<f64>();
         let source_power_w = 0.5
-            * self
-                .model
+            * openings
                 .driven_modes
                 .iter()
                 .zip(driven_inward_flow_m3_s)
@@ -698,7 +917,7 @@ impl PreparedRadiatingInterior<'_, '_> {
             }
             scale = scale.max(pressure).max(flow);
         }
-        for (&i, &prescribed) in self.model.driven_modes.iter().zip(driven_inward_flow_m3_s) {
+        for (&i, &prescribed) in openings.driven_modes.iter().zip(driven_inward_flow_m3_s) {
             let error = (interior.inward_flow_m3_s[i] - prescribed).abs() * self.roots[i];
             let input = prescribed.abs() * self.roots[i];
             if !error.is_finite() || !input.is_finite() {
@@ -707,7 +926,7 @@ impl PreparedRadiatingInterior<'_, '_> {
             residual = residual.max(error);
             scale = scale.max(input);
         }
-        for (&i, &pressure) in self.model.radiating_modes.iter().zip(&exterior_pressure_pa) {
+        for (&i, &pressure) in openings.radiating_modes.iter().zip(&exterior_pressure_pa) {
             let error = (interior.pressure_pa[i] - pressure).abs() / self.roots[i];
             let exterior = pressure.abs() / self.roots[i];
             if !error.is_finite() || !exterior.is_finite() {
@@ -722,10 +941,7 @@ impl PreparedRadiatingInterior<'_, '_> {
                 "original interior/exterior port constraints exceed residual tolerance",
             ));
         }
-        let boundary_layer_power = self
-            .model
-            .interior
-            .boundary_layer_power(self.frequency_hz, &interior.amplitudes)?;
+        let boundary_layer_power = wall_power(&interior.amplitudes)?;
         let power_balance_residual_w =
             source_power_w + interior.boundary_source_power_w + interior.volume_source_power_w
                 - radiation_power_w

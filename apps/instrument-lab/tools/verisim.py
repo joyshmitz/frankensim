@@ -19,6 +19,7 @@ import hashlib, json, math, re, struct, subprocess, sys
 from pathlib import Path
 import numpy as np
 from PIL import Image
+from lab_spectrum import log_spectrum_db
 
 CAMPAIGN = REFS = OUT = Path(".")  # set by configure(); tools/diagnose.py imports this module
 SR = 48000
@@ -31,9 +32,12 @@ def r(v, d=5):
     return None if v is None or not np.isfinite(v) else float(f"{v:.{d}g}")
 
 
-def load(path: Path, channel=0):
-    """RIFF/WAVE reader for the encodings used here (16- and 24-bit PCM, 32-bit float); anything else refuses."""
-    b = path.read_bytes()
+def read_wav(path: Path, channel=0):
+    """Return native rate and samples (PCM16, PCM24 or Float32), without resampling."""
+    return decode_wav(path.read_bytes(), path, channel)
+
+
+def decode_wav(b, path, channel=0):
     assert b[:4] == b"RIFF" and b[8:12] == b"WAVE", path
     fmt = data = None
     i = 12
@@ -58,9 +62,15 @@ def load(path: Path, channel=0):
         x = np.frombuffer(data, "<f4").astype(np.float64)
     else:
         raise SystemExit(f"{path}: unsupported WAV encoding tag={tag} bits={bits}")
-    assert sr == SR, path
     # One channel only: averaging spaced microphones can cancel partials.
-    return x[: len(x) // ch * ch].reshape(-1, ch)[:, channel]
+    return sr, x[: len(x) // ch * ch].reshape(-1, ch)[:, channel]
+
+
+def load(path: Path, channel=0):
+    """Read the scorecard's 48 kHz WAV inputs; other rates still refuse."""
+    sr, samples = read_wav(path, channel)
+    assert sr == SR, path
+    return samples
 
 
 def highpass(x, f0=40.0, f1=70.0):
@@ -90,8 +100,8 @@ def onset(x):
     return max(0, int(np.argmax(env > thr)) - int(0.005 * SR))
 
 
-def segment(x, dur):
-    o = onset(x)
+def segment(x, dur, *, start=None):
+    o = onset(x) if start is None else start
     y = x[o:o + int(dur * SR)]
     y = np.pad(y, (0, int(dur * SR) - len(y)))
     env = np.convolve(np.abs(y), np.ones(96) / 96, "same")
@@ -272,19 +282,7 @@ F_LO, F_HI, ROWS = 40.0, 16000.0, 260
 
 
 def spec_db(x, cols=700):
-    n = 4096
-    hop = max(1, (len(x) - n) // (cols - 1))
-    win = np.hanning(n)
-    pad = np.concatenate([np.zeros(n // 2), x, np.zeros(n)])
-    frames = np.stack([pad[i * hop:i * hop + n] * win for i in range(cols)])
-    mag = np.abs(np.fft.rfft(frames, axis=1))
-    f = np.fft.rfftfreq(n, 1 / SR)
-    edges = np.geomspace(F_LO, F_HI, ROWS + 1)
-    out = np.empty((ROWS, cols))
-    for i in range(ROWS):
-        sel = (f >= edges[i]) & (f < edges[i + 1])
-        out[i] = mag[:, sel].max(axis=1) if sel.any() else np.array([np.interp(math.sqrt(edges[i] * edges[i + 1]), f, m) for m in mag])
-    return 20 * np.log10(out + 1e-12)
+    return log_spectrum_db(x, SR, cols, F_LO, F_HI, ROWS)
 
 
 def save(img, name):
@@ -307,20 +305,26 @@ def images(real, ours, pid):
             "f_lo": F_LO, "f_hi": F_HI, "span_db": span, "diff_range_db": 30}
 
 
-def encode(x, name):
-    tmp = OUT / "audio" / f".{name}.wav"
-    y = x.astype("<f4")
-    data = y.tobytes()
-    tmp.write_bytes(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " +
-                    struct.pack("<IHHIIHH", 16, 3, 1, SR, SR * 4, 4, 32) + b"data" + struct.pack("<I", len(data)) + data)
+def listening_wav(x):
+    data = x.astype("<f4").tobytes()
+    return (b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 3, 1, SR, SR * 4, 4, 32) + b"data" + struct.pack("<I", len(data)) + data)
+
+
+def encode_aac(wav, name):
     dst = OUT / "audio" / f"{name}.m4a"
     for codec in (["-c:a", "aac_at", "-b:a", "224k"], ["-c:a", "aac", "-b:a", "224k"]):
-        if subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp), *codec, "-movflags", "+faststart", str(dst)]).returncode == 0:
-            break
-    else:
-        raise SystemExit(f"ffmpeg could not encode {dst}")
+        if subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav), *codec, "-movflags", "+faststart", str(dst)]).returncode == 0:
+            return f"audio/{name}.m4a"
+    raise SystemExit(f"ffmpeg could not encode {dst}")
+
+
+def encode(x, name):
+    tmp = OUT / "audio" / f".{name}.wav"
+    tmp.write_bytes(listening_wav(x))
+    result = encode_aac(tmp, name)
     tmp.unlink()
-    return f"audio/{name}.m4a"
+    return result
 
 
 def sha(p: Path):

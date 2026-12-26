@@ -1,5 +1,159 @@
 # fs-bem CONTRACT
 
+## Structured volume boundary
+
+`panel3d::SpherePanels::from_structured_grid` samples the six sides of a
+right-handed grid at integral strides dividing the cell counts. The last
+index varies fastest. Winding follows logical axes, diagonal length uses
+physical coordinates, and panel vertices retain the original field indices.
+The caller owns orientation and absence of folds at the chosen resolution.
+G1/G3 checks flux volume and winding after shear, rotation, translation and
+unequal coarsening. This does not bound the geometric error of coarsening.
+
+The real velocity rows for aperture and iterative wall impedance use
+`fs_phs::harmonic::impedance::surface_effort` to project each pressure
+solution in panel order. The original real basis and the real part of a
+stored complex-real basis use the same law and cancellation points.
+
+## Reciprocal regular-pair integration
+
+The reciprocal Galerkin regular-pair integral uses a square root when the
+squared quadrature distance is normal and scaled `hypot` otherwise. The real
+Helmholtz remainder evaluates one deterministic half-angle sine/cosine pair
+and retains the small-argument derivative series and coincident-node value.
+The quadrature, pair accumulation order, and power and reciprocity checks
+follow the same native operator.
+
+## Restoring a local radiation solve
+
+`helmholtz::restore_radiation_batch` takes panel pressures and condition
+estimates. `reciprocal_radiation::Prepared::restore_batch` takes the complete
+P1/P0 coefficients and backward residuals. The caller must verify the source,
+solver and file integrity before reuse. Both paths recompute surface work.
+The reciprocal path also checks outgoing flux. Neither repeats factorization
+or certifies the saved diagnostics. G4 checks batch refusal and retry.
+
+## Closed cylinder (`closed_cylinder`)
+
+`panels` constructs an oriented polar triangle mesh for a cylinder in
+metres. Region tags distinguish both end caps from the wall, and the
+caps and wall use identical rim vertices. It admits the panel count
+before allocating the boundary. Downstream panel and geometry owners
+check facet validity and closure. G0 and G3 tests compare the faceted
+volume to the regular polygon prism and verify the existing floor-image
+orientation and frequency bounds. This supplies no guarantee of acoustic
+accuracy from geometry alone.
+
+## A vibrating body of revolution (`revolved_radiation`)
+
+`RevolvedBody::new(outline, highest_k, refinement)` takes the half outline of
+a closed body, (radius, height) in metres, from the lower end of the axis to
+the upper one. `loads(k, motions)` returns, for each angular order,
+`int shape_r p_s dS / (rho c)` in square metres between the normal
+velocities given at its nodes: one end of a can, a bell, a buoy, a film over
+a tube. The time factor is `exp(-i w t)`, so a moved mass is a negative
+imaginary part. The surface equation is solved on the outline together with
+zero pressure at points inside (Schenck's CHIEF), in the least-squares
+sense. The resistance is found from the surface and from the far field; a
+frequency at which the two disagree is refused, and so are an outline that
+is open or runs the wrong way round, a wavenumber above the declared one,
+and more unknowns than `MAX_NODES`.
+
+G1: a sphere meets the exact spherical waves, also at the resonances of its
+inside, and a small can with a moving end is a point source. G3: the two ends
+of a can answer each other alike, the power that leaves arrives far away, and
+a finer outline changes little. A uniform pressure at `k a = pi` satisfies
+the surface equation of a sphere and is refused only by the points inside.
+No claim: an open body, a floor or a second body nearby, losses in the gas,
+motion along the surface. `examples/revolved_head_radiation.rs` tabulates the
+shapes of a stretched film over one end of a closed cylinder.
+
+## Forward and reverse boundary pressures
+
+`helmholtz::bc::incident::UniformVolumePort` distributes a coherent
+outward flow equally over source points. The mean of the external pressures
+is conjugate to that total flow. Its rigid-wall drive cancels incident
+normal velocity at the centroids, including the reactive term. G1 compares
+an elliptical vent against the full Cartesian monopole field and checks
+the work of a linear pressure field. The 19-point `ellipse_points` rule
+represents a uniform opening approximately. Neither the point sources'
+singular self load nor a finite piston in a baffle is included. The caller
+checks that all sources are outside the scattering body.
+
+`BemObservation::plain_cbie_sample` restricts the routed pressure and
+gradient calculation to the geometric conventional integral-equation band.
+`reciprocal_pressure` applies a unit monopole at an admitted receiver,
+solves the rigid scattering problem independently and integrates total
+surface pressure against each signed normal trace. Both paths refuse
+unrouted geometry and out-of-band frequencies. Their agreement checks
+reciprocity at that mesh resolution. The two discrete operators can
+agree and still share spatial error. G1 compares both to an analytic
+pulsating sphere on two meshes.
+
+`helmholtz::locally_baffled_pressure` is a centroid comparison for the
+forward half-space of each active panel, with coherent summation over
+the supplied receiver and image points. G1 checks phase cancellation,
+the rear half-space and a singular receiver. It omits mutual scattering
+and diffraction and cannot certify the full boundary solution.
+
+## Unified exterior-observer service (`exterior_observer`)
+
+- `ExteriorLoadRealization::from_exterior_modes` connects signed panel and
+  opening velocities on one quadrature to a common radiation load. Supply
+  positive exterior Dirichlet-to-Neumann eigenvalues λ [1/m] and real traces
+  whose area Gram differs from identity by at most 1e-6 per entry. The
+  port projection of each trace is g. Its impedance is
+  `ρ c g gᵀ s / (s + c λ)`. At low frequency this includes the mutual mass
+  `ρ g gᵀ / λ`. Exclude the corresponding outer end from the duct inertia.
+  For a baffled source use the radiating side's area once. Port signs
+  follow outward normal velocity. The caller owns trace geometry, spatial
+  convergence and the duct split.
+  In the shared pole basis `x' = u − c λ x`, the stored energy per trace is
+  `ρ c² λ (gᵀ x)² / 2` and the outgoing power is `ρ c (gᵀ x')²`.
+  The same KYP checks apply even when opposite velocities cancel exactly.
+  This dense path takes at most the lesser of the caller's state budget and
+  256 states (ports times traces). It is exact for spherical breathing.
+  For other shapes it is a first-order outgoing approximation. It supplies
+  no listener transfer or diffraction accuracy guarantee. G1 and G3 in
+  `fs-couple/tests/exterior_observer.rs` cover the breathing sphere,
+  cancellation and energy exchange in a two-port vented enclosure.
+- `exterior_observer::ExteriorObserverService::{prepare, prepare_cached}` provides
+  one unified service mapping a radiating surface (`AnalyticSphere`, `PlanarBaffled`,
+  or `ClosedBody`), acoustic `Medium`, strictly increasing angular frequency grid,
+  and ordered `ListenerSet` to:
+  1. a KYP-certified passive state-space structural radiation load
+     (`ExteriorLoadRealization`, `P = P^T >= 0`, `K(P) >= -1e-9 ||K(P)||_F`) fitted
+     after conjugating `fs-bem`'s `e^{-i omega t}` operators once onto `fs-vfit`'s
+     `s = +i omega` axis;
+  2. frequency-domain structure-to-listener pressure transfer matrices `H(omega)`
+     (`ExteriorObserverBundle::receiver_pressures_at_freq`); and
+  3. an explicit `ExteriorValidityRecord` recording chosen backend (`AnalyticSpherical`,
+     `PlanarBaffledRayleigh`, `ClosedBodyReciprocalGalerkin`, `ClosedBodyBemGeometryPolicy`,
+     or `ClosedBodyBemBurtonMiller`), band `[omega_min, omega_max]`, `max_ka`,
+     reciprocity defect, minimum sampled resistance eigenvalue, fit error, and
+     geometry/medium fingerprints.
+- Compact low-`ka` negative-power collocation floors are never masked by fabricating
+  artificial bulk damping: raw BEM operators must pass modal passivity admission
+  (preferring `ClosedBodyReciprocalGalerkin` below the slab Dirichlet bound when a
+  variational budget is supplied), and explicitly active rational loads are refused
+  with `ExteriorObserverError::NonPassiveLoad`.
+- All expensive operators are stored and retrieved via a content-addressed
+  `ExteriorCacheStore` (`InMemoryExteriorCache` in L3, key schema aligned with
+  `fs-ledger::operator_cache::OperatorCacheKey` covering backend, version, geometry
+  fingerprint, medium state, frequency grid, listener set, and fit/quadrature options)
+  with deterministic IEEE-754 little-endian encoding and 32-byte BLAKE3 MAC
+  verification (`to_sealed_bytes` / `from_sealed_bytes`); corrupt cache entries are
+  detected and recomputed deterministically.
+- `ExteriorObserverBundle::{reduce_load_order, reduce_load_to_tolerance}` performs
+  passivity-preserving pole order reduction with exact KYP re-certification, explicit
+  max/RMS impedance discrepancy against the sampled reference, and recorded dense
+  step-cost speedup `(n_before / n_after)^2`.
+- Verified in `crates/fs-bem/tests/exterior_observer.rs` (pulsating and oscillating
+  sphere vs closed form on both analytic and 80-panel 3D BEM; compact quadrupole
+  mode passivity + active-model refusal; bitwise cache hit replay, corruption
+  recovery, and medium invalidation; baffled timpani-like membrane order reduction
+  and tolerance-driven reduction).
+
 ## Physical sources inside a transmitting fluid inclusion
 
 `helmholtz::transmission::FluidInterface::radiate_internal_field` binds
@@ -960,16 +1114,63 @@ There are two routes, and neither is symmetrized, clipped or loaded:
 - `Galerkin` uses the reciprocal P1/P0 velocity ports, within their restricted
   band.
 
+When the Galerkin velocity-port projection reaches a relative transpose
+defect of `1e-12`, remaining frequency work can fund one refinement pass
+using its existing factor. The solver computes a compensated residual of the
+original scaled system, corrects each source field, and repeats the original
+backward and outgoing-flux checks. It projects the corrected fields in
+source order and uses the result when it improves the measured reciprocity.
+
 Each row reports two measured quantities:
 - `reciprocity_defect = ||Z - Z^T||_F / ||Z||_F`;
 - `passivity_margin`, the smallest eigenvalue of `(Z + Z^H)/2` over
   `||Z||_F`.
+
+The aperture calculation uses `fs_phs::harmonic::impedance::power_form`
+on the original sample, including imaginary cross-port terms. A malformed
+or unrepresentable form returns undefined diagnostics (NaN).
 
 `volume_gains[a] = SUM_i A_i shape_a(i)` [m³ per m/s] converts generalized
 velocity to volume flow. `acoustic(row)` returns the acoustic matrix
 `Z[a][b] / (q_a q_b)` [Pa s/m³] and refuses a zero gain. For indicator shapes
 it maps volume flows to aperture-mean pressures. This is the coupled load that
 fs-duct `CoupledTermination` takes.
+
+`aperture::multipole` offers an opt-in compact bake on retained triangles.
+It integrates the signed P0 traces through degree three and recovers a static
+body-reaction matrix from two separated, low-frequency Galerkin rows. Modes
+with the same reference point and normal share an aperture chart. The diagonal
+and all cross terms within that chart use distributed quadrature for the regular
+Green term at every degree. Distinct charts require disjoint support balls.
+A quadrature-pair budget bounds the preparation. The resistance is a positively
+weighted angular Gram. The geometry screen requires kD ≤ 1 and kb ≤ 0.1, where
+D bounds the separation of all points in the declared supports and b is the
+largest support radius about its declared center.
+
+`combine_galerkin_references` composes separately solved frequency banks on
+the same surface, ordered aperture traces, medium and angular refinement. It
+rejects duplicate frequencies and mismatched references. The combined bank
+sorts the original matrix and diagnostic words by frequency and binds the new
+band declaration, so adding an anchor or hold-out requires solving only the
+new frequency.
+
+`PreparedApertureMultipoles::qualify` requires the same reference artifact and
+strict full complex Frobenius error below the supplied ceiling (at most 1e-2)
+at each held-out frequency. `QualifiedApertureMultipoles::bake_or_galerkin`
+returns an ordinary `ApertureImpedance`. It uses the compact model for requests
+consisting entirely of qualified exact frequency words on the same ordered
+geometry and gas. Every other request goes through the original Galerkin
+route. The sample check establishes pointwise error and passivity.
+Continuous-band accuracy and time-domain realization require separate checks.
+
+`PreparedApertureMultipoles::qualify_with_resistance` also compares a
+caller-selected principal resistance block with every held-out row. It scales
+the real matrix by a positive diagonal congruence determined from the upper
+anchor. A mode is scaled when both anchor diagonals exceed `1e-12` times
+the Galerkin anchor impedance norm. The artifact reports the selected block
+and its maximum relative Frobenius error. Its distinct declaration binds the
+block, tolerance and scales. The comparison bounds the block norm. Individual
+drive directions, especially weak modes, need separate power checks.
 
 `baffled_piston_array_impedance` covers coplanar baffled circular pistons.
 - Self terms are the closed-form face impedance times the piston area.
@@ -979,21 +1180,45 @@ fs-duct `CoupledTermination` takes.
   pistons are refused.
 
 The tests check the following:
-- **G2, two pistons:** the mutual term matches the exact King
-  (Hankel-transform) representation, with its tail bound, within 1e-4 for
-  kd in [0.5, 20] and ka <= 2. Measured agreement is 1e-12 to 1e-10.
-  Pritchard's series itself is not evaluated.
+- **G2, two pistons:** both mutual entries match Pritchard's series for
+  identical pistons (DOI 10.1121/1.1908199) within 1e-4 for the sampled
+  kd in [0.5, 20] and ka <= 2. The test evaluates total-order cutoffs
+  16, 32 and 64 and checks the final step against 1e-8 relative. The
+  independent King (Hankel-transform) integral with its tail bound also
+  checks equal and unequal radii. Both self terms match the closed-form
+  face impedance times area within 1e-10 relative.
 - **G0, reciprocity and passivity:** pistons and Galerkin meet both at
   roundoff. The partitioned-sphere sum is compared to the pulsating sphere
   for both routes.
-- **G1, ladder:** a closed equal-area-faceted tube (two wall holes plus the
-  mouth) runs on a 4-rung ladder of 360 / 1488 / 5856 / 23232 panels. The
+- **Declaration, cap and repeatability:** the same input repeats the
+  declaration and matrix bits. A reference-plane change updates the
+  declaration and preserves the original velocity-field matrix. Changes
+  to shape, geometry, band or medium update both. At the field cap a
+  cancelled request reaches the cancellation check. Cap plus one refuses
+  at admission.
+- **G1, uniform baseline:** a closed equal-area-faceted tube (two wall holes
+  plus the mouth) runs on a 4-rung ladder of 360 / 1488 / 5856 / 23232 panels. The
   fourth rung routes past the dense cap.
   - It converges monotonically at a consistent observed order of about
     h^1.25: successive Frobenius steps 2.1e-2 / 8.6e-3 / 3.6e-3, ratios 2.4
     (trj b187). The piston velocity jumps at every aperture edge.
-  - The bead's 1e-3 G1 target is NOT met at these rungs.
+  - The estimated finest errors are 2.65e-3 at 500 Hz and 2.50e-3 at 2 kHz.
   - Collocation and Galerkin also converge together on a partitioned sphere.
+- **G1, local aperture refinement:** `refine_aperture_supports` bisects
+  edges that separate zero and nonzero values in caller-selected aperture
+  fields and an explicit number of adjacent face rings. Neighboring
+  triangles sharing a split edge are subdivided conformingly. Children stay
+  on their original facets and retain their parent's piecewise-constant
+  velocity values in every aperture field. The reference planes and normals
+  carry through. Missing, open, and inconsistent triangle topology, invalid
+  field selections, panel budget exhaustion, and cancellation refuse.
+  `locally_refined_aperture_body_panel_ladder` (ignored by default; release) uses this mesh path for the tube's two
+  wall ports at 500 Hz and 2 kHz. The 5,856 / 6,480 / 7,808 / 10,544 /
+  16,096-panel ladder and the independently refined 20,256-panel mesh retain
+  positive passivity margins on every row. The local error estimates are
+  8.24e-5 and 8.20e-5, and the independent mesh differences are 5.50e-4 and
+  6.81e-4 at 500 Hz and 2 kHz, respectively. Both checks use the same
+  `1e-3` relative Frobenius target for this fixture.
 - **Duct-network wiring:** `aperture_matrix_terminates_a_duct_network`
   terminates the coarse tube's plane-wave bore at its two holes and mouth
   through one coupled load. It checks `Re Z_in >= 0` on a 121-point
@@ -1665,9 +1890,15 @@ unchanged pressure/velocity arithmetic. Closed Robin geometry requires retained
 outward, conforming closed triangles; topology admission reuses `near_field`.
 The dense row pair and LU are the existing owner; `.109` supplies FMM/GMRES,
 preconditioning, original-equation residuals, cancellation/checkpoints and work
-receipts. `solve_radiation_bc_auto` selects it above 8192 panels. Preconditioning
-continues to use the rigid near blocks; it does not replace the Robin operator
-or its residual. Plane-wave scattering supplies the incident Robin datum to
+receipts. `solve_radiation_bc_auto` selects it above 8192 panels. For local Robin
+admittances (`Admittance::Local` with nonzero `beta`), same-leaf block-Jacobi
+right-preconditioner blocks are assembled from `A_ij + i*k*beta_j*B_ij` (`S`
+from the near rule's table when present and `D'` from its centroid adjoint
+entries, matching `B`); zero admittance (`Rigid` or all-zero `beta`) remains
+bitwise identical to the rigid path, and nonlocal `BoundaryOperator` laws keep
+the rigid near blocks because their near coupling is caller-owned. In all cases
+preconditioning never replaces the Robin operator or its recomputed residual.
+Plane-wave scattering supplies the incident Robin datum to
 the same equation; wall absorption uses the total incident+scattered pressure,
 while the outgoing field remains the scattered trace. Reported surface work is
 not an independent far-field accuracy certificate. The inherited dense solve
@@ -2571,6 +2802,85 @@ zero-impedance wall retains its finite pressure-release limit in the iterative
 reflection owner. The observation window still has no authority to extend a
 physical loading domain.
 
+### Native aperture observation scenes
+
+The `wall_binding` value `projected_with_end_rim` uses projected wall apertures
+and meshes a centred end aperture with a fitted rim. Its driven disc has the
+declared area and the surrounding annulus is rigid. The same binding works
+with local wall refinement, `bake`, and `harmonics`.
+
+The `projected_aligned` binding uses the fitted rim and places axial stations
+at profile knots and the boundaries of merged aperture windows. The declared
+aperture step bounds spacing inside each window. The background step bounds
+spacing elsewhere. The initial wall and both caps count toward the declared
+panel budget before the lathe allocates triangles. The same wall-refinement
+row applies to this binding in `bake` and `harmonics`.
+
+The `reobserve_apertures` example reads optional `solver` and
+`obstacle_triangle` rows in the existing body TSV. A solver row gives the
+route (`iterative` or `directional`), the interpolation order or directional
+tolerance, the leaf capacity, and the GMRES tolerance. Omitting that row
+selects the original dense observer. The `iterative` route accepts optional
+M2L and near-pair cache budgets in bytes, in that order. The existing caches
+reuse evaluated kernels when they fit the declared budgets. Each obstacle row
+supplies nine coordinates in metres, in outward vertex order. Each component
+is a closed, non-self-intersecting solid. Scene preparation checks for crossing,
+touching and nesting between components with the shared exact triangle
+predicate and the mesh bounding-volume tree. An optional `obstacle_clearance_m`
+row imposes a positive, inclusive triangle-surface gap in metres.
+
+`bake` and `harmonics` append the obstacle triangles to the lathed geometry,
+extend the original aperture velocity traces by zero, and bind the complete
+surface to the existing iterative observer with a rigid wall law. That owner
+admits the combined panel count, closed winding, receiver clearance and
+band resolution. The full surface and solver are part of the operator hash.
+The iterative solver spends the declared thread budget inside each frequency
+solve. A refused solve yields no transfer sample.
+
+`harmonics --sh-order L` projects the retained solution with the same
+complex aperture-flow drives as the receiver pressure. Its `sh` rows hold
+peak Pa·m in the existing orthonormal complex basis and include the angular
+power fraction retained per partial. `--sh-kernel-evaluations N` declares
+the per-partial far-field budget, which defaults to 20 million. This budget
+is separate from the adaptive near-receiver work envelope and the angular
+convergence check. The existing `bake` and `replay` commands carry the
+scene-bound receiver transfers through the same FIR declaration.
+
+`harmonics` and `replay` accept v1 aperture taps, v2 labium taps and v3
+`--mouth-work` taps from `music_render wind`. Only signed aperture flows
+drive pressure. The reader skips both labium lengths in v2 and v3 and
+all 18 diagnostic values in v3, including the inward inlet flow. Each tapped
+node must bind exactly once to a distinct patch. `MOUTH` resolves to the
+declared mouth node. With `harmonics --contributions`, each `contribution`
+row gives partial number, frequency in Hz, receiver, patch, RMS Pa and phase
+in radians in the same convention as `pressure`. Sum these as complex
+pressures to recover the total. The sum of magnitudes bounds that total.
+
+The PF-661 inputs under `data/instruments/descriptions/flute/exterior` pair
+`pf661-body.tsv` and `pf661-receivers.tsv` with the corresponding
+`pf661-bind-{d4,g4,a5}.tsv` for the opening-losses performances. These
+describe an approximate rigid cylinder and flush apertures. The coarse
+mesh alone establishes neither convergence nor measured flute directivity.
+Re-observation holds the solved bore and jet fixed and cannot change the
+radiation load that produced those flows.
+
+The optional `bake --samples` cache binds the unwindowed transfer rows to
+the operator, ordered receiver positions and frequency grid. The v2 cache
+uses exact coordinate bits and checks the declared channel count. V1 caches
+require a fresh bake into a new sample path.
+
+A `rigid_floor` row supplies a point on the plane, a unit normal into the
+fluid, and a positive clearance in metres. The physical panels must meet that
+clearance, and the receivers may lie in the physical half-space or on its
+boundary. The observer reflects the complete scene and sums the real and
+image responses in one symmetric solve. This realizes the rigid half-space
+Green function through the existing free-space operator, with both sets of
+panels counted against the current limit. The velocity trace integrates to
+one across both sets during the solve. The observer doubles its pressure
+transfer and directivity amplitudes to represent one unit of flow on the
+physical aperture. Spherical harmonics describe the even continuation in the
+original coordinate system. The floor operator has its own sample identity.
+
 ## Reciprocal complete source loads and matched receiver transfers
 
 `modal_loading::modal_radiation_loading_reciprocal` exposes the existing
@@ -2593,6 +2903,11 @@ that does not decode completely refuses, and nothing is solved behind it; a
 store's own failure is `ModalLoadingError::Store`. The key cannot see a change
 to the solver, so a store holds one build's solves.
 
+Geometry, cache capacity and complete source work are admitted before static
+integration. A complete kept sweep replays its checked rows using only that
+admitted geometry. A missing entry triggers one static preparation reused by
+the rest of the sweep. The reported cache size is its logical cold requirement.
+
 `observation_transfers::ReciprocalBemObservation` observes the same retained
 P1 pressure and P0 auxiliary density through the original adaptive near-field
 receiver, including pressure gradients from that field's particle velocity.
@@ -2600,8 +2915,8 @@ It reuses the existing source/receiver declaration and causal FIR realization.
 Cross-wired declarations, out-of-band requests, original geometry/resonance
 exclusions, work limits and cancellation refuse. The existing continuum and
 finite-band limitations remain; algebraic reciprocity does not establish
-measured acoustic accuracy. Focused original-owner equality regressions are
-authored; native execution remains pending.
+measured acoustic accuracy. The complete receiver source solve budget is
+checked before the static pair tables are allocated.
 
 ## Source-owned molecular exterior reaction and receivers
 
@@ -4714,3 +5029,63 @@ standalone solve, near-block inverse and receipt arithmetic remain unchanged.
 The full joint structural/FMM tests in fs-couple exercise these methods with
 exact bare mechanical resonance, independent sphere refinement, directional
 full-Triangle dense comparison, dark modes, resource refusal and cancellation.
+
+### Phase E3 Acoustics Formulation Ladder Gate (`e3.acoustics`, `frankensim-ext-acoustics-core-0ja4`)
+
+`crates/fs-bem/tests/acoustics_core_e3.rs` and
+`tests/e2e/new_domains/contributions/0ja4/e3.toml` wire the repointed
+`e3.acoustics` release gate over the landed production owners (`fs-duct`,
+`fs-bem::helmholtz`, `fs-bem::reciprocal_radiation`, and `fs-duct::convected`)
+per OD10 / music plan v8 §11 without creating a duplicate `fs-acoustics` crate.
+The gate verifies:
+- 1-D lossless cylinder cotangent/tangent oracles (`< 1e-10`), Zwikker-Kosten
+  `WideTube`/`Bessel` passivity (`Re Z_in > 0`, `Im k > 0`), and exact
+  Levine-Schwinger, multimodal flanged-pipe, and Bessel-Struve baffled-piston
+  radiation loads;
+- exterior Helmholtz BEM pulsating-sphere impedance and radiated-power roundoff
+  enclosure (`ka = 1.0`), Burton-Miller interior-Dirichlet resonance rescue at
+  `ka = pi` against `PlainCbie` (`> 5x`) and `BurtonMillerWrongAlphaSign`
+  (`> 2x`);
+- symmetric P1/P0 Galerkin discrete bilinear transpose reciprocity (`< 1e-10`),
+  non-confusion with Hermitian symmetry (`Z != Z^*`), and First-Law outgoing
+  flux balance (`flux_balance < 1e-8`, `backward_residual < 1e-10`);
+- subsonic uniform-flow convected duct Doppler wavenumbers (`< 1e-14`) and
+  Myers disturbance-power conservation (`< 1e-12`) separated by `(1 + M)^2`
+  from stationary pressure-volume work;
+- independent bitwise BLAKE3 replay and 6/6 hostile typed refusals
+  (`TooNarrow`, `RadiationKaTooLarge`, `TooCoarse`, `ShapeMismatch`,
+  supersonic/cut-on convected `BadParameter`, and cooperative `Cancelled`).
+Interior 3-D volume acoustics (M2.4/M2.5), psychoacoustic calibration metrics
+(`fs-psycho`), and NAFEMS R0083 / NASA CAA G2 benchmark decks remain explicitly
+scoped outside this single-crate `fs-bem` gate.
+
+### Adaptive Greedy AAA Radiation-Load Frequency Sweep (`radiation_bake::adaptive_aaa`)
+
+- **Claim**: `bake_radiation_load_adaptive` and `bake_radiation_load_adaptive_with`
+  accelerate dense Helmholtz radiation-load frequency sweeps using an
+  overdetermined, conjugate-symmetric barycentric AAA rational interpolant
+  (solved via `fs_la::factor::svd_jacobi` in `fs-bem`'s `e^{-i omega t}`
+  convention) guided by two-order model discrepancy plus a 50x passivity-dip
+  risk weight. Every target wavenumber is pre-checked against `GeometryPolicy`
+  (never extrapolating past `TooCoarse`). Interpolated rows are admitted only
+  after independent held-out midpoint **real BEM solves** clear `rel_tol` and
+  all rows clear `passivity_rel_tol`. Every row records explicit
+  `AdaptiveRowProvenance::{DirectSolve, RationalInterpolated { max_checkpoint_rel_err }}`
+  so interpolated estimates are never laundered as direct solves.
+- **Refusals**: Typed `AdaptiveBakeError::{Helmholtz, Iterative, InvalidOptions, VerificationBudgetExhausted}`
+  — exhausting `max_direct_solves` before held-out verification passes refuses
+  loudly instead of publishing unverified rows; `bake_radiation_load_iterative_recycled`
+  and `bake_radiation_load_adaptive_iterative_recycled` compose the AAA sweep
+  with `solve_radiation_iterative_recycled` (clearing the recycled subspace at
+  any `PlainCbie`/`BurtonMiller` formulation boundary) and propagate
+  `IterativeError` / `CancelGate` refusals verbatim.
+- **No-claim**: Cannot detect an arbitrarily narrow unseeded resonance hidden
+  strictly between both initial anchors and held-out checkpoints; callers with
+  known sharp modal frequencies should supply `AdaptiveBakeOptions::seed_indices`.
+
+### Reusable 3D Exterior FMM Operator, GCRO-DR Recycling & H-Matrix Inverse (`panel3d`, `helmholtz::iterative`)
+
+- **Claim**: `PreparedExteriorFmm` builds the three gradient-component `fs_fmm::Fmm` octrees once per `SpherePanels` surface and reuses them across every matvec, transpose matvec, GMRES solve (`solve_exterior` now routes through it automatically), GCRO-DR recycled solve (`solve_onset_recycled` / `solve_rhs_recycled` carrying `RecycledSubspace` and cooperative `Cx` cancellation with verbatim `BemError` propagation), and surface-velocity query with bit-identical outputs to the stateless FMM path. `ExteriorHMatrix::build` compresses the nonsymmetric 3D exterior Laplace BEM inverse via `fs_solver::HMatrixInverse::build_general` over panel centroids and supports zero-allocation multi-onset iterative refinement (`solve_onset_refined`) plus `Precond` composition. In `helmholtz::iterative`, `IterativeRadiation::solve_recycled`, `IterativeRadiation::solve_recycled_controlled`, and `solve_radiation_iterative_recycled` wire opt-in `fs_solver::GcroDrState` + `RecycledSubspace` Krylov recycling across frequency sweeps and multi-RHS solves on the right-preconditioned Burton–Miller / PlainCBIE operator with exact `CancelGate` polling, parked tile-pool reuse, zero-drive silence handling, and fail-closed non-convergence refusal while leaving default `solve_radiation_iterative` bit-identical.
+- **Refusals**: Typed `ExteriorSolveError` / `ExteriorHMatrixError` / `IterativeError` for invalid geometry/freestream/tolerance/GCRO-DR budgets, `HMatrixError` rank/memory/oracle budgets, `BemError::Cancelled` / `IterativeError::Cancelled` on cooperative cancellation, and `IterativeError::NotConverged` without publishing unconverged pressures.
+- **No-claim**: Retains the existing screening-grade constant-source centroid discretization and FMM order fidelity; `ExteriorHMatrix` targets smooth elliptic Laplace exterior kernels (not high-frequency oscillatory Helmholtz operators), and `solve_radiation_iterative_recycled` does not claim unconditional matvec reduction across disjoint resonance crossings (stale subspaces discard automatically via `GcroDrConfig::stall_discard_ratio`).
+

@@ -40,8 +40,8 @@ use fs_thermal::enthalpy::CellId;
 use super::{
     IDS, LINK, R, bindings, controls, electrical, key, materials, native, parameters, point,
 };
-use crate::common;
-use crate::kernel::{CELLS, enthalpy_at, timeline, with_cx};
+use super::common;
+use super::kernel::{CELLS, enthalpy_at, timeline, with_cx};
 
 /// A loss channel's resistance, resolved as the module resolves it: the
 /// receiving cell's card at the phase state of the temperature the channel's
@@ -165,6 +165,14 @@ fn module_run(fixture: &Fixture, (cards, curves): Materials, dt_s: f64, steps: u
             || false,
         )
         .unwrap();
+    let mut solve = controls();
+    if fixture.from_cards {
+        // R(T_end) feeds the cell residual back into the next interval's heat.
+        // Resolve both cells below the 3e-14 J comparison budget without
+        // relying on the inner Krylov solve to overshoot its forcing target.
+        solve.newton.absolute_tolerance = 1e-14;
+        solve.cell_energy_tolerance_j = solve.newton.absolute_tolerance;
+    }
     let mut rows = Vec::new();
     for k in 1..=steps {
         let next = network
@@ -175,7 +183,7 @@ fn module_run(fixture: &Fixture, (cards, curves): Materials, dt_s: f64, steps: u
                 fixture.current_a,
                 electrical(),
                 16,
-                controls(),
+                solve,
                 &[0.0; 2],
                 || false,
             )

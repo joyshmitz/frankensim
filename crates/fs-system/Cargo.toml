@@ -13,7 +13,15 @@ layer = "L3"
 [features]
 # Owner slices: tests that compose real physics owners on the kernel. Off by
 # default so that the kernel's own tests build nothing but the kernel.
-slices = ["dep:fs-mbd", "dep:fs-thermal"]
+slices = ["process-slices", "mbd-slices", "fs-gas/component", "dep:fs-contact", "dep:fs-dcontact", "dep:fs-em", "dep:fs-material", "dep:fs-thermal", "dep:fs-tribo"]
+# Lightweight process unit-operation slice (fs-gas ReactionVolume/MembraneSeparator + fs-porous AdsorptionBed).
+process-slices = ["dep:fs-gas", "fs-gas/process-component", "dep:fs-porous"]
+# Lightweight MBD mechanism slice (fs-mbd rotational gear/backlash/clutch Components).
+mbd-slices = ["dep:fs-mbd"]
+# Generic multi-component dynamic mechanism families (nozzle rocket, four-stroke, hoist arrest, cam shuttle, planar rover).
+mechanism-systems = ["mbd-slices", "dep:fs-alloc", "dep:fs-ga"]
+# Generic multi-body contact, articulated arm manipulation, and bipedal locomotion systems.
+locomotion-systems = ["mechanism-systems", "dep:fs-contact", "dep:fs-geom", "dep:fs-query", "dep:fs-scene", "dep:fs-time", "dep:fs-tribo"]
 # Source-owned nonlinear electrical storage; keeps the default kernel small.
 constitutive = ["dep:fs-phs"]
 # Complete source-owned port-Hamiltonian blocks with a physical heat outlet.
@@ -21,27 +29,78 @@ phs = ["dep:fs-phs"]
 # Owner slice for the linear modal structure of fs-nlmodal, kept apart from `slices` so that
 # neither build pulls in the other's owners.
 modal-slices = ["dep:fs-nlmodal"]
+# Owner slice for modal circular plates (TensionedDisk + slice_window -> ModalStructure).
+plate-slices = ["slices", "modal-slices", "dep:fs-plate", "dep:fs-modal"]
+# Owner slice for 3-D finite-element thermal conduction (ConductionBody + mapped_contact).
+conduction-slices = ["slices", "dep:fs-alloc", "dep:fs-conduction"]
+# Owner slice for 3-D voxel conjugate heat transfer (fs-lbm::conjugate::component::VoxelChtDomain).
+cht-slices = ["slices", "dep:fs-alloc", "dep:fs-lbm"]
+# Owner slice for thermo-elasto-plastic solids (fs-solid::thermoelastic_bar::ThermoelasticPlasticBar).
+solid-slices = ["slices", "dep:fs-solid"]
+# Owner slice for on-the-fly dynamic impact fracture composing fs-solid::brittle::impact_split with fs-mbd::assembly.
+fracture-slices = ["slices", "solid-slices", "dep:fs-ga", "dep:fs-geom", "dep:fs-query", "dep:fs-rep-mesh"]
+# Owner slice for lumped nuclear point-reactor fuel (fs-nuclear::component::PointReactor + HeatCapacity).
+nuclear-slices = ["slices", "dep:fs-nuclear"]
+# Owner slice for aerodynamics: 6-DOF flight bodies (RigidBody + LiftingSurfaceComponent) and axial rotors (RotorComponent).
+aero-slices = ["slices", "mbd-slices", "dep:fs-wing", "dep:fs-airscrew", "dep:fs-airfoil"]
+# Owner slice for L3 kinematic linkages/cams (fs-kinematics) and rotating-machinery diagnostics (fs-machine).
+machine-slices = ["dep:fs-kinematics"]
+# Passivity-checked Loewner MOR component adapter wrapping fs-vfit::loewner (L3 -> L3).
+loewner-mor = ["dep:fs-vfit"]
+# Exact 128-bit rational simulation clock schedule builder and stepping on MultiratePlan.
+rational-clock = ["dep:fs-time"]
 
 [dependencies]
 fs-adjoint = { path = "../fs-adjoint" }
+fs-airfoil = { path = "../fs-airfoil", optional = true }
+fs-airscrew = { path = "../fs-airscrew", features = ["component"], optional = true }
+fs-alloc = { path = "../fs-alloc", optional = true }
 fs-blake3 = { path = "../fs-blake3" }
+fs-conduction = { path = "../fs-conduction", features = ["component"], optional = true }
+fs-contact = { path = "../fs-contact", features = ["component"], optional = true }
+fs-dcontact = { path = "../fs-dcontact", features = ["component"], optional = true }
+fs-em = { path = "../fs-em", features = ["component"], optional = true }
 fs-evidence = { path = "../fs-evidence" }
 fs-exec = { path = "../fs-exec" }
+fs-ga = { path = "../fs-ga", optional = true }
+fs-gas = { path = "../fs-gas", optional = true }
+fs-geom = { path = "../fs-geom", optional = true }
+fs-kinematics = { path = "../fs-kinematics", optional = true }
 fs-la = { path = "../fs-la" }
+fs-lbm = { path = "../fs-lbm", features = ["component"], optional = true }
+fs-machine = { path = "../fs-machine" }
 fs-matdb = { path = "../fs-matdb" }
+fs-material = { path = "../fs-material", features = ["component"], optional = true }
 fs-math = { path = "../fs-math" }
 fs-mbd = { path = "../fs-mbd", optional = true }
+fs-modal = { path = "../fs-modal", optional = true }
 fs-nlmodal = { path = "../fs-nlmodal", optional = true }
+fs-nuclear = { path = "../fs-nuclear", features = ["component"], optional = true }
 fs-phs = { path = "../fs-phs", optional = true }
+fs-plate = { path = "../fs-plate", optional = true }
+fs-porous = { path = "../fs-porous", optional = true }
 fs-orbit = { path = "../fs-orbit" }
 fs-ports = { path = "../fs-ports" }
 fs-qty = { path = "../fs-qty" }
+fs-query = { path = "../fs-query", optional = true }
+fs-rep-mesh = { path = "../fs-rep-mesh", optional = true }
+fs-scene = { path = "../fs-scene", optional = true }
 fs-scenario = { path = "../fs-scenario" }
+fs-solid = { path = "../fs-solid", features = ["component"], optional = true }
 fs-solver = { path = "../fs-solver" }
 fs-thermal = { path = "../fs-thermal", optional = true }
+fs-time = { path = "../fs-time", optional = true }
+fs-tribo = { path = "../fs-tribo", features = ["component"], optional = true }
+fs-vfit = { path = "../fs-vfit", optional = true }
+fs-wing = { path = "../fs-wing", features = ["component"], optional = true }
 
 [dev-dependencies]
+fs-airscrew = { path = "../fs-airscrew", features = ["component"] }
 fs-alloc = { path = "../fs-alloc" }
+fs-conform = { path = "../fs-conform" }
+fs-dfo = { path = "../fs-dfo" }
+fs-nuclear = { path = "../fs-nuclear", features = ["component"] }
+fs-wing = { path = "../fs-wing", features = ["component"] }
 
 [[test]]
 name = "rigid_body_slice"
@@ -58,6 +117,50 @@ required-features = ["slices"]
 [[test]]
 name = "relaxation_network_slice"
 required-features = ["slices"]
+
+[[test]]
+name = "gas_cavity_slice"
+required-features = ["slices"]
+
+[[test]]
+name = "modal_plate_slice"
+required-features = ["plate-slices"]
+
+[[test]]
+name = "modal_cavity_slice"
+required-features = ["plate-slices", "phs"]
+
+[[test]]
+name = "modal_strike_slice"
+required-features = ["plate-slices"]
+
+[[test]]
+name = "painleve_rod"
+required-features = ["slices"]
+
+[[test]]
+name = "pose_gap"
+required-features = ["slices"]
+
+[[test]]
+name = "pawl_catch"
+required-features = ["slices"]
+
+[[test]]
+name = "contact_family_migration"
+required-features = ["slices"]
+
+[[test]]
+name = "electrical_family_migration"
+required-features = ["slices", "phs", "constitutive"]
+
+[[test]]
+name = "gas_family_migration"
+required-features = ["slices"]
+
+[[test]]
+name = "thermo_mech_transport_migration"
+required-features = ["solid-slices"]
 
 [[test]]
 name = "modal_structure_slice"
@@ -82,6 +185,50 @@ required-features = ["phs"]
 [[test]]
 name = "circuit"
 required-features = ["phs"]
+
+[[test]]
+name = "battery"
+required-features = ["phs"]
+
+[[test]]
+name = "commutated_drive"
+required-features = ["phs"]
+
+[[test]]
+name = "owner_component_oracles"
+required-features = ["slices", "plate-slices", "conduction-slices"]
+
+[[test]]
+name = "process_owner_migration"
+required-features = ["process-slices"]
+
+[[test]]
+name = "mechanism_components"
+required-features = ["mbd-slices"]
+
+[[test]]
+name = "lifting_surface"
+required-features = ["mbd-slices"]
+
+[[test]]
+name = "nuclear_lowering"
+required-features = ["nuclear-slices"]
+
+[[test]]
+name = "aero_lowering"
+required-features = ["aero-slices"]
+
+[[test]]
+name = "facility_elements"
+required-features = ["slices"]
+
+[[test]]
+name = "kinematics_machine_components"
+required-features = ["machine-slices"]
+
+[[test]]
+name = "impact_fracture_battery"
+required-features = ["fracture-slices"]
 
 [lints]
 workspace = true

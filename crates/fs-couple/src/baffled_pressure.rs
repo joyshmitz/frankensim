@@ -26,6 +26,7 @@
 //! Completed coefficients and the audio callback retain their f64 layout.
 use crate::pcm_wav::decimate as antialias;
 use fs_math::det;
+use fs_plate::radiation::{MAX_HISTORY, Patch, RayleighReceiver};
 
 #[path = "baffled_pressure_fft.rs"]
 mod fft;
@@ -78,7 +79,7 @@ pub mod modal;
 pub mod head;
 
 /// Largest retained input basis (the established observer/decimator limit).
-pub const MAX_RAYLEIGH_INPUTS: usize = 128;
+pub const MAX_RAYLEIGH_INPUTS: usize = fs_plate::radiation::MAX_INPUTS;
 
 /// A positive-area quadrature point on the stationary z=0 baffle.
 /// Normal velocity is the dot product of `mode_shape` with the input vector.
@@ -112,7 +113,6 @@ impl From<&fs_material::gas::GasState> for RayleighMedium {
     }
 }
 
-const MAX_HISTORY: usize = 32_768;
 /// Largest transposed tap ring (f64 entries, 16 MiB). Larger kernels keep the
 /// direct form; both forms produce bit-identical pressure.
 const MAX_TAP_RING: usize = 1 << 21;
@@ -189,7 +189,6 @@ pub struct BaffledPressure {
     /// allocation while the old one is alive), so a stale ring is never used.
     tap_history: usize,
     previous_velocity: Vec<f64>,
-    acceleration: Vec<f64>,
     decimator: antialias::Decimator,
     /// Cold choice: the prepared filter consumes velocity, not finite differences.
     differentiate_velocity: bool,
@@ -221,7 +220,7 @@ impl Clone for BaffledPressure {
             directional_velocity:self.directional_velocity.clone(),
             history_frames:self.history_frames,taps:self.taps.clone(),
             packed_weights:self.packed_weights.clone(),tap_offsets:self.tap_offsets.clone(),tap_history:0,
-            previous_velocity:self.previous_velocity.clone(),acceleration:self.acceleration.clone(),
+            previous_velocity:self.previous_velocity.clone(),
             decimator:self.decimator.clone(),differentiate_velocity:self.differentiate_velocity,
             pressure_derivative:self.pressure_derivative.clone(),
             interpolation_delay:self.interpolation_delay,material_path_delay:self.material_path_delay,
@@ -350,7 +349,6 @@ impl BaffledPressure {
         self.decimator = if self.differentiate_velocity {
             antialias::Decimator::new_differentiating(ratio, self.modes, self.rate as u32)?
         } else { antialias::Decimator::new(ratio, self.modes)? };
-        self.acceleration = vec![0.0; ratio * self.modes];
         Ok(())
     }
     /// Anti-alias, derivative and interpolation latency, excluding physical travel.
@@ -381,31 +379,19 @@ impl BaffledPressure {
     fn from_loaded(surface: &[SurfaceSample], modes: usize, rate: u32,
         position_m: [f64; 3], medium: RayleighMedium) -> Result<Self,String> {
         if !(1..=MAX_RAYLEIGH_INPUTS).contains(&modes) || !(8_000..=192_000).contains(&rate)
-            || surface.is_empty() || surface.len()>120_000
+            || surface.is_empty() || surface.len()>fs_plate::radiation::MAX_PATCHES
             || position_m.iter().any(|v|!v.is_finite()) || position_m[2]<0.05
             || !medium.density.is_finite() || medium.density<=0.0
             || !medium.sound_speed.is_finite() || medium.sound_speed<=0.0 {
             return Err("invalid surface/microphone/medium budget; microphone must be >=5 cm above z=0".into());
         }
-        let mut bins=path::KernelBins::default();
-        for p in surface {
-            if !p.area_m2.is_finite() || p.area_m2<=0.0
-                || p.position_m.iter().any(|v|!v.is_finite()) || p.position_m[2]!=0.0
-                || p.mode_shape.len()!=modes || p.mode_shape.iter().any(|v|!v.is_finite()) {
-                return Err("Rayleigh sample must be a finite flat-panel area with all modal shapes".into());
-            }
-            let radius=det::sqrt((0..3).map(|i|(position_m[i]-p.position_m[i]).powi(2)).sum());
-            let delay=radius*f64::from(rate)/medium.sound_speed;
-            if !delay.is_finite() || delay<1.0 || delay>=(MAX_HISTORY-2) as f64 {
-                return Err("microphone propagation delay exceeds the causal history budget".into());
-            }
-            let first=delay.floor() as usize; let fraction=delay-first as f64;
-            let gain=medium.density*p.area_m2/(2.0*std::f64::consts::PI*radius);
-            for (d,weight) in [(first,1.0-fraction),(first+1,fraction)] {
-                bins.add(d,gain,weight,&p.mode_shape);
-            }
-        }
-        let kernels=bins.finish()?;
+        let receiver = RayleighReceiver {
+            position_m, rate_hz: rate, density_kg_m3: medium.density,
+            sound_speed_m_s: medium.sound_speed,
+        };
+        let kernels = receiver.acceleration_kernel(modes, surface.iter().map(|p| Patch {
+            position_m: p.position_m, area_m2: p.area_m2, shapes: &p.mode_shape,
+        }), || false)?;
         let first=kernels.first().ok_or("empty radiation kernel")?.0;
         let last=kernels.last().ok_or("empty radiation kernel")?.0;
         let history_frames=last+1;
@@ -413,7 +399,7 @@ impl BaffledPressure {
         let mut receiver = Self { kernels, history: vec![0.0;samples],history_frames,
             directional_velocity:None,fft:None,
             taps:Vec::new(),packed_weights:Vec::new(),tap_offsets:Vec::new(),tap_history:0,
-            previous_velocity:vec![0.0;modes],acceleration:vec![0.0;modes],head:0,modes,rate:f64::from(rate),
+            previous_velocity:vec![0.0;modes],head:0,modes,rate:f64::from(rate),
             decimator:antialias::Decimator::new(1,modes)?,differentiate_velocity:false,pressure_derivative:None,interpolation_delay:0,
             material_path_delay:0,started:false,
             position_m,delay_samples:(first,last) };
@@ -526,23 +512,43 @@ impl BaffledPressure {
         Ok(pressure)
     }
 
+    /// Observe independent surfaces over one common output interval. The
+    /// caller aligns their start times. Each input may have its own modal
+    /// basis, mechanics rate, propagation delay and filter.
+    ///
+    /// # Errors
+    /// An empty group, unequal output clocks or a refused observation
+    /// leaves every receiver's committed history unchanged.
+    pub fn step_group<const N: usize>(
+        mut inputs: [(&mut Self, &[f64]); N],
+    ) -> Result<[f64; N], String> {
+        let rate = inputs.first().ok_or("empty receiver group")?.0.rate;
+        let mut pressure = [0.0; N];
+        for (p, (receiver, trace)) in pressure.iter_mut().zip(&mut inputs) {
+            if receiver.rate != rate {
+                return Err("receiver group needs a common output clock".into());
+            }
+            *p = receiver.preview_trace(trace)?;
+        }
+        for (receiver, trace) in inputs {
+            receiver.accept_trace(trace);
+        }
+        Ok(pressure)
+    }
+
     // A distributed surface may need several original bounded input bases.
     // Preview changes only pending filter buffers; all histories wait until
     // every piece and their physical pressure sum have been admitted.
     fn preview_trace(&mut self, velocity: &[f64])->Result<f64,String> {
-        if velocity.len()!=self.acceleration.len() || velocity.iter().any(|v|!v.is_finite()) {
+        let ratio=self.decimator.input_frames();
+        if velocity.len()!=ratio*self.modes || velocity.iter().any(|v|!v.is_finite()) {
             return Err("microphone needs the complete finite substep velocity trace".into());
         }
-        let ratio=self.decimator.input_frames();
         if self.differentiate_velocity {
             self.decimator.preview(velocity)?;
         } else {
             let mechanics_rate=self.rate*ratio as f64;
-            for s in 0..ratio { for i in 0..self.modes {
-                let previous=if s==0 {self.previous_velocity[i]} else {velocity[(s-1)*self.modes+i]};
-                self.acceleration[s*self.modes+i]=(velocity[s*self.modes+i]-previous)*mechanics_rate;
-            }}
-            self.decimator.preview(&self.acceleration)?;
+            self.decimator.preview_interval_rates(&self.previous_velocity,velocity,mechanics_rate)?;
         }
         let mut pressure=0.0;
         let transposed=self.tap_history==self.history.as_ptr() as usize;
@@ -674,6 +680,46 @@ mod tests {
             let trace = [(n as f64 * 0.1).sin()];
             assert_eq!(receiver.step(&trace).unwrap().to_bits(), clean.step(&trace).unwrap().to_bits());
         }
+    }
+
+    /// G4. A second surface cannot consume a sample of the first by
+    /// failing at the end of an interval, including at FFT boundaries.
+    #[test]
+    fn refused_group_replays_every_receiver_on_its_original_clock() {
+        let surface = [patch(0.0, 1.0)];
+        let mut a =
+            BaffledPressure::new_differentiating(&surface, 1, 32_000, [0.0, 0.0, 1.0], medium())
+                .unwrap();
+        a.enable_partitioned_fft(32).unwrap();
+        let mut b =
+            BaffledPressure::new_multirate(&surface, 1, 96_000, 32_000, [0.0, 0.0, 0.5], medium())
+                .unwrap();
+        let mut other =
+            BaffledPressure::new(&surface, 1, 48_000, [0.0, 0.0, 0.5], medium()).unwrap();
+        assert!(BaffledPressure::step_group([]).is_err());
+        assert!(BaffledPressure::step_group([(&mut a, &[0.1]), (&mut other, &[0.2])]).is_err());
+        assert!(!a.started && !other.started);
+        let (mut clean_a, mut clean_b) = (a.clone(), b.clone());
+        let mut heard = [false; 2];
+        for i in 0..512 {
+            let v = (f64::from(i) / 11.0).sin();
+            let x = [v];
+            let y = [-v, v * 0.3, v * 0.5];
+            assert!(
+                BaffledPressure::step_group([(&mut a, &[-v]), (&mut b, &[v, v, f64::MAX])])
+                    .is_err()
+            );
+            let p = BaffledPressure::step_group([(&mut a, &x), (&mut b, &y)]).unwrap();
+            let expected = [
+                clean_a.step_trace(&x).unwrap(),
+                clean_b.step_trace(&y).unwrap(),
+            ];
+            assert_eq!(p.map(f64::to_bits), expected.map(f64::to_bits));
+            for (seen, value) in heard.iter_mut().zip(p) {
+                *seen |= value.abs() > 1e-6;
+            }
+        }
+        assert_eq!(heard, [true; 2]);
     }
 
     #[test]
@@ -846,7 +892,7 @@ mod tests {
             let mut mic=BaffledPressure::from_loaded(&[sample],modes,32_000,[0.,0.,1.],medium()).unwrap();
             assert_eq!(mic.history.len(),mic.history_frames*modes);
             assert!(mic.kernels.iter().all(|(_,row)|row.len()==modes));
-            let pointers=(mic.history.as_ptr(),mic.acceleration.as_ptr(),mic.previous_velocity.as_ptr());
+            let pointers=(mic.history.as_ptr(),mic.previous_velocity.as_ptr());
             let mut velocity=vec![0.0;modes];
             let gain=1.2*0.1/(2.0*std::f64::consts::PI);
             for n in 0..600 {
@@ -854,7 +900,7 @@ mod tests {
                 let p=mic.step(&velocity).unwrap();
                 if n<100 {assert_eq!(p,0.0);}else{assert!((p/gain-1.0).abs()<1e-11);}
             }
-            assert_eq!(pointers,(mic.history.as_ptr(),mic.acceleration.as_ptr(),mic.previous_velocity.as_ptr()));
+            assert_eq!(pointers,(mic.history.as_ptr(),mic.previous_velocity.as_ptr()));
         }
         let too_many=SurfaceSample{position_m:[0.,0.,0.],area_m2:0.1,mode_shape:vec![1.;MAX_RAYLEIGH_INPUTS+1]};
         assert!(BaffledPressure::from_loaded(&[too_many],MAX_RAYLEIGH_INPUTS+1,32_000,[0.,0.,1.],medium()).is_err());

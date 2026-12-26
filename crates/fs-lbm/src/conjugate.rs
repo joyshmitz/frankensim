@@ -98,7 +98,13 @@ use crate::d3q19::Face3;
 pub mod boundary_exchange;
 mod buoyant;
 mod compact_storage;
+/// Executable `fs-ports::Component` adapter over voxel conjugate heat transfer.
+#[cfg(feature = "component")]
+pub mod component;
 mod conductance;
+/// Voxel hybrid finite-volume discretisation of `fs-thermal::diffusion::ScalarDiffusionOperator`.
+#[cfg(feature = "enthalpy-coupling")]
+pub mod diffusion;
 mod domain;
 mod electric;
 mod energy;
@@ -159,6 +165,13 @@ mod natural;
 mod radiation;
 pub(crate) use radiation::Radiators;
 mod simple;
+#[cfg(feature = "flow-test-hooks")]
+std::thread_local! {
+    /// Test-only observer at each steady SIMPLE sweep, before its gate poll.
+    /// The count is the number of completed sweeps in this solve.
+    pub static FLOW_SWEEP: std::cell::Cell<Option<fn(usize, &CancelGate)>> =
+        const { std::cell::Cell::new(None) };
+}
 mod transient;
 mod tensor_conduction;
 pub mod turbulence;

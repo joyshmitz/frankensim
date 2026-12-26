@@ -182,15 +182,52 @@ When this directory is a git repository, the default branch is `main`.
 
 ## RULE 2: NO GIT BRANCHES. NO GIT WORKTREES. EVER.
 
-`main` is the one and only branch. There is no "temporary" branch, no per-agent
-branch, no per-task branch, and no scratch worktree.
+**Never create, attach, reuse, or enter a linked Git worktree for any reason.**
+The only permitted checkout is `/Users/jemanuel/projects/frankensim` on `main`.
+Before starting work, run `git worktree list --porcelain` from that directory.
+It must list only this checkout. If another entry appears, report it and
+inspect its commits from here without opening the linked checkout.
+Before editing, confirm that `git rev-parse --show-toplevel` resolves to that
+directory, `git branch --show-current` prints `main`, and `git rev-parse
+--git-dir` and `git rev-parse --git-common-dir` resolve to the same directory.
+If a tool opens a linked worktree, leave it untouched and return to the
+canonical checkout. Never use it, even for a read-only investigation.
+This rule is permanent and covers every agent, script, and tool, including
+detached or temporary worktrees for builds, tests, reviews, recovery, and
+automated landing. Before starting a tool that manages checkouts, disable
+automatic worktree creation. If it cannot run in the canonical checkout,
+choose a different tool. Never substitute a scratch clone.
+Inspect other revisions with `git show` and `git diff` from this checkout.
+The legacy mirror is read-only except for explicit fast-forwards from `main`.
+
+> **Owner reinforcement (2026-12-07):** All legacy linked worktrees were
+> audited, verified to contain zero unmerged novel code, and removed so only
+> the single canonical `/Users/jemanuel/projects/frankensim` checkout on `main`
+> remains. **Do not create or use git worktrees under any circumstances or for
+> any reason whatsoever** (not for builds, verification, experiments, parallel
+> agents, refactors, or automated tooling). Work directly in this single
+> checkout on `main`; when mirroring `master` is explicitly requested by the
+> owner, fast-forward `master` and `origin/master` to match `main` so
+> `main` remains the single canonical source of truth.
+>
+> **Owner re-verification (2026-12-14):** Re-audited `git worktree list`,
+> `.git/worktrees`, sibling project paths, `refs/jade/merge-c11`, and
+> `stash@{0}` — confirmed zero linked worktrees or stray frankensim clones
+> exist and all prior worktree/merge-c11 code is already on `main`. The
+> absolute ban on git worktrees for any reason remains permanently in force.
+>
+> **Owner reinforcement (2026-12-17):** The owner again asked for all useful
+> code to live on `main`, mirrored to `master`, and for **no git worktree ever
+> to be used again for any reason**. An audit that day found zero linked
+> worktrees. Uncommitted work in this checkout counts as unlanded work: finish
+> it, verify it and commit it to `main`, or say in Agent Mail who owns it.
 
 ### FORBIDDEN
 
 - `git branch <anything-other-than-main>`
 - `git checkout -b <foo>` or `git switch -c <foo>`
 - `git worktree add ...`
-- Pushing non-main refs to `origin`
+- Pushing non-main refs to `origin` except for the explicitly requested mirror
 - Creating pull requests or draft PRs from feature branches
 - Working in scratch clones at paths like `/tmp/frankensim-*`,
   `/data/projects/frankensim-*`, or `~/projects/frankensim-*` to isolate work
@@ -208,6 +245,19 @@ branch, no per-task branch, and no scratch worktree.
 
 ---
 
+## RULE 3: NEVER USE GITHUB ACTIONS — ONLY EVER USE `/dsr`
+
+**We NEVER use GitHub Actions for CI, release builds, or ANYTHING ELSE. We ONLY ever use `/dsr` (`dsr`).**
+
+- Never create, edit, trigger, wait on, poll, or cite GitHub Actions workflows
+  (`.github/workflows/*`, `gh run`, `gh workflow`) for CI, verification,
+  release builds, or any other purpose.
+- Always use `dsr` (`/dsr`) for repo-level quality gates and release builds.
+- Existing `.github/workflows/*` files must not be deleted without explicit
+  written permission (RULE 1), and must never be used or cited as CI.
+
+---
+
 ## Project Truth Sources
 
 The code and its tests say what exists. Documents say what was intended. Where
@@ -221,6 +271,16 @@ goal or stale; say which when you report.
   (bridge plan, new domains, instruments, building blocks, Wright Flyer).
 - `README.md` and each crate's `CONTRACT.md` state what is claimed and what is
   refused. Read the crate's contract before a nontrivial edit to that crate.
+- Authoring guides for the declarative assembly and Component v1 path:
+  - [`docs/ASSEMBLY_REFERENCE.md`](docs/ASSEMBLY_REFERENCE.md) — `.fsim` clauses,
+    units, minimal examples, and `LoweringRegistry`-generated tables (checked by
+    `xtask check-docs`).
+  - [`docs/WRITING_A_COMPONENT.md`](docs/WRITING_A_COMPONENT.md) — Component v1
+    tiers, purity/zero-alloc rules, receipts, conformance kit, oracle table, and
+    the five worked slices.
+  - [`docs/EMERGENCE_CHECKLIST.md`](docs/EMERGENCE_CHECKLIST.md) — cards &
+    geometry discipline, non-input emergence tests, energy ledger & verdict
+    tables, and filing physics gaps rather than scripting.
 - `.beads/` is the work tracker. The current convergence program is the epic
   `frankensim-rc-1109-root-3gc12` (label `reality-check-2026-11-09`). Its
   operating rules are the next section; pick work from it with
@@ -290,6 +350,14 @@ and interface laws acting on a described assembly of parts and cards.
   coordinator as a patch (`git format-patch` output in a mail thread) marked
   UNCOMPILED. The landing lane applies it on the current tip, compiles and
   tests it, and then pushes it or returns it with the compiler output.
+- The separate checkout created by `scripts/land_main.py --lane DIR` violates
+  Rule 2. Verify the exact candidate on `main` from this checkout. For a
+  remote build of a committed revision, use `rch exec --require-remote
+  --base <commit> --clean-overlay --no-overlay` with the pinned dependencies.
+  Push only the verified commit. Check any newer commits before pushing them.
+- A commit made through a private index leaves the shared index holding the old
+  versions, and the next plain `git commit` reverts your change. Run
+  `git reset -q -- <your paths>` right after it.
 - "Compile was unavailable" in a commit message on `main` describes a defect.
   It is not an accepted disclosure.
 - Documentation-only changes are not covered. A data file that a test reads is
@@ -315,10 +383,14 @@ identified. So:
 
 ### 5. Deletion during migration
 
-RULE NUMBER 1 stands without exception. A migration bead that replaces a
-pairing by a composition posts its deletion list (paths and line counts) with
-the equivalence evidence. The files are removed only after the owner approves
-that list in writing.
+RULE NUMBER 1 stands without exception. Per the owner ruling on 2026-11-11
+(`.6.1` / `.9.1`), migrated legacy pairings are retained as kernel regression
+references by default; follow `docs/MIGRATION_PROTOCOL.md`, record moved
+symbols in `docs/MIGRATION_MOVED_SYMBOLS.tsv`, and append a row to
+`data/validation/migration_ledger.jsonl`. Where a migration bead does request
+file removal, it posts its deletion list (paths and line counts) with
+equivalence evidence, and files are removed only after the owner approves that
+list in writing.
 
 ### 6. Byte controls for instrument renders
 
@@ -473,30 +545,45 @@ If you need to violate this, stop and redesign the API.
 
 ## Workspace Map
 
-As of 2026-11-09:
+As of 2026-12-22:
 
-- `crates/` holds 193 flat `fs-*` crates. Each declares its layer in
+- `crates/` holds 180 flat `fs-*` crates (165 in the native workspace, 15
+  standalone workspaces). Each declares its layer in
   `[package.metadata.frankensim] layer` in its `Cargo.toml` (L0 to L6, plus
   `UTIL` and `TOOL`); `cargo run -p xtask -- check-layers` enforces the
   dependency direction. Appendix A of the plan lists the crates the plan
   foresaw; the manifests are the list of what exists.
 - `xtask/` holds the repository checks (`check-all`, `check-layers`,
-  `check-deps`, `check-contracts`, `check-docs` and the rest).
-- `apps/` holds the browser applications: `instrument-lab`,
-  `instrument-explorer`, `observatory`, `pocket-watch`, `wright-flyer`.
+  `check-deps`, `check-contracts`, `check-docs`, `check-maturity`,
+  `check-apps` and the rest).
+- `apps/` holds the 10 browser applications (all registered in
+  `capability-maturity.json` with explicit origin disclosures):
+  `instrument-explorer`, `instrument-lab`, `kitchen-explorer`, `kitchen-lab`,
+  `kitchen-studio`, `kitchen-web` (in-app TypeScript models, no runtime WASM),
+  `observatory`, `pocket-watch`, `steam-turbine`, and `wright-flyer`.
+  `apps/landfill` holds the standalone engine for a page in FrankenWaste.
+  Its README identifies the physics owners and the remaining in-app models.
+- `crates/fs-cli` also exposes 14 commercial-kitchen pre-operational design
+  verbs (`kitchen-capex`, `kitchen-checkup`, `kitchen-coldwatch`,
+  `kitchen-delivery`, `kitchen-exemplars`, `kitchen-motion`, `kitchen-opt`,
+  `kitchen-run`, `kitchen-rush`, `kitchen-service`, `kitchen-spatial`,
+  `kitchen-uq`, `kitchen-wave4`, `kitchen-whatif`) backed by
+  `fs_thermal::facility` and
+  `fs_system::lowering::owners::facility`.
 - `data/` holds material database packs (`data/matdb`), instrument
   measurements (`data/instruments`), and reference and V&V corpora.
 - `docs/` holds design and decision records.
 - Sibling repositories (the constellation, for example `../asupersync`) are
   path dependencies pinned in `constellation.lock`.
 
-The repository contains three programs that share leaf crates but do not yet
-share a composition layer:
+The repository contains three programs that share physics crates. Declarative
+assemblies use the composition kernel. Some legacy pairings and application
+engines still call the physics owners directly.
 
 | Program | Entry point | Reaches |
 | --- | --- | --- |
 | Evidence and thermal design | `frankensim` (`crates/fs-cli`) | projects, studies, cooling and electrothermal commands, reports, the design ledger |
-| Coupled multiphysics | library API of `fs-couple`, `fs-material` and the physics owners (`fs-mbd`, `fs-thermal`, `fs-gas`, `fs-flux`, `fs-solid`, `fs-em`, `fs-tribo`) | tests and examples only: no `frankensim` command and no assembly file runs a coupled pairing |
+| Coupled multiphysics | `frankensim run <assembly>` and `frankensim study` | registered assemblies lowered by `fs-system` using the `fs-ports` Component contract. Legacy pairings remain accessible through the `fs-couple` library. |
 | Instruments and demos | `music_render` (`crates/fs-couple/src/bin/music_render.rs`) and `apps/` | offline instrument renders graded against recordings; browser demos |
 
 The convergence program joins them: one composition kernel (Component
@@ -711,11 +798,12 @@ feature sets the change touches. Operating rule 3 requires it before a push.
 
 ---
 
-## DSR - Required CI and Release Runner
+## DSR - Only Allowed CI and Release Runner (NEVER GitHub Actions)
 
-GitHub Actions is not the CI source of truth for this repository. The account is
-throttled/cut off, so agents must always use DSR in preference to GitHub
-Actions for repo-level verification, release builds, and fallback release work.
+**We NEVER use GitHub Actions for CI, release builds, or ANYTHING ELSE. We ONLY
+ever use `/dsr` (`dsr`).** Do not create, modify, trigger, wait on, poll, or
+cite GitHub Actions workflows (`.github/workflows/*`, `gh run`, `gh workflow`)
+for any purpose.
 
 - Use `dsr` if it is on `PATH`; otherwise use
   `/Users/jemanuel/projects/doodlestein_self_releaser/dsr`.
@@ -730,9 +818,9 @@ Actions for repo-level verification, release builds, and fallback release work.
   release fallback work.
 - Use `dsr doctor` and `dsr health all` for DSR/host diagnostics.
 
-Do not wait on, poll, or cite GitHub Actions as required proof unless the user
-explicitly asks for that. The workflow files are retained as manual specs and
-historical gate documentation, not as automatic merge/release criteria.
+Any existing workflow files under `.github/workflows/` are dead historical
+artifacts only (do not delete them without explicit written permission per
+RULE 1, and never use or reference them as CI or merge/release criteria).
 
 When reporting verification, include the exact DSR command, pass/fail status,
 and any run log or artifact path DSR prints. If DSR is unavailable, report the
@@ -1015,15 +1103,23 @@ Do not use broad scripted rewrites where a hand patch is safer.
 
 ## Current Repository State
 
-As of 2026-11-09 (replace the dated facts when they change):
+As of 2026-12-18 (replace the dated facts when they change):
 
 - The workspace is described in "Workspace Map" above.
-- The workspace has not compiled as a whole with default features since
-  2026-10-23 (bead `frankensim-g7u99`). Single crates do compile; check the
-  ones you touch.
+- `cargo check --workspace --lib --bins --tests` (default features) passed
+  on 2026-12-18 on main 4dc50c83be plus additive changes (fs-cli's
+  machine-bearing verb, then unlanded, and the fs-system facility
+  registration that landed as aa55d29649). It type-checks every target; it
+  does not link or run them. Still compile and test the crates you touch.
+- Known red on main: `fs-runtime` `robotics_referee`
+  `e2e_d2_determinism_replay_and_snapshot_resume` (bead `frankensim-j2tq8`).
 - `suite-receipt.json` is from 2026-08-01 and is not green. No retained
   receipt describes the current tree. Do not cite it as current evidence.
-- `README.md` was last revised on 2026-10-16 and is behind the code.
+- `README.md` was revised through 2026-12-18. Its count badges and capability
+  matrix are derived; `cargo run -p xtask -- check-docs` checks them.
+- Check `git diff --cached --stat` against the current tip before committing.
+  A private-index commit can leave old versions staged in the shared index.
+  Reconcile only the paths you landed and preserve other agents' staged work.
 
 ---
 

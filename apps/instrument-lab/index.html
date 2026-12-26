@@ -31,11 +31,15 @@
       <a href="#kit">Drum kit</a>
       <a class="is-live" href="#live-kit">Play the kit</a>
       <a class="is-live" href="#live-piano">Play the piano</a>
+      <a class="is-live" href="./clarinet.html">Play the clarinet</a>
+      <a class="is-live" href="./tin-whistle.html">Play the tin whistle</a>
+      <a href="./cello.html">Explore the cello</a>
       <a href="#piano">Grand piano</a>
       <a class="is-live" href="#player">Player piano</a>
       <a href="#real">Real vs ours</a>
       <a href="#instruments">Instruments</a>
       <a href="#method">Method</a>
+      <a href="./assemblies.html">Assembly explorer</a>
     </nav>
   </header>
 
@@ -97,8 +101,8 @@
             <h3>Computed in your browser, as you play</h3>
             <p class="muted small">Each engine runs in its own Web Worker (one per drum piece) and streams to an AudioWorklet that mixes them on the audio clock. Nothing is sampled or pre-recorded.</p>
             <ul id="versus-live">
-              <li><span>Drum kit</span>the offline kit's own plate solver, snare wires and clamped hi-hat included, on a grid 2–8× coarser, chosen per piece for each device · a piece that has gone quiet is not stepped</li>
-              <li><span>Piano</span>the reference's own equations, for the sounding keys only · on the largest soundboard this device keeps up with, up to the offline render's 128 coordinates · 16 keys held with the pedal down at about 2× real time</li>
+              <li><span>Drum kit</span>the offline kit's own plate solver, snare wires and clamped hi-hat included, on a grid 4–6× coarser, the same on every device · a piece that has gone quiet is not stepped</li>
+              <li><span>Piano</span>the reference's own equations, for the sounding keys only · on 48 soundboard coordinates of the offline render's 128, the same on every device · how many notes sound at once depends on yours, and past that the quietest one ends</li>
               <li><span>Not live</span>the finest drum detail (a coarser grid loses some above a few kHz), and the strings of keys you are not playing</li>
               <li><span>Latency</span>about 35–45 ms measured headlessly, including the output device</li>
             </ul>
@@ -143,6 +147,11 @@
           <p class="lede">Strike any head or cymbal where you like: the stick lands at that spot on the same plate solver as the kit above, computed in this tab. The colours are the surface's own velocity field, the wave you hear spreading from where you hit. Keys work too: B kick, S snare, T and F toms, H hi-hat, C crash, R ride.</p>
         </header>
         <div id="live-kit-root" class="live-root" style="min-height: 420px"></div>
+        <details id="live-drum" class="panel">
+          <summary class="btn live">Explore one drum in detail</summary>
+          <p class="lede">Strike a tensioned film and follow the motion through the enclosed air to the opposite head. Adjust the tension, impactor and gas, then compare the pressure above and below the drum. Closing this panel stops the simulation.</p>
+          <div id="live-drum-root" aria-live="off"></div>
+        </details>
       </div>
     </section>
 
@@ -306,6 +315,26 @@
           </div>
         </div>
         <div class="panel subsection" style="margin-top: 22px">
+          <h3>Where each part's behaviour comes from</h3>
+          <p class="muted small" style="margin: 8px 0 14px">Every subsystem on this page is classified honestly as a <strong>core solve</strong> (a FrankenSim crate advances it), an <strong>in-app model</strong> (this app's own reduced equations), or <strong>scripted</strong> (fixed gains or performer ramps).</p>
+          <div class="table-scroll" tabindex="0" aria-label="Subsystem origin table">
+            <table>
+              <thead>
+                <tr><th scope="col">Part</th><th scope="col">Origin</th><th scope="col">Where</th><th scope="col">Crates</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Offline percussion &amp; kit clips</td><td><strong>Core solve</strong> — sourced material cards by default; <code>--preset-heads</code> uses recording-fitted heads</td><td><code>fs-couple/examples/percussion</code>, <code>fs-vkplate</code></td><td><code>fs-couple</code>, <code>fs-plate</code>, <code>fs-vkplate</code></td></tr>
+                <tr><td>Offline grand piano &amp; native wind/string/plate renders</td><td><strong>Core solve</strong> — geometry is source-derived and approximate, not a measured specimen</td><td><code>fs-couple</code> (<code>grand_piano</code>, <code>music_render</code>, <code>material_strings</code>)</td><td><code>fs-couple</code>, <code>fs-material</code>, <code>fs-modal</code></td></tr>
+                <tr><td>Live kit (WebAssembly)</td><td><strong>Core solve</strong> on a coarser grid. Without imported material packs, drums use recording-fitted loss and plain fitted snare wires.</td><td><code>fs-surface-live</code></td><td><code>fs-vkplate</code></td></tr>
+                <tr><td>Live single drum (WebAssembly)</td><td><strong>Reduced core solve</strong> of tensioned films, a sealed gas volume and a rigid impactor. The pressure receivers observe the retained modes.</td><td><code>fs-diaphragm-live</code></td><td><code>fs-plate</code>, <code>fs-couple</code>, <code>fs-dcontact</code>, <code>fs-material</code></td></tr>
+                <tr><td>Live piano (WebAssembly)</td><td><strong>Reduced core solve</strong> of sounding keys and moving supports, with an optional silent bank, capped partials and a K-point damper pad.</td><td><code>fs-impact-strings/src/kernel.rs</code></td><td><code>fs-couple</code>, <code>fs-material</code>, <code>fs-modal</code>, <code>fs-nlmodal</code>, <code>fs-matdb</code></td></tr>
+                <tr><td>Kit &amp; Strandbar playback</td><td><strong>Listening mix</strong> uses fixed faders matched to the Salamander overheads or Strandbar stems. The kit’s common pressure option uses 200 Pa at full scale for every channel.</td><td><code>src/live/kitMonitor.ts</code>, <code>public/live/kit/levels.js</code>, <code>tools/strandbar.py</code></td><td>—</td></tr>
+                <tr><td>Hi-hat pedal, MIDI &amp; player-piano rolls</td><td><strong>Scripted performer input</strong> — 0–80 N pull-rod force with 120 ms ramp; General MIDI interpretation, not a measured foot trajectory</td><td><code>src/player/</code>, <code>src/midi/</code></td><td>—</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="panel subsection" style="margin-top: 22px">
           <h3>Numbers behind this page</h3>
           <p class="muted small" style="margin: 8px 0 14px">Every offline clip carries its exact command, run time and energy closure in its “Run evidence” drawer. Totals:</p>
           <dl class="stats" id="method-stats"></dl>
@@ -317,7 +346,7 @@
 
   <footer class="site">
     <div class="wrap">
-      <p>Built from <a href="https://github.com/Dicklesworthstone/frankensim">FrankenSim</a> at commit <code id="commit">—</code>. Offline clips were rendered natively with the <code>percussion</code> and <code>grand_piano</code> examples in <code>crates/fs-couple/examples</code>. The live engines are in <code>apps/instrument-lab/engine-kit</code> (the drum kit) and <code>engine-piano</code>.</p>
+      <p>Built from <a href="https://github.com/Dicklesworthstone/frankensim">FrankenSim</a> at commit <code id="commit">—</code>. Offline clips were rendered natively with the <code>percussion</code> and <code>grand_piano</code> examples in <code>crates/fs-couple/examples</code>. Live playback uses the <code>fs-surface-live</code>, <code>fs-diaphragm-live</code> and <code>fs-impact-strings</code> crates.</p>
       <p>Audio is pressure in pascals multiplied by one fixed playback gain per comparison; no clip was normalized, equalized or reverberated. Nobody has formally adjudicated these sounds against real instruments, and no realism claim is made beyond what each panel states.</p>
     </div>
   </footer>

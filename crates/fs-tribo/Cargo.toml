@@ -9,7 +9,9 @@ description = "Typed dry-contact and tribology baseline for FrankenSim"
 layer = "L3"
 
 [dependencies]
+fs-evidence = { path = "../fs-evidence" }
 fs-exec = { path = "../fs-exec", optional = true }
+fs-matdb = { path = "../fs-matdb" }
 fs-material = { path = "../fs-material" }
 fs-math = { path = "../fs-math" }
 fs-ports = { path = "../fs-ports", optional = true }
@@ -18,8 +20,6 @@ fs-rand = { path = "../fs-rand" }
 
 [dev-dependencies]
 fs-alloc = { path = "../fs-alloc" }
-fs-matdb = { path = "../fs-matdb" }
-fs-evidence = { path = "../fs-evidence" }
 
 [features]
 # `tangential::component`: a sliding interface under a prescribed slip rate

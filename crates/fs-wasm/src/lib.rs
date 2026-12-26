@@ -41,17 +41,40 @@ use fs_sparse::{Coo, Csr};
 // public entry point is re-exported at the crate root and re-surfaced through
 // the `#[wasm_bindgen]` layer at the bottom of this file.
 // ---------------------------------------------------------------------------
+/// Compile-time cryptographic build attestation for browser/Node schema and
+/// freshness verification (`frankensim.wasm-build-attestation.v1`, Artifact M6).
+#[must_use]
+pub fn build_attestation() -> String {
+    format!(
+        "{{\"schema\":\"frankensim.wasm-build-attestation.v1\",\"crate_name\":\"{}\",\"feature_set\":\"{}\",\"git_head\":\"{}\",\"cargo_lock_blake3\":\"{}\",\"matdb_pack_schema_version\":1,\"built_at_utc\":\"{}\"}}",
+        env!("CARGO_PKG_NAME"),
+        env!("FRANKENSIM_BUILD_FEATURE_SET"),
+        env!("FRANKENSIM_BUILD_GIT_HEAD"),
+        env!("FRANKENSIM_BUILD_LOCK_BLAKE3"),
+        env!("FRANKENSIM_BUILD_AT_UTC"),
+    )
+}
+
+pub mod aeroacoustic_device;
 pub mod brownian;
 pub mod diffusion1d;
 pub mod campaigns;
 pub mod certified;
 pub mod deep;
+/// Consolidated packed CMA-ES ask/tell, learned policy rollout, and locomotion/manipulation browser surface.
+pub mod dfo_viz;
 pub mod dynamics;
 pub mod flagships;
 pub mod geom;
 pub mod laminar_vessel;
+/// Consolidated closed-form and kinematic mechanism browser screens (fs-flux, fs-conduction, fs-mbd).
+pub mod mechanism_screens;
+/// Consolidated multi-component dynamic mechanism browser boundaries (fs-system::mechanisms).
+pub mod mechanism_systems;
 pub mod pde;
 pub mod philox_normals;
+/// Consolidated 2D scalar-field rasterizer, toroidal FFT field stepper, and analytic screening surfaces.
+pub mod viz_kernels;
 
 pub use brownian::{
     BROWNIAN_MAX_OUTPUT_LEN, BROWNIAN_STREAM_KERNEL_ID, admit_brownian_checkpoint,
@@ -75,7 +98,10 @@ pub use dynamics::{ga_motor_orbit, lorenz_points, symplectic_vs_euler};
 pub use flagships::{run_frame, run_ornithoid, run_vessel};
 pub use geom::{marching_cubes, sdf_volume};
 pub use laminar_vessel::{LaminarVesselError, run_laminar_vessel};
-pub use pde::{fluid_frames, gray_scott_frames, topopt_frames, wave2d_frames};
+pub use pde::{
+    PDE_TEACHING_TOY_CLASSIFICATION, PDE_TEACHING_TOY_DISCLOSURES, fluid_frames, gray_scott_frames,
+    pde_teaching_toy_manifest_json, topopt_frames, wave2d_frames,
+};
 pub use philox_normals::{
     admit_philox_normals, philox_normals, philox_normals_admitted, philox_normals_envelope_json,
     PHILOX_NORMALS_MAX_COUNT,
@@ -1151,6 +1177,11 @@ mod wasm {
         super::fluid_frames(n, frames)
     }
 
+    #[wasm_bindgen]
+    pub fn pde_teaching_toy_manifest_json() -> String {
+        super::pde_teaching_toy_manifest_json()
+    }
+
     /* ------------------------------------------------------------------- */
     /*  Tier-4 CAMPAIGN demos: evidence-bearing end-to-end pipelines        */
     /* ------------------------------------------------------------------- */
@@ -1431,5 +1462,10 @@ mod wasm {
                 values: Vec::new(),
             },
         }
+    }
+
+    #[wasm_bindgen]
+    pub fn build_attestation() -> String {
+        super::build_attestation()
     }
 }

@@ -8,8 +8,11 @@
 //! Ports, both receiving effort:
 //!
 //! - `force`: world-frame force on the centre of mass [N], three components.
-//!   It returns the mean centre-of-mass velocity of the step, `(x1 - x0) / dt`
-//!   [m/s], which is the displacement the integrator pairs with a held force.
+//!   It returns the midpoint centre-of-mass velocity `(v0 + v1) / 2` [m/s]
+//!   (translation-invariant: avoids `ulp(x) / dt` quantization at large world
+//!   coordinates and matches `PortTangent`'s exact `dt / (2 m)` slope). Any
+//!   coordinate-rounding work difference `F . (dt * v_mid - (x1 - x0))` is
+//!   folded into `numerical_loss_j` alongside the integrator's residual.
 //! - `torque`: body-frame torque [N m], three components. It returns the mean
 //!   body angular velocity `(omega0 + omega1) / 2` [rad/s], which is the
 //!   angular increment the midpoint step pairs with a held torque.
@@ -20,9 +23,10 @@
 //! books the integrator's work-energy residual as numerical loss: it is
 //! splitting and rounding error, not friction or heat.
 //!
-//! No claim: no contact, constraint or collision is handled here; the port
-//! map has no analytic tangent, so a kernel loop differences it; the split
+//! No claim: no contact, constraint or collision is handled here; the split
 //! (kick-drift, Verlet) variants of the integrator are not wrapped.
+//! [`RigidBody`] also implements `PortTangent` with the exact analytic
+//! derivative of the midpoint translational and rotational equations.
 //!
 //! [`network::ViscousNetwork`] is the second owner here: several bodies and
 //! their viscous connectors as one Component, with a heat port per connector.
@@ -31,18 +35,27 @@
 //! energy. Both take a body torque on an opt-in `torque<i>` port, with the
 //! same meaning as the `torque` port here.
 
+/// Articulated multi-body tree behind the Component v1 contract.
+pub mod articulated;
+/// Rotational gear-mesh, backlash, and dry-clutch mechanism Components.
+pub mod mechanisms;
 /// A damped rigid-body network behind the Component contract.
 pub mod network;
 /// A rigid-body network with Maxwell memory behind the Component contract.
 pub mod relaxation;
 pub(crate) mod snapshot;
 
+pub use articulated::{
+    ArticulatedTreeComponent, ArticulatedTreeConfig, ArticulatedTreeError,
+    ArticulatedTreeIntegrator, ArticulatedTreeState,
+};
+
 use core::num::NonZeroUsize;
 
 use fs_exec::Cx;
 use fs_exec::solver::snapshot_v2::StateIdentityCharterV2;
 use fs_ports::component::{
-    Class, Component, ContractViolation, PortRole, PortSpec, Proposal, Receipt,
+    Class, Component, ContractViolation, PortRole, PortSpec, PortTangent, Proposal, Receipt,
 };
 use fs_ports::{PortKind, StableId};
 
@@ -194,16 +207,29 @@ impl TorquePort {
 /// body, at the head of the inputs) and the body torque of its torque port,
 /// if it has one.
 pub(crate) fn held_wrenches(bodies: usize, torques: &[TorquePort], inputs: &[f64]) -> Vec<Wrench> {
-    let mut wrenches: Vec<Wrench> = (0..bodies)
-        .map(|body| Wrench {
+    let mut wrenches = Vec::with_capacity(bodies);
+    held_wrenches_into(bodies, torques, inputs, &mut wrenches);
+    wrenches
+}
+
+/// Allocation-free variant of [`held_wrenches`] writing into caller-owned
+/// scratch storage.
+pub(crate) fn held_wrenches_into(
+    bodies: usize,
+    torques: &[TorquePort],
+    inputs: &[f64],
+    wrenches: &mut Vec<Wrench>,
+) {
+    wrenches.clear();
+    for body in 0..bodies {
+        wrenches.push(Wrench {
             force_world: Vec3::new(inputs[3 * body], inputs[3 * body + 1], inputs[3 * body + 2]),
             torque_body: Vec3::ZERO,
-        })
-        .collect();
+        });
+    }
     for port in torques {
         wrenches[port.body].torque_body = port.held(inputs);
     }
-    wrenches
 }
 
 /// The bodies of a network where their drift begins, and what the drift is
@@ -346,6 +372,9 @@ impl Component for RigidBody {
 
         let start = components(old.pose().position_world());
         let end = components(after.pose().position_world());
+        let inv_mass = 1.0 / self.properties.mass();
+        let vel_before = components(old.linear_momentum_world().scale(inv_mass));
+        let vel_after = components(after.linear_momentum_world().scale(inv_mass));
         let omega_before = components(
             self.properties
                 .angular_velocity_body(old.angular_momentum_body()),
@@ -355,11 +384,18 @@ impl Component for RigidBody {
                 .angular_velocity_body(after.angular_momentum_body()),
         );
         let (mut force_sq, mut velocity_sq, mut torque_sq, mut omega_sq) = (0.0_f64, 0.0, 0.0, 0.0);
+        let mut pos_round_work_j = 0.0_f64;
+        let mut force_pos_j = 0.0_f64;
         for axis in 0..3 {
-            let velocity = (end[axis] - start[axis]) / dt_s;
+            // Translation-invariant midpoint velocity avoids `ulp(x) / dt` quantization
+            // at nonzero world positions (e.g. flight bodies at altitude) and matches
+            // `PortTangent`'s exact `dt / (2 m)` slope.
+            let velocity = 0.5 * (vel_before[axis] + vel_after[axis]);
             let omega = 0.5 * (omega_before[axis] + omega_after[axis]);
             outputs[axis] = velocity;
             outputs[3 + axis] = omega;
+            pos_round_work_j += inputs[axis] * (velocity * dt_s - (end[axis] - start[axis]));
+            force_pos_j += inputs[axis].abs() * (start[axis].abs() + end[axis].abs());
             force_sq += inputs[axis] * inputs[axis];
             velocity_sq += velocity * velocity;
             torque_sq += inputs[3 + axis] * inputs[3 + axis];
@@ -387,6 +423,7 @@ impl Component for RigidBody {
             + after_energy.rotational_kinetic_energy
             + potential_terms_j(gravity, self.properties, after);
         let scale_j = paired_j
+            + force_pos_j
             + stored_terms_j
             + work.kinetic_energy_change_j.abs()
             + work.gravitational_potential_energy_change_j.abs()
@@ -394,13 +431,189 @@ impl Component for RigidBody {
         Ok(Proposal::Step(Receipt {
             stored_change_j: work.mechanical_energy_change_j,
             dissipated_j: 0.0,
-            // The residual is `delta(K + V) - applied work`; a positive value
-            // is energy the integrator created.
-            numerical_loss_j: -work.work_energy_residual_j,
+            // `work_energy_residual_j = delta(K + V) - F.(x1 - x0) - tau_work`;
+            // adding `F.(dt*v_mid - (x1 - x0))` balances the midpoint wire work exactly.
+            numerical_loss_j: pos_round_work_j - work.work_energy_residual_j,
             entropy_generated_j_per_k: 0.0,
             energy_tolerance_j: 64.0 * f64::EPSILON * scale_j + f64::MIN_POSITIVE,
             residual: 0.0,
             tolerance: 0.0,
         }))
+    }
+}
+
+impl PortTangent for RigidBody {
+    fn jvp(
+        &self,
+        old: &RigidBodyState,
+        dt_s: f64,
+        inputs: &[f64],
+        d_inputs: &[f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), RigidBodyRefusal> {
+        cx.checkpoint().map_err(|_| RigidBodyRefusal::Cancelled)?;
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(DynamicsError::InvalidStepDuration.into());
+        }
+        self.integrator.gravity().validate()?;
+        old.validate()?;
+        self.properties.validate()?;
+        let wrench = Wrench {
+            force_world: Vec3::new(inputs[0], inputs[1], inputs[2]),
+            torque_body: Vec3::new(inputs[3], inputs[4], inputs[5]),
+        };
+        wrench.validate()?;
+        let d_force = Vec3::new(d_inputs[0], d_inputs[1], d_inputs[2]);
+        let d_torque = Vec3::new(d_inputs[3], d_inputs[4], d_inputs[5]);
+        if !d_force.is_finite() || !d_torque.is_finite() {
+            return Err(DynamicsError::NonFinite("rigid_body.jvp_input").into());
+        }
+        let inv_2m = 0.5 * dt_s / self.properties.mass();
+        d_outputs[0] = inv_2m * d_force.x;
+        d_outputs[1] = inv_2m * d_force.y;
+        d_outputs[2] = inv_2m * d_force.z;
+        let d_omega = crate::midpoint_rotation_tangent(
+            old.angular_momentum_body(),
+            old.pose().orientation(),
+            self.properties,
+            wrench.torque_body,
+            dt_s,
+            d_torque,
+            false,
+        )?;
+        d_outputs[3] = d_omega.x;
+        d_outputs[4] = d_omega.y;
+        d_outputs[5] = d_omega.z;
+        Ok(())
+    }
+
+    fn vjp(
+        &self,
+        old: &RigidBodyState,
+        dt_s: f64,
+        inputs: &[f64],
+        bar_outputs: &[f64],
+        bar_inputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), RigidBodyRefusal> {
+        cx.checkpoint().map_err(|_| RigidBodyRefusal::Cancelled)?;
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(DynamicsError::InvalidStepDuration.into());
+        }
+        self.integrator.gravity().validate()?;
+        old.validate()?;
+        self.properties.validate()?;
+        let wrench = Wrench {
+            force_world: Vec3::new(inputs[0], inputs[1], inputs[2]),
+            torque_body: Vec3::new(inputs[3], inputs[4], inputs[5]),
+        };
+        wrench.validate()?;
+        let bar_vel = Vec3::new(bar_outputs[0], bar_outputs[1], bar_outputs[2]);
+        let bar_omega = Vec3::new(bar_outputs[3], bar_outputs[4], bar_outputs[5]);
+        if !bar_vel.is_finite() || !bar_omega.is_finite() {
+            return Err(DynamicsError::NonFinite("rigid_body.vjp_input").into());
+        }
+        let inv_2m = 0.5 * dt_s / self.properties.mass();
+        bar_inputs[0] = inv_2m * bar_vel.x;
+        bar_inputs[1] = inv_2m * bar_vel.y;
+        bar_inputs[2] = inv_2m * bar_vel.z;
+        let bar_torque = crate::midpoint_rotation_tangent(
+            old.angular_momentum_body(),
+            old.pose().orientation(),
+            self.properties,
+            wrench.torque_body,
+            dt_s,
+            bar_omega,
+            true,
+        )?;
+        bar_inputs[3] = bar_torque.x;
+        bar_inputs[4] = bar_torque.y;
+        bar_inputs[5] = bar_torque.z;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tangent_tests {
+    use super::*;
+    use crate::{Pose, UnitQuaternion};
+    use fs_alloc::{ArenaConfig, ArenaPool};
+    use fs_exec::{Budget, CancelGate, ExecMode, StreamKey};
+    use fs_ports::component::conformance::{Case, check_port_tangent};
+
+    #[test]
+    fn rigid_body_port_tangent_matches_finite_differences_and_adjoint() {
+        let pool = ArenaPool::new(ArenaConfig::default());
+        let gate = CancelGate::new();
+        let key = StreamKey {
+            seed: 7,
+            kernel_id: 1,
+            tile: 0,
+            iteration: 0,
+        };
+        let gravity = Gravity::new(Vec3::new(0.0, 0.0, 9.80665)).unwrap();
+
+        let tilted = UnitQuaternion::from_axis_angle(Vec3::new(1.0, 2.0, -0.5), 0.7).unwrap();
+        let cases = [
+            // Principal-aligned asymmetric tumbling top
+            (
+                MassProperties::new(12.5, Vec3::ZERO, Vec3::new(3.0, 7.0, 9.0)).unwrap(),
+                Vec3::new(4.0, -9.0, 6.0),
+                [15.0, -8.0, 40.0, 2.5, -4.0, 1.8],
+            ),
+            // Rotated principal axes
+            (
+                MassProperties::from_principal_frame(
+                    280.0,
+                    Vec3::ZERO,
+                    Vec3::new(180.0, 420.0, 560.0),
+                    tilted,
+                )
+                .unwrap(),
+                Vec3::new(120.0, -50.0, 80.0),
+                [-200.0, 35.0, -3100.0, 45.0, -85.0, 30.0],
+            ),
+            // Single-axis spin perturbed off-axis (triggers coupled branch in FD)
+            (
+                MassProperties::new(8.0, Vec3::ZERO, Vec3::new(2.0, 5.0, 6.5)).unwrap(),
+                Vec3::new(0.0, 12.0, 0.0),
+                [0.0, 0.0, -78.0, 0.0, 3.0, 0.0],
+            ),
+            // Spherical inertia
+            (
+                MassProperties::new(4.0, Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap(),
+                Vec3::new(1.0, -2.0, 3.0),
+                [5.0, -3.0, 2.0, -1.0, 4.0, -2.0],
+            ),
+        ];
+
+        pool.scope(|arena| {
+            let cx = Cx::new(&gate, arena, key, Budget::INFINITE, ExecMode::Deterministic);
+            for (props, l0, inputs) in cases {
+                let body = RigidBody::new(RigidBodyIntegrator::new(gravity), props).unwrap();
+                let q0 = UnitQuaternion::from_axis_angle(Vec3::new(0.2, 1.0, -0.3), 0.35).unwrap();
+                let state = RigidBodyState::new(
+                    Pose::new(Vec3::new(1.0, -2.0, -5.0), q0).unwrap(),
+                    Vec3::new(100.0, -12.0, 8.0),
+                    l0,
+                )
+                .unwrap();
+                let stale = RigidBodyState::new(
+                    Pose::new(Vec3::ZERO, UnitQuaternion::IDENTITY).unwrap(),
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                )
+                .unwrap();
+                let case = Case {
+                    state: &state,
+                    stale: &stale,
+                    dt_s: 1.0 / 30.0,
+                    inputs: &inputs,
+                };
+                check_port_tangent(&body, &case, 1.0e-7, 1.0e-9, &cx)
+                    .expect("RigidBody PortTangent conforms");
+            }
+        });
     }
 }

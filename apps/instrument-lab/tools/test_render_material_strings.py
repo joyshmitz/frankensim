@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import render_material_strings as R
+import string_instrument_description as sid
 
 REPO = Path(__file__).resolve().parents[3]
 EXAMPLES = REPO / "crates/fs-couple/examples/material_strings"
@@ -18,6 +19,142 @@ CARDS = REPO / "data/instruments/descriptions/violin"
 
 
 class MaterialPreparation(unittest.TestCase):
+    def test_steel_string_guitar_string_tension_consistency(self):
+        # G1. Use the pitches as the tension chart prints them. A4-based
+        # unrounded pitches give different tensions even on the same scale.
+        guitar = CARDS.parent / "guitar-steel"
+        table = (guitar / "ej16-strings.tsv").read_text().splitlines()
+        values = {r[3]: float(r[4]) for line in table if (r := line.split("\t"))[0] == "scalar"}
+        pitches = (82.4, 110, 146.8, 196, 246.9, 329.6)
+        chart_lb = (26.0, 29.9, 30.5, 30.2, 23.3, 23.3)  # Tension Chart 13934, 25.5 inches
+        notes = ("e2", "a2", "d3", "g3", "b3", "e4")
+        for note, hz, printed in zip(notes, pitches, chart_lb, strict=True):
+            mu = values["linear_density_" + note]
+            force = mu * (2 * values["scale_length"] * hz) ** 2
+            # This checks the card's SI conversion, not a specimen. The
+            # maker gives no sigma and the wound core sizes are estimates.
+            self.assertAlmostEqual(force, values["tension_" + note], delta=0.005)
+            weight = mu * 0.0254 / 0.45359237
+            chart = weight * (2 * 25.5 * hz) ** 2 / 386.4
+            print(f"EJ16 {note} {hz:g} Hz, 24.84 in {force:.4f} N, 25.5 in {chart:.3f} vs {printed:.1f} lb")
+
+    def test_steel_string_guitar_fret_positions_reported(self):
+        # G1. Each fret spans a distinct width of the tapered fingerboard.
+        folder = REPO / "data/instruments/geometry/guitar-steel-seagull-2008"
+        obj = (folder / "guitar-steel-seagull-2008.obj").read_text()
+        vertices = [tuple(map(float, r.split()[1:])) for r in obj.splitlines() if r.startswith("v ")]
+
+        def group(name):
+            faces = obj.split(f"\ng {name}\n")[1].split("\ng ")[0].splitlines()
+            return {vertices[int(i) - 1] for r in faces if r.startswith("f ") for i in r.split()[1:]}
+
+        rows = (folder / "dimensions.tsv").read_text().splitlines()[2:]
+        dims = {r[2]: float(r[3]) for r in (line.split("\t") for line in rows)
+                if r[1] == "print-2008" or r[0] == "bridge"}
+        # The pin heads share the saddle group. Only the saddle spans the full width.
+        block = group("saddle_tusq_white")
+        half_width = max(abs(y) for _, y, _ in block)
+        edge = [(x, z) for x, y, z in block if abs(y) == half_width]
+        self.assertEqual(max(z for _, z in edge), dims["saddle-top"])
+        self.assertLessEqual(min(x for x, _ in edge), dims["saddle-line"])
+        self.assertGreaterEqual(max(x for x, _ in edge), dims["saddle-line"])
+        frets = {}
+        for x, y, _ in group("silver_frets"):
+            frets.setdefault(abs(y), []).append(x)
+        centres = sorted((min(xs) + max(xs)) / 2 for xs in frets.values())
+        self.assertEqual(len(centres), 20)
+        # Report deviations only. A compensated fret need not lie on the ideal line.
+        errors = [x - (dims["saddle-line"] - dims["scale-length"] * 2 ** (-i / 12))
+                  for i, x in enumerate(centres, 1)]
+        print("Fret 1–20 minus 12-TET (µm)", [round(e * 1e6, 3) for e in errors])
+
+    def test_g1_saddle_spacing_and_polarization_on_the_steel_guitar_mesh(self):
+        guitar = CARDS.parent / "guitar-steel"
+        mesh = REPO / "data/instruments/geometry/guitar-steel-seagull-2008/shell-assembly-dreadnought.tsv"
+        part = mesh.read_text().split("\ncomponent\t")[5].splitlines()
+        self.assertEqual(part[0].split()[0], "bridge")
+        nodes = [tuple(map(float, r.split()[1:4])) for r in part if r.startswith("node\t")]
+        triangles = [list(map(int, r.split()[1:4])) for r in part if r.startswith("tri\t")]
+
+        def rows(name, ext, key):
+            text = (guitar / f"seagull-s6-{name}.{ext}").read_text()
+            return [r.split() for r in text.splitlines() if r.startswith(key + " ")]
+
+        bank = rows("six-string", "assembly", "bridge-triangle")
+        self.assertEqual(len(bank), 6)
+        # The body starts at fret 14. The mesh represents the centre of
+        # the bridge, not the contact line of the nominal straight saddle.
+        table = (guitar / "ej16-strings.tsv").read_text().splitlines()
+        scale, = (float(r.split("\t")[4]) for r in table if r.startswith("scalar\tscale-length\t"))
+        saddle = scale * 2 ** (-14 / 12)
+        dimensions = {r[2]: float(r[3]) for line in (mesh.parent / "dimensions.tsv").read_text().splitlines()
+                      if (r := line.split("\t"))[0] == "bridge"}
+        self.assertAlmostEqual(saddle, dimensions["saddle-line"], delta=1e-9)
+        for i, note in enumerate(("e2", "a2", "d3", "g3", "b3", "e4")):
+            self.assertEqual(rows(note, "assembly", "bridge-triangle"), [bank[i]])
+            self.assertEqual(bank[i][1], "bridge")
+            triangle = triangles[int(bank[i][2])]
+            weights = list(map(float, bank[i][3:6]))
+            arm = bank[i][9:12]
+            x, y, z = [sum(nodes[n][axis] * w for n, w in zip(triangle, weights)) + float(offset)
+                       for axis, offset in enumerate(arm)]
+            self.assertAlmostEqual(x, saddle, delta=1e-9)
+            self.assertAlmostEqual(y, (i - 2.5) * 0.0108, delta=1e-9)
+            self.assertEqual(bank[i][6:9], ["0", "0", "1"])
+            self.assertAlmostEqual(z, dimensions["saddle-top"], delta=1e-9)
+            self.assertEqual(arm[1], "0")
+            for card, j in ((note, 0), ("strum-open", i), ("arpeggio-open", i)):
+                lateral = rows(card, "material-strings", "translational-bridge")[j]
+                wire = rows(card, "material-strings", "string")[j]
+                self.assertEqual(int(lateral[1]), j)
+                self.assertEqual(wire[8], lateral[2])
+                self.assertAlmostEqual(float(wire[2]) * float(wire[8]), scale, delta=1e-12)
+                self.assertEqual(lateral[5:17], ["4", "triangle", *bank[i][2:6], "0", "-1", "0", *arm])
+
+    def test_g1_captured_bow_on_a_material_string(self):
+        desc = CARDS.parent
+        trace = sid.cello_motion(desc / "players/cello-open-strings-bow-kinematics-pamies-vila-2024.tsv",
+                                 1897, 2165)
+        cello = sid.StringInstrumentDescription.load(desc / "cello/description.tsv")
+        card = cello.lower_bow_motion("D3", trace)
+        shell = (REPO / "data/instruments/geometry/cello-castelbarco-1697-shell/cello-shell-D3.material-strings").read_text()
+
+        def commands(text):
+            return [r.split("\t") for r in text.splitlines() if r.startswith(("initial\t", "event\t"))]
+
+        with self.assertRaisesRegex(ValueError, "moving-station"):
+            R.bow_schedule(shell, card, 0, 0.1)
+        with self.assertRaisesRegex(ValueError, "residual flexibility"):
+            R.bow_schedule(shell, card, 0, None, motion_limits=(0.25, 1e-5))
+        fixed = R.bow_schedule(shell, card, 0, None, mean_station=True)
+        beta = sum((a[1] + b[1]) / 2 for a, b in zip(trace, trace[1:])) / (len(trace) - 1)
+        self.assertIn("bow-residual-flexibility exact-static-green", fixed)
+        self.assertNotIn("bow_station_motion", fixed)
+        for r in commands(fixed):
+            self.assertAlmostEqual(float(r[-1]), (1 - beta) * 0.8)
+
+        mobile = shell.replace("bow-residual-flexibility exact-static-green\n", "")
+        moving = R.bow_schedule(mobile, card, 0, None, motion_limits=(0.25, 1e-5))
+        for result in (moving, fixed):
+            self.assertIn("audio 48000 77600 4 128", result)
+            self.assertEqual([r[:-1] for r in commands(result)], [r[:-1] for r in commands(card)])
+        knots = [(0, float(commands(moving)[0][-1]))]
+        knots.extend((int(t), float(pos)) for k, t, pos in
+                     (r.split() for r in moving.splitlines() if r.startswith("bow_station_knot ")))
+        self.assertLessEqual(len(knots) - 1, 128)
+        self.assertEqual(knots[-1][0], 268 * 200 + 960)  # end of the 20 ms lift
+        j = 1
+        for i, (_, beta) in enumerate(trace):
+            t = i * 200
+            while knots[j][0] < t:
+                j += 1
+            (a, x), (b, y) = knots[j - 1:j + 1]
+            pos = x + (y - x) * (t - a) / (b - a)
+            self.assertLessEqual(abs(pos - (1 - beta) * 0.8) * 0.8625, 1e-5)
+        for limits, message in [((0.001, 1e-5), "speed limit"), ((0.25, 0), "128 native knots")]:
+            with self.assertRaisesRegex(ValueError, message):
+                R.bow_schedule(mobile, card, 0, None, motion_limits=limits)
+
     def test_every_open_note_retains_the_complete_material_bank_and_only_rebinds_the_bow(self):
         original = (EXAMPLES / "cannone-dominant-g3.material-strings").read_text()
         original_header = original.split("\nschedule\n")[0].splitlines()
@@ -36,8 +173,44 @@ class MaterialPreparation(unittest.TestCase):
             self.assertEqual([r[:-1] for r in commands], [r[:-1] for r in old])
             self.assertTrue(all(r[-1] == "7.707571801566581e-1" for r in commands))
 
-    def test_original_shell_sources_reach_native_render_and_portable_export_without_python_lowering(self):
+    def test_g3_solo_bass_keeps_each_material_gesture_and_bridge_together(self):
+        shell = REPO / "data/instruments/geometry/double-bass-johannsson-shell"
+        bass = CARDS.parent / "double-bass/description.tsv"
         root = Path(tempfile.mkdtemp())
+        for note in ("E1", "A1", "D2", "G2"):
+            with self.subTest(note=note):
+                out = root / note
+                self.assertEqual(R.main(["--instrument", str(bass), "--note", note,
+                                         "--out", str(out), "--prepare-only"]), 0)
+                packet = json.loads((out / "experiment.native.json").read_bytes())
+                version = "al6" if note == "E1" else "al6la"
+                card = shell / f"bass-shell-lb-eq13-{version}-{note}.material-strings"
+                self.assertEqual(base64.b64decode(packet["source"]), card.read_bytes())
+                files = {a["path"]: base64.b64decode(a["bytes"]) for a in packet["attachments"]}
+                profiles = packet["stringProfiles"]
+                self.assertEqual(files[profiles["shellTablePath"]], (shell / "bass-h19-s2d.tsv").read_bytes())
+                bridge = shell / f"bass-h19-{note[0]}-lb.assembly"
+                self.assertEqual(files[profiles["shellOptionsPath"]], bridge.read_bytes())
+                for token in (card.read_text() + "\n" + bridge.read_text()).split():
+                    if token.endswith(".fsmatpk"):
+                        self.assertEqual(files[token], (EXAMPLES / "packs" / token).read_bytes())
+
+    def test_solo_material_render_refuses_missing_performance_and_conflicting_controls(self):
+        bass = CARDS.parent / "double-bass/description.tsv"
+        desc = sid.StringInstrumentDescription.load(bass)
+        del desc.notes["D2"]["performance"]
+        with self.assertRaisesRegex(ValueError, r"note\.D2\.performance"):
+            desc.resolve_note_plan("D2", REPO)
+        out = Path(tempfile.mkdtemp()) / "conflict"
+        for option in ("--performance", "--bow-card", "--string-index", "--bow-distance-from-bridge"):
+            with self.subTest(option=option), self.assertRaises(SystemExit) as refusal:
+                R.main(["--instrument", str(bass), "--note", "D2", "--out", str(out),
+                        "--prepare-only", option, "0"])
+            self.assertEqual(refusal.exception.code, 2)
+            self.assertFalse(out.exists())
+
+    def test_original_shell_sources_reach_native_render_and_portable_export_without_python_lowering(self):
+        root = Path(tempfile.mkdtemp()).resolve()
         source = EXAMPLES / "cannone-dominant-g3.material-strings"
         table = REPO / "data/instruments/geometry/violin-cannone-guarneri-1743-esrf2026/shell-assembly-h8.tsv"
         assembly = EXAMPLES / "cannone-h8.assembly"
@@ -121,7 +294,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
                 R.gas_records(source, None, "mixture 293.15 101325 mole 1 N2 1")
 
     def test_prepare_only_normalizes_crlf_to_the_native_canonical_schedule(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         source = root / "source.material-strings"
         original = (EXAMPLES / "pluck.material-strings").read_bytes().replace(b"\n", b"\r\n")
         source.write_bytes(original)
@@ -137,7 +310,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
         self.assertEqual(source.read_bytes(), original)
 
     def test_pack_replacement_is_bytes_only_and_refuses_unconsumed_or_duplicate_names(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         packs = root / "packs"
         packs.mkdir()
         (packs / "wire.fsmatpk").write_bytes(b"original pack bytes")
@@ -154,7 +327,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
 
 
     def test_source_manifests_reach_measured_packets_and_native_render_without_rewriting_setup(self):
-        root = Path(tempfile.mkdtemp()).resolve()
+        root = Path(tempfile.mkdtemp()).resolve().resolve()
         original = (EXAMPLES / "measured-cello-g.material-strings").read_text()
         # A native source path has no required filename extension.
         original = original.replace("cello-g-whole.fsmatpk", "strings/whole.source")
@@ -247,7 +420,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
         self.assertEqual(stale.read_bytes(), b"stale pack must never win an explicit compilation")
 
     def test_editable_material_export_preserves_nested_source_paths_and_avoids_existing_names(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         source = root / "performance.material-strings"
         source.write_bytes(b"frankensim-material-strings-v3\r\n")
         original = {"wire.fsmatpk": b"native compiled pack", "material-sources-0": b"other original pack"}
@@ -269,7 +442,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
         self.assertEqual((root / "wire.fsmatpk").read_bytes(), original["wire.fsmatpk"])
 
     def test_editable_material_export_counts_generated_packs_and_refuses_unportable_inputs(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         source = root / "performance.material-strings"
         source.write_bytes(b"frankensim-material-strings-v3\n")
         (root / "wire.fsmatpk").write_bytes(b"native compiled pack")
@@ -296,7 +469,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
         self.assertFalse((root / "experiment.native.json").exists())
 
     def test_manifest_bindings_refuse_conflicts_missing_sources_and_failed_compilation(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         (root / "wire.fsmatpk").write_bytes(b"stale wire")
         output = root / "new"
         output.mkdir()
@@ -369,7 +542,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
                             "--out", "uncreated", *options])
 
     def test_material_stop_model_sources_and_explicit_native_paths_reach_the_complete_experiment(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         original = (EXAMPLES / "pluck.material-strings").read_text()
         source = root / "source.material-strings"
         source.write_text(original)
@@ -412,7 +585,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
             self.assertEqual(base64.b64decode(packet["source"]), original.encode())
 
     def test_native_launch_consumes_the_substituted_gas_pack_and_original_tension(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         # This executable is an I/O witness, not a mock physical model. It checks
         # the actual staged files received by the subprocess and records them.
         executable = root / "material_strings"
@@ -453,7 +626,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
             R.main(args)
 
     def test_portable_coating_guard_refuses_invalid_or_inexact_budgets_before_io(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         # JavaScript must retain the native budgets exactly through a saved packet.
         for index, budget in enumerate((["0", "2"], ["1", "9007199254740992"])):
             output = root / f"refused-{index}"
@@ -464,7 +637,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
             self.assertFalse(output.exists())
 
     def test_prepare_only_exports_complete_profiles_and_original_gas_sources_without_an_engine(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         original = (EXAMPLES / "pluck.material-strings").read_text()
         source = root / "source.material-strings"
         source.write_text(original)
@@ -517,7 +690,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
         self.assertEqual(source.read_text(), original)
 
     def test_violin_material_bank_export_keeps_original_sections_and_explicit_decimation(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         source = EXAMPLES / "cannone-dominant-g3.material-strings"
         output = root / "violin"
         self.assertEqual(R.main(["--prepare-only", "--performance", str(source), "--out", str(output),
@@ -531,7 +704,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
         self.assertGreaterEqual(len(packet["attachments"]), 5)
 
     def test_lab_export_requires_explicit_source_policies_and_never_overwrites_an_experiment(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         source = root / "performance.material-strings"
         source.write_bytes(b"frankensim-material-strings-v3\r\n# \xc2\xb5\r\n")
         path = R.write_lab_experiment(source, root, [], {}, None, True)
@@ -545,7 +718,7 @@ print(json.dumps({'performance': source.read_text(), 'table': table.read_bytes()
         self.assertFalse((root / "refused").exists())
 
     def test_fiber_contact_and_native_decimation_keep_the_original_mechanical_clock(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         executable = root / "material_strings"
         executable.write_text("""#!/usr/bin/env python3
 import json, sys
@@ -572,16 +745,33 @@ Path(sys.argv[2]).write_bytes(b'render witness')
                  for name in ("wire.fsmatpk", "body.fsmatpk", "fiber.fsmatpk")}
         for name, data in packs.items():
             (root / name).write_bytes(data)
-        self.assertEqual(R.main(["--renderer", str(executable), "--performance", str(source),
-                                 "--stop-profile", str(stops), "--decimate", "--out", str(root / "run")]), 0)
+        args = ["--renderer", str(executable), "--performance", str(source),
+                "--stop-profile", str(stops), "--decimate"]
+        self.assertEqual(R.main([*args, "--bow-trace", "--energy-trace", "--out", str(root / "run")]), 0)
         witness = json.loads((root / "run/render.log").read_text())
         self.assertEqual(witness["performance"], original)
         self.assertEqual(witness["stop"], stop_bytes.hex())
         self.assertEqual((root / "run/stops.profile").read_bytes(), stop_bytes)
         self.assertEqual(witness["packs"], {name: data.hex() for name, data in packs.items()})
-        self.assertEqual(witness["args"], ["--stop-profile", str(root / "run/stops.profile"), "--decimate"])
+        self.assertEqual(witness["args"], ["--stop-profile", str(root / "run/stops.profile"), "--decimate",
+                         "--bow-trace", str(root / "run/bow-trace.tsv"),
+                         "--energy-trace", str(root / "run/energy-trace.tsv")])
+        self.assertEqual(R.main([*args, "--bridge-force", "--out", str(root / "force")]), 0)
+        force = json.loads((root / "force/render.log").read_text())
+        self.assertEqual(force["performance"], original)
+        self.assertEqual(force["args"][-2:], ["--bridge-force", str(root / "force/bridge-force.tsv")])
         self.assertEqual(source.read_text(), original)
         self.assertEqual(stops.read_bytes(), stop_bytes)
+
+    def test_traces_refuse_incompatible_native_writers_before_staging(self):
+        out = Path(tempfile.mkdtemp()) / "conflict"
+        for flags in (["--bridge-force", "--bow-trace"], ["--bridge-force", "--energy-trace"],
+                      ["--energy-trace", "--contact-thermal", "profile"], ["--bow-trace", "--prepare-only"],
+                      ["--bridge-force", "--loaded-response-only", "100", "200", "3", "0"]):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit) as refusal:
+                R.main(["--performance", "absent", "--renderer", "python3", "--out", str(out), *flags])
+            self.assertEqual(refusal.exception.code, 2)
+            self.assertFalse(out.exists())
 
 
 class LoadedResponses(unittest.TestCase):
@@ -627,7 +817,7 @@ class LoadedResponses(unittest.TestCase):
                     R.main([*base, *conflict])
 
     def test_loaded_native_launch_stages_original_sources_and_emits_no_wav(self):
-        root = Path(tempfile.mkdtemp())
+        root = Path(tempfile.mkdtemp()).resolve()
         executable = root / "material_strings"
         # This is an I/O witness only. No harmonic or acoustic value is fabricated.
         executable.write_text("""#!/usr/bin/env python3

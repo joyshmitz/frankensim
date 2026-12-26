@@ -1,0 +1,24 @@
+[package]
+name = "aeroacoustic"
+edition = "2024"
+version = "0.1.0"
+publish = false
+description = "Raw WebAssembly ABI for declarative geometry and pressure-driven ducts"
+
+[workspace]
+
+# Link the archive with just the device exports. An implicit executable
+# link also exports unrelated browser bindings from geometry dependencies.
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+# The standalone editor needs neither option. A supply is a separate
+# Wasm instance. Full-rate inspection reads the same instance as playback.
+pressure-source = []
+full-rate = []
+
+[dependencies]
+fs-geom = { path = "../../crates/fs-geom" }
+fs-math = { path = "../../crates/fs-math" }
+fs-rep-frep = { path = "../../crates/fs-rep-frep" }

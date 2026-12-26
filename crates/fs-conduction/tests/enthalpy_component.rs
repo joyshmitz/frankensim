@@ -13,19 +13,25 @@
 //! flux, a heater through the kernel steps it exactly as the owner steps
 //! itself, and it refuses what it cannot carry. Its state codec reads what
 //! it wrote, and its identity follows the chart, the ports and the step
-//! policies. Run with
+//! policies. Its stage residual passes the kit, and a loop of the body, a
+//! wall and a lump solved monolithically meets the same loop solved by
+//! interface Newton. Run with
 //! `cargo test -p fs-conduction --features component --test enthalpy_component`.
 #![cfg(feature = "component")]
 // Exact float comparisons here assert bitwise agreement with the owner.
 #![allow(clippy::float_cmp)]
 
+use std::sync::Arc;
+
 use fs_alloc::{ArenaConfig, ArenaPool};
 use fs_conduction::component::{EnthalpyBody, PatchPort};
 use fs_conduction::fixtures::{box_grid, on_box_face};
 use fs_conduction::material::LiquidMassFractionConductivity;
+use fs_conduction::transient::enthalpy::heterogeneous::EnthalpyRadiation;
 use fs_conduction::transient::enthalpy::material::{
     ExactMaterialEnthalpySource, MaterialEnthalpyTransport,
 };
+use fs_conduction::transient::enthalpy::sdirk::EnthalpySdirk2Input;
 use fs_conduction::transient::enthalpy::{
     EnthalpyBackwardEuler, EnthalpyBudget, EnthalpyStepConfig,
 };
@@ -40,12 +46,14 @@ use fs_matdb::{
     PropertyValue, Provenance, QueryPoint, SelectionPolicy, UncertaintyModel,
 };
 use fs_material::phase::{HeatCapacitySourceQuery, SolidLiquidPhase};
-use fs_ports::component::conformance::{Case, Observed, check_component, check_port_tangent};
+use fs_ports::component::conformance::{
+    Case, Observed, check_component, check_port_tangent, check_stage_residual,
+};
 use fs_ports::component::{Component, Proposal};
 use fs_qty::{Density, Dims, QuantitySpec, Temperature};
 use fs_solver::NewtonKrylovConfig;
-use fs_system::SystemBuilder;
-use fs_system::elements::{Heater, SourceAccount, Waveform};
+use fs_system::elements::{Conductance, HeatCapacity, Heater, SourceAccount, Waveform};
+use fs_system::{BlockSolveMode, BlockSolverPolicy, SystemBuilder};
 
 fn with_cx<R>(f: impl FnOnce(&Cx<'_>) -> R) -> R {
     let gate = CancelGate::new_clock_free();
@@ -187,8 +195,12 @@ struct Parts {
 }
 
 fn mesh() -> &'static ConductionMesh {
+    leak(owned_mesh())
+}
+
+fn owned_mesh() -> ConductionMesh {
     let (complex, positions) = box_grid([3, 2, 2], [LENGTH_M, 0.02, 0.02]);
-    leak(ConductionMesh::new(complex, positions).unwrap())
+    ConductionMesh::new(complex, positions).unwrap()
 }
 
 /// Two end faces, `left` (x = 0) and `right` (x = L), each with its own
@@ -321,7 +333,8 @@ fn patch_mean_k(parts: Parts, h: &[f64], at: f64) -> f64 {
 /// difference quotient of its step within 1e-6 relative, above a floor of
 /// the patch rounding plus 1e-9 K for where Newton stops; and its ports
 /// read the closed-form `T(h)` of the state it returns, area-averaged over
-/// each end, within 1e-9 K.
+/// each end, within 1e-9 K; and its stage residual passes the kit at that
+/// state within 1e-8 J and 1e-6 relative.
 #[test]
 fn an_enthalpy_body_of_a_card_conforms_and_its_tangent_is_the_derivative_of_its_step() {
     with_cx(|cx| {
@@ -371,6 +384,8 @@ fn an_enthalpy_body_of_a_card_conforms_and_its_tangent_is_the_derivative_of_its_
                 .unwrap();
             assert!(matches!(proposal, Proposal::Step(_)));
             assert_eq!(means.as_slice(), outputs.as_slice());
+            check_stage_residual(&body, &case, &new, 1.0e-6, 1.0e-8, cx)
+                .unwrap_or_else(|failure| panic!("stage at {dt_s} s, {heat_w:?} W: {failure}"));
             for (port, at) in [(0, 0.0), (1, LENGTH_M)] {
                 let expected = patch_mean_k(parts, &new, at);
                 eprintln!(
@@ -396,12 +411,424 @@ fn an_enthalpy_body_of_a_card_conforms_and_its_tangent_is_the_derivative_of_its_
     });
 }
 
+/// Geometric P1 integration, independent of the chart and reference masses.
+fn volume_mean(parts: Parts, field: &[f64]) -> f64 {
+    parts
+        .mesh
+        .complex()
+        .tets
+        .iter()
+        .enumerate()
+        .map(|(element, vertices)| {
+            parts.mesh.element_volume(element)
+                * vertices.iter().map(|&v| field[v as usize]).sum::<f64>()
+                / 4.0
+        })
+        .sum::<f64>()
+        / parts.mesh.total_volume()
+}
+
+/// Uniform watts per volume give a uniform specific-enthalpy increment;
+/// temperature follows the original Cp(T) inverse, including signed cooling.
+#[test]
+fn a_volume_port_advances_uniform_enthalpy_and_returns_the_nonlinear_temperature() {
+    with_cx(|cx| {
+        let parts = parts();
+        let body = EnthalpyBody::new(
+            solver(cx, parts),
+            problem(parts),
+            &[PatchPort::Volume("bulk")],
+            config(),
+            adjoint(),
+        )
+        .unwrap();
+        assert_eq!(body.patch_area_m2(0), 0.0);
+        assert!(body.trace_vertices(0).is_none());
+        let old = vec![h_of(300.0); parts.mesh.vertex_count()];
+        let stale = vec![h_of(400.0); old.len()];
+        let mass_kg = 8000.0 * parts.mesh.total_volume();
+        for (dt_s, power_w) in [(1.0, 40.0), (2.0, -20.0)] {
+            let inputs = [power_w];
+            let case = Case {
+                state: &old,
+                stale: &stale,
+                dt_s,
+                inputs: &inputs,
+            };
+            let Observed::Stepped { receipt, audit, .. } =
+                check_component(&body, &case, cx).unwrap()
+            else {
+                panic!("uniform enthalpy heating requested a shorter step");
+            };
+            let heat_j = dt_s * power_w;
+            assert!((receipt.stored_change_j - heat_j).abs() <= ENERGY_TOLERANCE_J);
+            assert!((audit.port_energy_in_j - heat_j).abs() < 1.0e-12);
+            let expected_h = h_of(300.0) + heat_j / mass_kg;
+            let expected_t = t_of(expected_h);
+            let mut end = Vec::new();
+            let mut outputs = [0.0];
+            body.propose(&old, dt_s, &inputs, &mut end, &mut outputs, cx)
+                .unwrap();
+            assert!(end.iter().all(|h| (h - expected_h).abs() < 1.0e-6));
+            assert!((outputs[0] - expected_t).abs() < 1.0e-8);
+            let frozen_cp_temperature = 300.0 + heat_j / (mass_kg * 475.0);
+            assert!((outputs[0] - frozen_cp_temperature).abs() > 1.0e-5);
+            let floor =
+                (8.0 * f64::EPSILON * 400.0 + 1.0e-9) / (power_w.abs() * f64::EPSILON.cbrt());
+            check_port_tangent(&body, &case, 1.0e-6, floor, cx).unwrap();
+            check_stage_residual(&body, &case, &end, 1.0e-6, 1.0e-8, cx).unwrap();
+        }
+    });
+}
+
+/// Nonuniform enthalpy is converted pointwise before volume averaging. Both
+/// heat accounts and the whole evolved field must match the original owner.
+#[test]
+fn mixed_enthalpy_volume_and_boundary_inputs_match_the_native_source_owner() {
+    with_cx(|cx| {
+        let parts = parts();
+        let body = EnthalpyBody::new(
+            solver(cx, parts),
+            problem(parts),
+            &[PatchPort::Volume("bulk"), PatchPort::Mean("right")],
+            config(),
+            adjoint(),
+        )
+        .unwrap();
+        let inputs = [12.0, -3.0];
+        let dt_s = 2.0;
+        let old = initial(parts);
+        let heated = Parts {
+            source: leak(ScalarField::Uniform(inputs[0] / parts.mesh.total_volume())),
+            boundary: boundary(
+                parts.mesh,
+                ThermalBc::adiabatic(),
+                ThermalBc::neumann(-inputs[1] / body.patch_area_m2(1)).unwrap(),
+            ),
+            ..parts
+        };
+        let native = solver(cx, parts)
+            .advance(cx, problem(heated), None, &old, dt_s, config())
+            .unwrap();
+        let mut end = Vec::new();
+        let mut outputs = [0.0; 2];
+        body.propose(&old, dt_s, &inputs, &mut end, &mut outputs, cx)
+            .unwrap();
+        assert_eq!(end, native.specific_enthalpy_j_kg);
+        assert!((native.source_w - inputs[0]).abs() < 1.0e-12);
+        assert!((native.neumann_out_w + inputs[1]).abs() < 1.0e-12);
+        let heat_j = dt_s * inputs.iter().sum::<f64>();
+        assert!((native.stored_energy_change_j - heat_j).abs() <= ENERGY_TOLERANCE_J);
+        let temperature: Vec<_> = end.iter().copied().map(t_of).collect();
+        assert!((outputs[0] - volume_mean(parts, &temperature)).abs() < 1.0e-9);
+        assert!((outputs[1] - patch_mean_k(parts, &end, LENGTH_M)).abs() < 1.0e-9);
+        assert!((outputs[0] - t_of(volume_mean(parts, &end))).abs() > 1.0e-3);
+
+        let stale = vec![h_of(400.0); old.len()];
+        let case = Case {
+            state: &old,
+            stale: &stale,
+            dt_s,
+            inputs: &inputs,
+        };
+        let Observed::Stepped { receipt, audit, .. } = check_component(&body, &case, cx).unwrap()
+        else {
+            panic!("mixed enthalpy heating requested a shorter step");
+        };
+        assert!((receipt.stored_change_j - heat_j).abs() <= ENERGY_TOLERANCE_J);
+        assert!((audit.port_energy_in_j - heat_j).abs() < 1.0e-12);
+        let floor = (8.0 * f64::EPSILON * 400.0 + 1.0e-9) / (12.0 * f64::EPSILON.cbrt());
+        check_port_tangent(&body, &case, 1.0e-6, floor, cx).unwrap();
+        check_stage_residual(&body, &case, &end, 1.0e-6, 1.0e-8, cx).unwrap();
+    });
+}
+
+#[test]
+fn owned_enthalpy_body_preserves_exact_calorics_ports_and_a_static_system_node() {
+    use fs_ports::component::PortTangent;
+
+    with_cx(|cx| {
+        let parts = parts();
+        let ports = [PatchPort::Volume("bulk"), PatchPort::Mean("right")];
+        let borrowed = EnthalpyBody::new(
+            solver(cx, parts),
+            problem(parts),
+            &ports,
+            config(),
+            adjoint(),
+        )
+        .unwrap();
+        // These construction values leave scope before any proposal or kernel step.
+        let owned: EnthalpyBody<'static, 'static> = {
+            let mesh = owned_mesh();
+            let boundary = parts.boundary.clone();
+            let material = parts.transport.conductivity().clone();
+            let curve = parts.transport.caloric().curve().clone();
+            EnthalpyBody::owned(
+                cx,
+                mesh,
+                boundary,
+                material,
+                curve,
+                parts.transport.reference_density_kg_m3(),
+                &ports,
+                config(),
+                adjoint(),
+            )
+            .unwrap()
+        };
+        assert_eq!(owned.vertex_count(), parts.mesh.vertex_count());
+        assert_eq!(
+            owned.reference_nodal_masses_kg(),
+            borrowed.reference_nodal_masses_kg()
+        );
+        assert_eq!(
+            owned.phase_curve().sensible_heat_capacities_on_interval(0),
+            Some([450.0, 550.0])
+        );
+        let (mut own_identity, mut borrowed_identity) = (Vec::new(), Vec::new());
+        owned.identity_words(&mut own_identity);
+        borrowed.identity_words(&mut borrowed_identity);
+        assert!(!own_identity.is_empty());
+        assert_eq!(own_identity, borrowed_identity);
+
+        let old = initial(parts);
+        let inputs = [12.0, 3.0];
+        let dt = 0.5;
+        let evaluate = |body: &EnthalpyBody<'_, '_>| {
+            let (mut end, mut outputs) = (Vec::new(), [0.0; 2]);
+            let proposal = body
+                .propose(&old, dt, &inputs, &mut end, &mut outputs, cx)
+                .unwrap();
+            assert!(matches!(proposal, Proposal::Step(_)));
+            (proposal, end, outputs)
+        };
+        let result = evaluate(&owned);
+        assert_eq!(result, evaluate(&borrowed));
+        let (_, end, outputs) = result;
+        let heat = owned.stored_energy_j(&end).unwrap() - owned.stored_energy_j(&old).unwrap();
+        assert!((heat - dt * 15.0).abs() <= ENERGY_TOLERANCE_J);
+        let temperatures: Vec<_> = end.iter().copied().map(t_of).collect();
+        assert!((outputs[0] - volume_mean(parts, &temperatures)).abs() < 1.0e-9);
+        assert!((outputs[1] - patch_mean_k(parts, &end, LENGTH_M)).abs() < 1.0e-9);
+        let (mut own_words, mut borrowed_words) = (Vec::new(), Vec::new());
+        assert!(owned.encode_state(&end, &mut own_words));
+        assert!(borrowed.encode_state(&end, &mut borrowed_words));
+        assert_eq!(own_words, borrowed_words);
+        assert_eq!(owned.decode_state(&borrowed_words), Some(end.clone()));
+        assert_eq!(borrowed.decode_state(&own_words), Some(end.clone()));
+
+        let (mut own_tangent, mut borrowed_tangent) = ([0.0; 2], [0.0; 2]);
+        owned
+            .jvp(&old, dt, &inputs, &[0.25, -0.5], &mut own_tangent, cx)
+            .unwrap();
+        borrowed
+            .jvp(&old, dt, &inputs, &[0.25, -0.5], &mut borrowed_tangent, cx)
+            .unwrap();
+        assert_eq!(own_tangent, borrowed_tangent);
+        let stale = vec![h_of(400.0); old.len()];
+        let case = Case {
+            state: &old,
+            stale: &stale,
+            dt_s: dt,
+            inputs: &inputs,
+        };
+        let floor = (8.0 * f64::EPSILON * 400.0 + 1.0e-9) / (12.0 * f64::EPSILON.cbrt());
+        check_port_tangent(&owned, &case, 1.0e-6, floor, cx).unwrap();
+        check_stage_residual(&owned, &case, &end, 1.0e-6, 1.0e-8, cx).unwrap();
+
+        let (mut system, node) = {
+            let mut builder = SystemBuilder::new();
+            let node = builder.add_with_tangent("owned", owned, old).unwrap();
+            let mut heat_ports = Vec::new();
+            for (name, power) in [("bulk", inputs[0]), ("right", inputs[1])] {
+                let heater = builder
+                    .add_with_tangent(
+                        name,
+                        Heater::new(Waveform::constant(power).unwrap()).unwrap(),
+                        SourceAccount::default(),
+                    )
+                    .unwrap();
+                let heat = builder.port(heater, "heat").unwrap();
+                builder
+                    .bond(builder.port(node, name).unwrap(), heat)
+                    .unwrap();
+                heat_ports.push(heat);
+            }
+            let mut system = builder.seal().unwrap();
+            for heat in heat_ports {
+                assert!(system.guess(heat, &[330.0]));
+            }
+            (system, node)
+        };
+        system.step(dt, cx).unwrap();
+        assert_eq!(system.state::<Vec<f64>>(node), Some(&end));
+        // The two heater accounts supply the heat inside this closed system.
+        assert!(system.ledger().boundary_energy_in_j().abs() < 1.0e-12);
+        assert!(system.ledger().energy_residual_j().abs() <= ENERGY_TOLERANCE_J);
+    });
+}
+
+#[test]
+fn owned_enthalpy_retained_be_and_sdirk_adjoints_outlive_and_release_their_solver_mesh() {
+    fn input(problem: ConductionProblem<'_>) -> EnthalpySdirk2Input<'_> {
+        EnthalpySdirk2Input {
+            problem,
+            interfaces: None,
+            radiation: EnthalpyRadiation::None,
+            contacts: None,
+        }
+    }
+    with_cx(|cx| {
+        let parts = parts();
+        let old = initial(parts);
+        let dt = 0.5;
+        let reference = solver(cx, parts);
+        let expected_be = reference
+            .linearize_step(cx, problem(parts), None, &old, dt, config())
+            .unwrap();
+        let expected_sdirk = reference
+            .linearize_sdirk2(cx, [input(problem(parts)); 2], &old, dt, config(), 0)
+            .unwrap();
+        let (be, sdirk, weak_mesh) = {
+            let mesh = Arc::new(owned_mesh());
+            let weak_mesh = Arc::downgrade(&mesh);
+            let curve = Arc::new(parts.transport.caloric().curve().clone());
+            let owner = EnthalpyBackwardEuler::uniform_owned(
+                cx,
+                Arc::clone(&mesh),
+                curve,
+                parts.transport.reference_density_kg_m3(),
+                EnthalpyBudget {
+                    max_vertices: 36,
+                    max_elements: 72,
+                },
+            )
+            .unwrap();
+            let local_problem = ConductionProblem {
+                mesh: &mesh,
+                ..problem(parts)
+            };
+            let be = owner
+                .linearize_step(cx, local_problem, None, &old, dt, config())
+                .unwrap();
+            let sdirk = owner
+                .linearize_sdirk2(cx, [input(local_problem); 2], &old, dt, config(), 0)
+                .unwrap();
+            (be, sdirk, weak_mesh)
+        };
+        // The owner and caller's Arc are gone; each retained derivative owns its geometry.
+        assert!(weak_mesh.upgrade().is_some());
+        assert_eq!(
+            be.primal().specific_enthalpy_j_kg,
+            expected_be.primal().specific_enthalpy_j_kg
+        );
+        assert_eq!(
+            sdirk.primal().second_stage.specific_enthalpy_j_kg,
+            expected_sdirk.primal().second_stage.specific_enthalpy_j_kg
+        );
+        let seed: Vec<_> = (0..old.len())
+            .map(|i| if i % 2 == 0 { 0.7 } else { -0.4 })
+            .collect();
+        assert_eq!(
+            be.apply_jacobian(cx, &seed).unwrap(),
+            expected_be.apply_jacobian(cx, &seed).unwrap()
+        );
+        assert_eq!(
+            be.pullback(cx, &seed, adjoint()).unwrap(),
+            expected_be.pullback(cx, &seed, adjoint()).unwrap()
+        );
+        assert_eq!(
+            sdirk.apply_jacobian_transpose(cx, [&seed, &seed]).unwrap(),
+            expected_sdirk
+                .apply_jacobian_transpose(cx, [&seed, &seed])
+                .unwrap()
+        );
+        let actual = sdirk
+            .pullback_stages(cx, [&seed, &seed], adjoint())
+            .unwrap();
+        let expected = expected_sdirk
+            .pullback_stages(cx, [&seed, &seed], adjoint())
+            .unwrap();
+        assert_eq!(
+            actual.previous_specific_enthalpy,
+            expected.previous_specific_enthalpy
+        );
+        assert_eq!(actual.source_density, expected.source_density);
+        assert_eq!(actual.stage_adjoint, expected.stage_adjoint);
+        drop(be);
+        assert!(weak_mesh.upgrade().is_some());
+        drop(sdirk);
+        assert!(weak_mesh.upgrade().is_none(), "retained mesh was leaked");
+    });
+}
+
+/// Volume support is bound into identity, and refused heat cannot replace a
+/// candidate or change the next valid proposal from restored history.
+#[test]
+fn enthalpy_volume_ports_bind_identity_and_preserve_history_after_refusal() {
+    with_cx(|cx| {
+        let parts = parts();
+        let build = |port| {
+            EnthalpyBody::new(
+                solver(cx, parts),
+                problem(parts),
+                &[port],
+                config(),
+                adjoint(),
+            )
+            .unwrap()
+        };
+        let identity = |body: &EnthalpyBody<'_, '_>| {
+            let mut words = Vec::new();
+            body.identity_words(&mut words);
+            words
+        };
+        let body = build(PatchPort::Volume("left"));
+        assert_eq!(identity(&body), identity(&build(PatchPort::Volume("left"))));
+        assert_ne!(identity(&body), identity(&build(PatchPort::Mean("left"))));
+        assert_ne!(identity(&body), identity(&build(PatchPort::Volume("bulk"))));
+        let old = initial(parts);
+        let mut words = Vec::new();
+        assert!(body.encode_state(&old, &mut words));
+        let restored = body.decode_state(&words).unwrap();
+        assert_eq!(restored, old);
+        let mut expected = Vec::new();
+        let mut expected_outputs = [0.0];
+        body.propose(&old, 0.5, &[10.0], &mut expected, &mut expected_outputs, cx)
+            .unwrap();
+        for rejected_power in [f64::NAN, 1.0e5, -1.0e5] {
+            let mut candidate = vec![h_of(400.0); old.len()];
+            let untouched = candidate.clone();
+            let mut outputs = [888.0];
+            assert!(
+                body.propose(
+                    &restored,
+                    1.0,
+                    &[rejected_power],
+                    &mut candidate,
+                    &mut outputs,
+                    cx,
+                )
+                .is_err()
+            );
+            assert_eq!(candidate, untouched);
+            assert_eq!(outputs, [888.0]);
+            body.propose(&restored, 0.5, &[10.0], &mut candidate, &mut outputs, cx)
+                .unwrap();
+            assert_eq!(candidate, expected);
+            assert_eq!(outputs, expected_outputs);
+        }
+    });
+}
+
 /// Claims, declared before the first run: given the consistent loads of a
 /// uniform flux, `A_f / 3` of each face's share on each of its vertices, a
 /// trace port steps the body as the mean port does, the two end fields'
 /// closed-form temperatures within 1e-9 K; a trace port returns the end
-/// `T(h)` at each of its vertices; under loads that are not a uniform flux
-/// the traced body passes the kit and the tangent check as above.
+/// `T(h)` at each of its vertices, and its stage residual passes the kit at
+/// that end as above; under loads that are not a uniform flux the traced
+/// body passes the kit and the tangent check as above.
 #[test]
 fn a_trace_port_of_an_enthalpy_body_conforms_and_steps_it_as_the_mean_port_under_a_uniform_flux() {
     with_cx(|cx| {
@@ -461,6 +888,14 @@ fn a_trace_port_of_an_enthalpy_body_conforms_and_steps_it_as_the_mean_port_under
                 assert!((reading - t_of(end[vertex])).abs() <= 1.0e-9);
             }
             assert!((readings[9] - means[1]).abs() <= 1.0e-9);
+            let uniform_case = Case {
+                state: &old,
+                stale: &stale,
+                dt_s,
+                inputs: &inputs,
+            };
+            check_stage_residual(&traced, &uniform_case, &end, 1.0e-6, 1.0e-8, cx)
+                .unwrap_or_else(|failure| panic!("stage at {dt_s} s: {failure}"));
             for (point, load) in inputs[..9].iter_mut().enumerate() {
                 *load += 0.3 * left_w * (point as f64 - 4.0) / 9.0;
             }
@@ -565,6 +1000,173 @@ fn a_heater_through_the_kernel_steps_an_enthalpy_body_as_the_owner_does() {
             ledger.energy_residual_j()
         );
         assert!(ledger.entropy_generated_j_per_k() > 0.0);
+    });
+}
+
+/// Claims, declared before the first run: with every node offering its
+/// stage residual, the kernel's default policy solves the loop of a 20 J/K
+/// lump at 420 K, a 0.5 W/K wall and the body's left end monolithically,
+/// and the body's receipt there has a zero residual. Over 50 steps of 2 s
+/// the body's closed-form temperatures and the lump stay within 1e-8 K of
+/// the same loop solved by interface Newton: the owner's Newton stops at
+/// 1e-10 J, at most 7e-10 K a step at Cp >= 450 J/kg/K on a vertex of at
+/// least 3.3e-4 kg (asserted), and the body's slowest decay keeps at most 14
+/// such steps. On every step the
+/// body's monolithic receipt books the entropy its own `propose` books at
+/// the converged port heat within 1e-8 relative.
+#[test]
+fn a_monolithic_solve_of_the_lump_loop_meets_interface_newton_and_the_owner_receipt() {
+    const DT_S: f64 = 2.0;
+    with_cx(|cx| {
+        let parts = parts();
+        let probe = body(cx, parts, &["left"]);
+        let lightest_kg = solver(cx, parts)
+            .reference_nodal_masses_kg()
+            .iter()
+            .fold(f64::INFINITY, |m, &v| m.min(v));
+        assert!(lightest_kg >= 3.3e-4, "{lightest_kg} kg");
+        let build = || {
+            let mut builder = SystemBuilder::new();
+            let body = body(cx, parts, &["left"]);
+            let node = builder
+                .add_with_tangent_and_stage_residual("body", body, initial(parts))
+                .unwrap();
+            let capacity = HeatCapacity::new(20.0).unwrap();
+            let lump = builder
+                .add_with_tangent_and_stage_residual("lump", capacity, 420.0)
+                .unwrap();
+            let conductance = Conductance::new(0.5).unwrap();
+            let wall = builder
+                .add_with_tangent_and_stage_residual("wall", conductance, ())
+                .unwrap();
+            let (a, b) = (
+                builder.port(wall, "a").unwrap(),
+                builder.port(wall, "b").unwrap(),
+            );
+            builder
+                .bond(builder.port(lump, "heat").unwrap(), a)
+                .unwrap();
+            let left = builder.port(node, "left").unwrap();
+            builder.bond(b, left).unwrap();
+            let mut system = builder.seal().unwrap();
+            assert!(system.guess(a, &[420.0]) && system.guess(b, &[310.0]));
+            (system, node, lump, left)
+        };
+        let (mut monolithic, node, lump, left) = build();
+        let (mut interface, ..) = build();
+        interface.set_solver_policy(BlockSolverPolicy::InterfaceNewton);
+        assert_eq!(
+            monolithic.block_modes(),
+            [BlockSolveMode::MonolithicNewtonKrylov]
+        );
+        assert_eq!(interface.block_modes(), [BlockSolveMode::InterfaceNewton]);
+        let (mut worst_k, mut worst_entropy) = (0.0_f64, 0.0_f64);
+        for index in 0..50 {
+            let old = monolithic.state::<Vec<f64>>(node).unwrap().clone();
+            monolithic.step(DT_S, cx).unwrap();
+            interface.step(DT_S, cx).unwrap();
+            let lumps = [&monolithic, &interface].map(|system| *system.state::<f64>(lump).unwrap());
+            let fields =
+                [&monolithic, &interface].map(|system| system.state::<Vec<f64>>(node).unwrap());
+            let gap_k = fields[0]
+                .iter()
+                .zip(fields[1])
+                .map(|(a, b)| (t_of(*a) - t_of(*b)).abs())
+                .fold((lumps[0] - lumps[1]).abs(), f64::max);
+            let heat_w = monolithic.last_input(left).to_vec();
+            let (mut new, mut reading) = (Vec::new(), [0.0]);
+            let proposal = probe.propose(&old, DT_S, &heat_w, &mut new, &mut reading, cx);
+            let Ok(Proposal::Step(owner)) = proposal else {
+                panic!("step {index}: {proposal:?}");
+            };
+            let receipt = &monolithic.last_receipts()[node.index()];
+            assert_eq!(receipt.residual, 0.0, "step {index}: {receipt:?}");
+            let booked = receipt.entropy_generated_j_per_k;
+            let owner_j_k = owner.entropy_generated_j_per_k;
+            let entropy = (booked - owner_j_k).abs() / owner_j_k;
+            worst_k = worst_k.max(gap_k);
+            worst_entropy = worst_entropy.max(entropy);
+            assert!(
+                gap_k <= 1.0e-8 && entropy <= 1.0e-8,
+                "step {index}: {gap_k} K; {booked} against {owner_j_k} J/K"
+            );
+        }
+        eprintln!(
+            "monolithic against interface Newton over 50 steps: largest gap {worst_k:e} K, entropy {worst_entropy:e} relative"
+        );
+    });
+}
+
+/// Claims, declared before the first run: the conduction body's steady slab
+/// (10 W in at the left, out through a 0.5 W/K wall into a 1e11 J/K lump,
+/// 500 s steps, steady at a step storing at most 1e-9 of `Q dt`, within 100
+/// steps) as an enthalpy body. Its own step from there generates
+/// `dt Q (1/T_right - 1/T_left)` of its port temperatures within 1e-6: the
+/// card's k(T) makes the discrete field not exactly planar, and a face's
+/// spread enters only at second order. The ledger books it within 1e-8.
+#[test]
+fn a_steady_enthalpy_slab_generates_its_heat_times_the_difference_of_its_end_reciprocals() {
+    const POWER_W: f64 = 10.0;
+    const DT_S: f64 = 500.0;
+    with_cx(|cx| {
+        let parts = parts();
+        let probe = body(cx, parts, &["left", "right"]);
+        let mut builder = SystemBuilder::new();
+        let ends = body(cx, parts, &["left", "right"]);
+        let node = builder
+            .add_with_tangent("body", ends, initial(parts))
+            .unwrap();
+        let heater = Heater::new(Waveform::constant(POWER_W).unwrap()).unwrap();
+        let heater = builder
+            .add_with_tangent("heater", heater, SourceAccount::default())
+            .unwrap();
+        let wall = builder
+            .add_with_tangent("wall", Conductance::new(0.5).unwrap(), ())
+            .unwrap();
+        let lump = builder
+            .add_with_tangent("lump", HeatCapacity::new(1.0e11).unwrap(), 300.0)
+            .unwrap();
+        let heat = builder.port(heater, "heat").unwrap();
+        let a = builder.port(wall, "a").unwrap();
+        let b = builder.port(wall, "b").unwrap();
+        for (one, other) in [
+            (builder.port(node, "left").unwrap(), heat),
+            (builder.port(node, "right").unwrap(), a),
+            (b, builder.port(lump, "heat").unwrap()),
+        ] {
+            builder.bond(one, other).unwrap();
+        }
+        let mut system = builder.seal().unwrap();
+        assert!(system.guess(heat, &[370.0]) && system.guess(a, &[320.0]));
+        assert!(system.guess(b, &[300.0]));
+        let booked =
+            |system: &fs_system::System| system.ledger().nodes[0].entropy_generated_j_per_k.value();
+        let (mut steps, mut stored_j, mut last_j_per_k) = (0, f64::INFINITY, 0.0);
+        while stored_j.abs() > 1.0e-9 * POWER_W * DT_S {
+            assert!(steps < 100, "not steady after {steps} steps: {stored_j} J");
+            let old = system.state::<Vec<f64>>(node).unwrap().clone();
+            let before = booked(&system);
+            system.step(DT_S, cx).unwrap();
+            let field = system.state::<Vec<f64>>(node).unwrap();
+            stored_j = probe.stored_energy_j(field).unwrap() - probe.stored_energy_j(&old).unwrap();
+            (steps, last_j_per_k) = (steps + 1, booked(&system) - before);
+        }
+        assert_eq!(system.ledger().nodes[0].name, "body");
+        let field = system.state::<Vec<f64>>(node).unwrap();
+        let (mut end, mut ends_k) = (Vec::new(), [0.0; 2]);
+        let heat_w = [POWER_W, -POWER_W];
+        let proposal = probe.propose(field, DT_S, &heat_w, &mut end, &mut ends_k, cx);
+        let Ok(Proposal::Step(receipt)) = proposal else {
+            panic!("the body did not step");
+        };
+        let generated = receipt.entropy_generated_j_per_k;
+        let expected = DT_S * POWER_W * (1.0 / ends_k[1] - 1.0 / ends_k[0]);
+        let gap = (generated - expected).abs() / expected;
+        let booked_gap = (last_j_per_k - generated).abs() / expected;
+        eprintln!(
+            "steady after {steps} steps: {generated} J/K a step, dt Q (1/Tc - 1/Th) {expected} J/K, {gap:e} relative; the ledger's last step {booked_gap:e} from it"
+        );
+        assert!(gap <= 1.0e-6 && booked_gap <= 1.0e-8);
     });
 }
 
@@ -818,5 +1420,155 @@ fn an_enthalpy_body_reads_the_state_it_wrote_and_its_identity_follows_its_chart_
         let mut none = Vec::new();
         assert!(!phased.encode_state(&field, &mut none) && none.is_empty());
         assert!(phased.decode_state(&words).is_none());
+    });
+}
+
+#[test]
+fn interior_datum_zero_net_enthalpy_keeps_positive_rounding_tolerance_and_rejects_bad_encode() {
+    use fs_material::phase::{EnthalpyPhaseKnot, EquilibriumEnthalpyPhaseCurve, SolidLiquidPhase};
+
+    with_cx(|cx| {
+        let parts = parts();
+        let mesh = owned_mesh();
+        let rho = 8000.0;
+        let cp = 500.0;
+        // Interior enthalpy datum at 350 K: h(300 K) = -25 kJ/kg, h(400 K) = +25 kJ/kg.
+        let curve = EquilibriumEnthalpyPhaseCurve::try_single_phase(
+            fs_blake3::hash_bytes(b"interior-datum enthalpy tolerance test"),
+            SolidLiquidPhase::Solid,
+            [300.0, 400.0]
+                .into_iter()
+                .map(|temperature_k| EnthalpyPhaseKnot {
+                    specific_enthalpy_j_kg: cp * (temperature_k - 350.0),
+                    temperature_k,
+                    liquid_mass_fraction: 0.0,
+                    bulk_density_kg_m3: rho,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let ports = [PatchPort::Mean("left"), PatchPort::Mean("right")];
+        let body = EnthalpyBody::owned(
+            cx,
+            mesh,
+            parts.boundary.clone(),
+            parts.transport.conductivity().clone(),
+            curve,
+            rho,
+            &ports,
+            config(),
+            adjoint(),
+        )
+        .unwrap();
+        // Construct antisymmetric nodal enthalpies with exact zero net stored energy.
+        let masses = body.reference_nodal_masses_kg();
+        let n = masses.len();
+        let mut old = vec![0.0; n];
+        let half_mass: f64 = masses[..n / 2].iter().sum();
+        let rest_mass: f64 = masses[n / 2..].iter().sum();
+        let h_hi = 5_000.0;
+        let h_lo = -h_hi * (half_mass / rest_mass);
+        assert!(h_lo > -25_000.0 && h_lo < 0.0, "unexpected mass ratio: h_lo={h_lo}");
+        for (v, slot) in old.iter_mut().enumerate() {
+            *slot = if v < n / 2 { h_hi } else { h_lo };
+        }
+        assert!(body.stored_energy_j(&old).unwrap().abs() < 1.0e-11);
+
+        let dt_s = 0.5;
+        let inputs = [25.0, -25.0]; // Zero net heat_j = 0.0, nonzero L1 port load.
+        let mut end = Vec::new();
+        let mut outputs = [0.0; 2];
+        let Proposal::Step(receipt) = body
+            .propose(&old, dt_s, &inputs, &mut end, &mut outputs, cx)
+            .unwrap()
+        else {
+            panic!("expected accepted step");
+        };
+        let units = (n + 16) as f64 * f64::EPSILON;
+        let abs_old: f64 = masses.iter().zip(&old).map(|(m, h)| (m * h).abs()).sum();
+        let abs_new: f64 = masses.iter().zip(&end).map(|(m, h)| (m * h).abs()).sum();
+        let abs_heat: f64 = inputs.iter().map(|q| (dt_s * q).abs()).sum();
+        let expected_tol = units * (abs_old + abs_new + abs_heat);
+        assert!(expected_tol > 1.0e-12);
+        assert!(
+            (receipt.energy_tolerance_j - expected_tol).abs() <= 1.0e-15 * expected_tol,
+            "got {}, expected {expected_tol}",
+            receipt.energy_tolerance_j
+        );
+        // Net-signed tolerance would have collapsed close to zero.
+        let net_old = body.stored_energy_j(&old).unwrap().abs();
+        let net_new = body.stored_energy_j(&end).unwrap().abs();
+        assert!(receipt.energy_tolerance_j > 1.0e6 * units * (net_old + net_new));
+
+        // encode_state refuses malformed states without writing any words.
+        let mut words = Vec::new();
+        assert!(!body.encode_state(&old[..n - 1].to_vec(), &mut words) && words.is_empty());
+        let mut bad = old.clone();
+        bad[0] = f64::NAN;
+        assert!(!body.encode_state(&bad, &mut words) && words.is_empty());
+        bad[0] = f64::INFINITY;
+        assert!(!body.encode_state(&bad, &mut words) && words.is_empty());
+
+        // Refused propose preserves caller's output buffer intact.
+        let sentinel = [9876.5, -4321.25];
+        let mut preserved = sentinel;
+        let mut preserved_state = old.clone();
+        assert!(
+            body.propose(
+                &old,
+                dt_s,
+                &[1.0e6, 0.0],
+                &mut preserved_state,
+                &mut preserved,
+                cx,
+            )
+            .is_err()
+        );
+        assert_eq!(preserved, sentinel);
+        assert_eq!(preserved_state, old);
+
+        // Full adiabatic kernel step with zero net stored energy (straddling h(350 K) = 0)
+        // accepts cleanly without tripping a collapsed zero energy_tolerance_j.
+        let mut expected_adiabatic = Vec::new();
+        let mut adiabatic_out = [0.0; 2];
+        let Proposal::Step(adiabatic_receipt) = body
+            .propose(
+                &old,
+                dt_s,
+                &[0.0, 0.0],
+                &mut expected_adiabatic,
+                &mut adiabatic_out,
+                cx,
+            )
+            .unwrap()
+        else {
+            panic!("expected accepted adiabatic step");
+        };
+        assert!(adiabatic_receipt.energy_tolerance_j > 1.0e-12);
+
+        let mut builder = SystemBuilder::new();
+        let node = builder.add_with_tangent("enthalpy", body, old).unwrap();
+        let mut heat_ports = Vec::new();
+        for name in ["left", "right"] {
+            let heater = builder
+                .add_with_tangent(
+                    name,
+                    Heater::new(Waveform::constant(0.0).unwrap()).unwrap(),
+                    SourceAccount::default(),
+                )
+                .unwrap();
+            let heat = builder.port(heater, "heat").unwrap();
+            builder
+                .bond(builder.port(node, name).unwrap(), heat)
+                .unwrap();
+            heat_ports.push(heat);
+        }
+        let mut system = builder.seal().unwrap();
+        for heat in heat_ports {
+            assert!(system.guess(heat, &[350.0]));
+        }
+        system.step(dt_s, cx).unwrap();
+        assert_eq!(system.state::<Vec<f64>>(node), Some(&expected_adiabatic));
+        assert!(system.ledger().energy_residual_j().abs() <= ENERGY_TOLERANCE_J);
     });
 }

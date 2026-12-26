@@ -14,6 +14,7 @@
 //! `!Send` by design.
 
 pub mod decision;
+pub mod epoch;
 pub mod estimate;
 pub mod gemm_tune;
 pub mod governor;
@@ -21,6 +22,7 @@ pub mod grant;
 pub mod guidance;
 pub mod long_job;
 pub mod prediction_executor;
+pub mod preflight;
 pub mod program_risk;
 pub mod token;
 
@@ -28,6 +30,13 @@ pub use decision::{
     AppliedSafetyFactor, DECISION_ASSESSMENT_IDENTITY_DOMAIN, DECISION_ASSESSMENT_IDENTITY_VERSION,
     DecisionAssessment, DecisionAssessmentError, DecisionRequirement, EvidenceRef,
     RequirementAuthority, RequirementAuthorityKind,
+};
+pub use epoch::{
+    CONSERVATION_REL_EPS_FACTOR, ConservationQuantity, CuttingWorkRecord,
+    EPOCH_LEDGER_CHAIN_DOMAIN, EPOCH_RECEIPT_DOMAIN, EPOCH_STATE_DIGEST_DOMAIN,
+    EpochBoundaryTrigger, EpochError, EpochLedger, EpochOrchestrator, EpochOrigin, EpochPlan,
+    EpochRunSummary, EpochSpec, EpochSystemBridge, EpochTransferReceipt, EpochTransition,
+    MemberStateSnapshot, SplitPiece, StateTransferOp, snapshots_digest, verify_transfer,
 };
 
 pub use estimate::{
@@ -45,8 +54,9 @@ pub use gemm_tune::{
     gemm_tune_key_with_pool_budgeted, gemm_tune_metadata_plan_bytes,
 };
 pub use governor::{
-    Charge, DegradationEvent, DegradationStep, DurableGovernorNonce, Enforcement, FlushReport,
-    Governor, MAX_CHECKPOINT_CLAIM_BYTES, MAX_DEGRADATION_EVENTS_PER_SCOPE, MAX_EVENT_PAGE_ROWS,
+    Charge, DegradationEvent, DegradationStep, DrainedLongJobState, DurableGovernorNonce,
+    Enforcement, FlushReport, Governor, LongJobDrainTracker, LongJobExecution,
+    MAX_CHECKPOINT_CLAIM_BYTES, MAX_DEGRADATION_EVENTS_PER_SCOPE, MAX_EVENT_PAGE_ROWS,
     MAX_FLUSH_ENCODED_BYTES, MAX_FLUSH_ROWS, MAX_IDEMPOTENCY_INPUT_BYTES,
     MAX_IDEMPOTENCY_KEYS_PER_SESSION, MAX_METER_REPORTS_PER_SESSION,
     MAX_PRESSURE_ACTIONS_PER_SESSION, MAX_RETAINED_BYTES_PER_GOVERNOR,
@@ -67,6 +77,15 @@ pub use long_job::{
     LONG_JOB_REQUEST_IDENTITY_SCHEMA_DECLARATION, LONG_JOB_REQUEST_IDENTITY_VERSION, LongJobBudget,
     LongJobKind, LongJobRequest, LongJobRequestError, MAX_LONG_JOB_MODEL_FAMILY_BYTES,
     MAX_LONG_JOB_OPERATOR_BYTES, ResumableModelIdentity,
+};
+pub use preflight::{
+    ActionableRefusal, ActionableSchema, DEFAULT_MAX_OVERFLOW_RETRIES, GrowthEvent, GrowthStrategy,
+    HostBudgetLedger, HostBudgetSnapshot, HostPreflight, ModuleStepOutcome, OsLimitProbe,
+    OwnerBudgetOverride, ParamSchema, PreflightAdmission, PreflightSessionError, ProbeSource,
+    RULE_1_1_MAX_HOST_BYTES, RULE_1_1_MAX_THREADS, RULE_1_1_MAX_WALL_S, RetainedDelta,
+    Rule11Limits, StepDriverError, StepExecutionReceipt, TableCapacity, TransactionalModule,
+    TransactionalStepDriver, builtin_schema_names, builtin_schemas, damerau_levenshtein_distance,
+    lookup_builtin_schema, probe_os_limits, suggest_closest_key,
 };
 pub use program_risk::{
     PROGRAM_RISK_REGISTER_ARTIFACT_KIND, PROGRAM_RISK_REPORT_CODEC_VERSION,

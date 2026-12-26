@@ -87,7 +87,14 @@ Dense linear algebra: GEMM, batched small dense, factorizations, eigensolvers. L
   settings or code generators outside that bounded closure must supply the
   salt; a missing required environment, source, or workspace identity input is
   a build error rather than a generic fallback. Repository Git metadata is not
-  read or encoded: it is provenance, not a code-generation input. Relevant
+  read or encoded: it is provenance, not a code-generation input. Ambient `PATH`
+  text is likewise excluded from both the payload (outer version 3, payload
+  schema v4) and Cargo `rerun-if-env-changed` directives; bare tool names (such
+  as Cargo's `RUSTC=rustc`) are resolved via `PATH`, watched via
+  `rerun-if-changed` on the resolved candidate and canonical binary, and bound
+  by resolved canonical path, executable bytes, and `rustc -vV`, so sessions
+  with different `PATH` prefixes sharing `target/` leave `fs-la` fresh and
+  produce identical build fingerprints. Relevant
   dirty or metadata-free asupersync source is content-addressed directly, so
   the repository-material component is identical in a clone, verified export,
   or RCH materialization with the same named source and lock bytes, without
@@ -295,6 +302,20 @@ Dense linear algebra: GEMM, batched small dense, factorizations, eigensolvers. L
     `with_lu_workers` declares, one by default.
   - `eigen_complex::declared_workers()` returns this thread's declared count,
     one when undeclared. fs-phs's dense matrix products read it.
+  - `LuComplex::solve_adjoint(b, cancelled)` solves Aᴴ·x = b with the same
+    factor (forward with Uᴴ, back with the unit Lᴴ, then the inverse
+    permutation), with `solve_with_cancel`'s polling and atomic
+    publication. `LuComplex::condition_1(a, cancelled)` is Higham's 1-norm
+    condition estimate κ₁ = ‖A‖₁·‖A⁻¹‖₁ (Hager's method in its complex
+    form, ACM TOMS 14 (1988) Algorithm 4.1, as LAPACK ZLACON): at most
+    five rounds of a solve and an adjoint solve, then the alternating-sign
+    vector, keeping the largest candidate. It is a lower bound on κ₁. Tests:
+    the adjoint residual on dominant, random and Helmholtz-like matrices of
+    1 to 40 unknowns, with `b` unchanged at every cancelled checkpoint; and
+    the estimate against κ₁ from the explicit inverse on six matrices
+    (diagonal, where it is exact; dominant; random of 12 and 30 unknowns;
+    Helmholtz-like; nearly dependent rows), never above it and never below
+    a third of it. fs-acnet's rank-loss refusal reads it.
   - `eigen_complex::solve_tridiagonal_complex(lower, diag, upper, rhs,
     columns)` solves a complex TRIDIAGONAL system for several right-hand
     sides with the same operation graph as `lu_complex` plus `solve`, minus
@@ -514,8 +535,11 @@ trusted leaf with no `Cx`; callers requiring bounded cancellation latency must
 route it through an admitted higher-level tile/service boundary.
 
 ## Unsafe boundary
-None. `unsafe_code` is denied workspace-wide; any future capsule must be
-registered per docs/CONVENTIONS.md and ship a SAFETY.md.
+`unsafe_code` is denied workspace-wide except in the capsules registered in
+unsafe-capsules.json per docs/CONVENTIONS.md, each with its SAFETY.md:
+`src/eigen/jacobi_fma.rs` (the Jacobi eigensolver's FMA target-feature body,
+called only after runtime `fma` detection) and
+`src/eigen_complex/cancellable/fma/mod.rs`.
 
 ## Feature flags
 None. Frontier features use `frontier-*`, moonshots `moonshot-*`, default off.
@@ -845,13 +869,14 @@ Cancellation reaches the callback and numerical owners. Callback caches,
 assembly work, source storage and process overhead are outside the numerical
 payload/work bounds. Refusal publishes no partial spectrum.
 
-The seven native regressions in `nonlinear_eig/beyn_tests.rs` cover nonnormal
+The native regressions in `nonlinear_eig/beyn_tests.rs` cover nonnormal
 complex modes, quadratic companion truth, a Lambert-W spectrum and live
 16/32/64 quadrature ladder, a singular descriptor, extreme uniform coefficient
-scales, contour/probe/empty-region refusal, cancellation and exact replay.
-The same source passes all thirteen isolated-pole regressions and eight SVD
-regressions. Nested quadrature and residuals are numerical evidence, not
-interval enclosures or a rigorous completeness certificate. Two moments cannot
+scales, contour/probe/empty-region refusal, exact node and probe caps,
+cancellation and exact replay.
+The same source passes isolated-pole and complex SVD regressions, including
+comparison against the real embedding. Nested quadrature and residuals are
+numerical evidence, not interval enclosures or a rigorous completeness certificate. Two moments cannot
 resolve more modes than the available probe rank, dependent eigendirections,
 or unresolved repeated/defective poles; such cases refuse.
 
@@ -1170,6 +1195,30 @@ homogeneous path. General ingrowth, cyclic return and count coefficients keep
 their existing conservative representability checks. Native regressions cover
 large and subunit inventories, net self-return, interval composition, continuing
 production, cancellation and unchanged refusal of unrepresented non-scalar tails.
+
+
+## In-place reaction plan re-preparation and application
+
+`decay::reaction::ReactionScratch` owns the temporary dense buffers used during
+positive uniformization, semigroup squaring, acyclic tail propagation, and
+column balance checks (flat CSR-style incoming edge storage; no nested
+`Vec<Vec<_>>`). Additive methods `ReactionPlan::{empty, reprepare_into,
+reprepare_with_population_integrals_into, apply_into,
+integrate_populations_into}` and `ReactionSourcePlan::{empty, reprepare_into,
+reprepare_with_population_integrals_into, apply_into,
+integrate_populations_into}` reuse the capacities of `self`, `scratch`, and the
+caller's output buffers (`ReactionAdvance` derives `Default`) across repeated
+steps with unchanged or smaller node count, performing zero warm heap
+allocations across all branches (zero duration/rate, exact two-state exchange,
+damped pair, double-double three-state cycle, and general `n`-state series).
+
+Arithmetic, work accounting, tail tests, balance admission, and refusal errors
+are identical to the allocating `prepare*`, `apply*`, and
+`integrate_populations*` entry points (which delegate directly to the same
+in-place implementation). Invalid parameter pre-checks leave the existing plan
+unchanged; a mid-preparation failure clears the plan's logical `node_count` to
+zero (retaining allocated buffer capacity) so a half-built plan cannot be
+applied.
 
 
 ## Work-conjugate constrained subspaces

@@ -385,7 +385,7 @@ impl System {
             if self.line_of[node].0 == block {
                 continue;
             }
-            if let Some(shorter) = self.propose(node, dt_s, cx)? {
+            if let Some(shorter) = self.probe_in_block(node, dt_s, cx)? {
                 return Ok(Some(shorter));
             }
             let inputs = self.node_inputs(node);
@@ -420,32 +420,31 @@ impl System {
                 continue;
             }
             let local = index - self.input_start[node];
-            if let Some(shorter) = self.tangent_column(node, local, dt_s, &work.group_scale, false, cx)? {
+            if let Some(shorter) =
+                self.tangent_column(node, local, dt_s, &work.group_scale, false, cx)?
+            {
                 return Ok(Some(shorter));
             }
             // A declared tangent's column depends on the inputs, the
             // accepted state and the step only.
             let values = &self.scratch_outputs[..self.node_outputs(node).len()];
             work.found.keep_column(column, values);
-            let reading = &work.readers[work.column_readers[column].clone()];
-            for (&(_, offset, slope), &slot) in
-                reading.iter().zip(&work.slots[work.slot_start[column]..])
-            {
+            for e in work.col_active_ranges[column].clone() {
+                let (_, offset, slope) = work.readers[work.col_active_readers[e]];
                 work.condensed
-                    .subtract(slot, slope * self.scratch_outputs[offset]);
+                    .subtract(work.slots[e], slope * self.scratch_outputs[offset]);
             }
         }
         // Singular or not finite: the other components do not say what
         // flow answers an effort, so there is no line. The refusal names
         // the component that needed one.
-        let component = lines[0].node;
-        let no_line = |system: &Self| SystemError::LoadLine {
+        let no_line = |system: &Self, component: usize| SystemError::LoadLine {
             node: system.names[component].clone(),
             reason: "the other components of its block do not determine how the flows at its \
                      ports answer an effort: their Jacobian is singular or not finite",
         };
         if !work.condensed.factor() {
-            return Err(no_line(self));
+            return Err(no_line(self, lines[0].node));
         }
         for line in lines.iter_mut() {
             let width = line.places.len();
@@ -466,7 +465,7 @@ impl System {
                     }
                 }
                 if !work.condensed.solve(&mut work.residual) {
-                    return Err(no_line(self));
+                    return Err(no_line(self, line.node));
                 }
                 for (flow, &(_, _, unknown)) in line.places.iter().enumerate() {
                     line.compliance[flow * width + effort] = if unknown == usize::MAX {
@@ -496,7 +495,6 @@ impl System {
         Ok(None)
     }
 
-
     /// Single-load-line fast path using `work.line_condensed`, optional
     /// Woodbury `LineTear`, and `affine_line` factor/compliance caching at an
     /// unchanged `dt_s`. Multi-line blocks use `find_lent` above.
@@ -513,13 +511,17 @@ impl System {
         let width = line.places.len();
         let held = self.node_outputs(line.node);
         self.outputs[held.clone()].copy_from_slice(&self.accepted_outputs[held]);
+        // When every neighbour is `ExactLinear` with a declared tangent and
+        // every varying driver is a load line, the neighbour Jacobian, its
+        // condensed factors, the compliance matrix and `Z = M^-1 B` depend on
+        // `dt_s` alone and are reused at an unchanged step length.
         if work.affine_line && work.kept_line_dt_s.to_bits() == dt_s.to_bits() {
             work.found.clear_proposed();
             for (position, &node) in nodes.iter().enumerate() {
                 if node == line.node {
                     continue;
                 }
-                if let Some(shorter) = self.propose(node, dt_s, cx)? {
+                if let Some(shorter) = self.probe_in_block(node, dt_s, cx)? {
                     return Ok(Some(shorter));
                 }
                 let inputs = self.node_inputs(node);
@@ -529,15 +531,25 @@ impl System {
             self.released_flows(line);
             return Ok(None);
         }
+        // Invalidate any kept line factors before mutating compliance or
+        // `line_condensed`, so an early refusal or shortening leaves no stale
+        // factors behind.
         work.kept_line_dt_s = f64::NAN;
+        // The neighbours are evaluated with the line component's outputs
+        // held at what the last step accepted, and with no compliance yet
+        // in the drivers: the flow inputs hold actual flows.
         line.compliance.fill(0.0);
         line.write_drivers(&mut self.drivers);
+        // What is evaluated here and still holds at the solve's first pass
+        // is kept for it (`Found`): the inputs each component with a
+        // declared tangent was proposed at, and the columns its tangent
+        // gives below.
         work.found.clear();
         for (position, &node) in nodes.iter().enumerate() {
             if node == line.node {
                 continue;
             }
-            if let Some(shorter) = self.propose(node, dt_s, cx)? {
+            if let Some(shorter) = self.probe_in_block(node, dt_s, cx)? {
                 return Ok(Some(shorter));
             }
             let inputs = self.node_inputs(node);
@@ -550,6 +562,10 @@ impl System {
                 .max(self.inputs[index].abs())
                 .max(self.drivers[index].magnitude(&self.outputs, &self.boundary_values));
         }
+
+        // I - T with the line component's own columns left out: its
+        // outputs are then free, and a unit of one of them is carried
+        // through everything else.
         work.line_condensed.clear();
         for (row, terms) in &work.varying {
             self.drivers[unknowns[*row]].gradient(&self.outputs, &mut work.gradient);
@@ -577,10 +593,12 @@ impl System {
             }
             let values = &self.scratch_outputs[..self.node_outputs(node).len()];
             work.found.keep_column(column, values);
-            let reading = &work.readers[work.column_readers[column].clone()];
-            for (&(_, offset, slope), &slot) in
-                reading.iter().zip(&work.line_slots[work.line_slot_start[column]..])
+            let active_ids = &work.col_active_readers[work.col_active_ranges[column].clone()];
+            for (&r_idx, &slot) in active_ids
+                .iter()
+                .zip(&work.line_slots[work.line_slot_start[column]..])
             {
+                let (_, offset, slope) = work.readers[r_idx];
                 work.line_condensed
                     .subtract(slot, slope * self.scratch_outputs[offset]);
             }

@@ -115,7 +115,7 @@ impl ClosedGasParcel {
         if !positive(mass) || !positive(volume) {
             return Err(GasEnergyError::Invalid("positive represented parcel mass and volume required"));
         }
-        let initial = self.parcel.state.clone();
+        let initial = self.parcel.state().clone();
         let specific_u = initial.specific_internal_energy_j_kg();
         let exchange = heat_j - work_by_gas_j;
         let specific_exchange = exchange / mass;
@@ -137,13 +137,27 @@ impl ClosedGasParcel {
             return Err(GasEnergyError::Invalid("parcel endpoint density is unrepresentable"));
         }
         let solution = model.reconstruct_density_energy(
-            &self.parcel.point,
+            self.parcel.point(),
             density,
             target_u,
             controls,
             &mut cancelled,
         )?;
-        let final_state = solution.state().clone();
+        // Still admit the caller's bracket, source laws and work budget above.
+        // For an idle parcel the original state is already an exact root.
+        // Rounding T and recomputing p from mass/volume can otherwise create
+        // a pressure jump across a previously equilibrated junction.
+        let final_state = if heat_j == 0.0
+            && work_by_gas_j == 0.0
+            && volume == initial_volume
+            && (controls.minimum_temperature_k..=controls.maximum_temperature_k)
+                .contains(&initial.state().temperature)
+            && &model == self.model()
+        {
+            initial.clone()
+        } else {
+            solution.state().clone()
+        };
         let stored = mass * (final_state.specific_internal_energy_j_kg() - specific_u);
         let residual = (stored + work_by_gas_j) - heat_j;
         let tolerance_j = mass * controls.energy_tolerance_j_kg;
@@ -155,15 +169,14 @@ impl ClosedGasParcel {
             ));
         }
         let point = updated_point(
-            &self.parcel.point,
+            self.parcel.point(),
             final_state.state().temperature,
             final_state.state().pressure,
         )?;
         let iterations = solution.iterations();
         poll(&mut cancelled)?;
         self.parcel.model = model;
-        self.parcel.point = point;
-        self.parcel.state = final_state.clone();
+        self.parcel.replace_resolved(point, final_state.clone());
         self.parcel.volume_m3 = volume;
         Ok(GasCompositionStep {
             initial,
@@ -227,9 +240,11 @@ mod tests {
         let report = gas.replace_model_conserving_mass_energy(
             model(vec![0.75, 0.25], 0.001), controls(), || false,
         ).unwrap();
-        // The new model re-solves T(rho, u), so the state agrees within the
-        // inversion's declared energy tolerance, not bitwise: |dT| <= tol / cv
-        // with the ideal-gas cv = R / (gamma - 1) of the accepted state.
+        // G0: an idle replacement preserves the complete accepted endpoint.
+        assert_eq!(gas, before);
+        assert_eq!(report.final_state, report.initial);
+        assert_eq!(report.stored_energy_change_j, 0.0);
+        assert_eq!(report.energy_residual_j, 0.0);
         let (after, initial) = (gas.state().state(), before.state().state());
         let cv = initial.specific_gas_constant / (initial.gamma - 1.0);
         let temperature_tolerance = controls().energy_tolerance_j_kg / cv;

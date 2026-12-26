@@ -192,3 +192,33 @@ render determinism, and caller-order row rendering.
   per-region attribution across chart types) is the fuller deliverable.
 - The ≤100 ms latency-lane serving guarantee is an fs-exec two-lane integration,
   measured there — out of scope for this pure crate.
+
+## EvidenceScalar & No-Naked-Scalar Audit (bead frankensim-extreal-program-f85xj.8.7)
+
+- `evidence_scalar::{EvidenceScalar, DominantBudgetTerm, ScalarVerdict, NakedScalarError, NakedScalarViolation}`
+  (`#![forbid(unsafe_code)]`): compact evidence-bearing scalar presentation
+  (`value ± dominant_term unit [COLOR] verdict (source_ref)`) that refuses blank
+  names/units/provenance, non-finite values, negative half-widths, and
+  unverified `ExactZero` uncertainty at construction.
+- `LabNotebook::evidenced_metric(EvidenceScalar)` and
+  `LabNotebook::audit_no_naked_scalars()`: adds evidenced scalar blocks to lab
+  notebooks and audits notebooks so legacy naked `Block::Metric` rows are
+  rejected deterministically with `naked-lab-metric` violations.
+- `EngineeringReport::evidence_scalars()` and
+  `EngineeringReport::audit_no_naked_scalars()`: projects every QoI row into a
+  validated `EvidenceScalar`, eliminates `±NO-DATA` HTML rendering via
+  `html_plus_minus`, surfaces an explicit `Verdict` column and
+  `NO-DATA (N unmeasured)` total-budget disclosure in HTML Section 2, emits
+  backward-compatible `verdict` and `compact_summary` fields per QoI in the JSON
+  twin, and fails closed before sealing in `fs-cli`'s report stage.
+- Conformance test: `tests/engineering_report.rs::g0_evidence_scalar_no_naked_scalars_and_no_plus_minus_no_data`.
+
+## Defaults Applied Section (bead frankensim-extreal-program-f85xj.17.7)
+
+- `DefaultAppliedItem { field, value, rationale }` and
+  `EngineeringReport::with_default_applied`: renders HTML Section
+  `2d. Defaults Applied (No-Silent-Defaults Receipt)` (stating explicit zero
+  defaults for strict validation-grade runs, or a fully escaped receipt table
+  when lenient defaults were applied) and emits `"defaults_applied": [...]` in
+  the JSON twin.
+- Conformance test: `tests/engineering_report.rs::g0_defaults_applied_section_renders_empty_and_escaped_receipts`.

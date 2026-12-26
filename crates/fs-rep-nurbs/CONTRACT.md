@@ -185,11 +185,12 @@ fs-iga (geometry basis = analysis basis), fs-render NURBS tracing
   Aggregate loop-count/structure validation is admitted before the first deep
   scan and spends the same defensive classification budget;
   shell ingestion shares a bounded construction-validation ledger across all
-  trims. `classify` is CERTIFIED:
-  outside every Bézier span hull ⇒ the exactly-computed control-polygon
-  winding equals the curve winding (hull-homotopy argument); ambiguous
-  points subdivide EXACTLY (rational midpoints) and become `Boundary`
-  after the budget — never a guessed in/out.
+  trims. For degree-one trims with positive weights, `classify` evaluates
+  the exact Cartesian segments. Closed-box contact is `Boundary`; after
+  separation, half-open ray crossings give the box's winding. Higher-degree
+  trims separate from Bézier span hulls before using exact polygon winding.
+  Ambiguous hulls subdivide at rational midpoints and return `Boundary`
+  at the admitted depth limit.
 - `closest_point_curve`/`closest_point_surface` — best-first
   branch-and-bound over rational-Bézier hull boxes (positive weights
   survive de Casteljau, so every sub-segment hull bounds it), one local
@@ -353,6 +354,9 @@ fs-iga (geometry basis = analysis basis), fs-render NURBS tracing
   The new Cx path is restart-only: `SdfDistanceRun::Cancelled` publishes no
   query, frontier or resumable checkpoint. Exact-trim work exhaustion,
   allocation and arithmetic failures remain typed `NurbsError` refusals.
+  The direct Cx query checks the caller's ambient deadline during admission
+  and at nested checkpoints. An expired or unenforceable deadline requests
+  drain and returns `Cancelled`.
   `ShellSdfChart` construction validates the configured aggregate query work
   and support padding and returns a structured error if it could only refuse at
   evaluation time. `ShellSdf::control_aabb` likewise rejects malformed padding
@@ -828,6 +832,20 @@ admitted under a 64 MiB defensive peak before allocation. Offending intervals
 use fallible reservation and winding projects controls on demand without
 retaining a second polygon. An admitted patch can classify repeatedly without
 revalidating its immutable source.
+Degree-one loops use one ordered pass over projected vertices, with work
+reserved for the edge scan and any diagonal determinants. After proving
+separation from the loop, linear-only patches use a box corner as their
+winding witness. Checked determinants that cannot separate the box retain
+`Boundary`. This path requires no derived curve, span table or interval
+allocation. Higher-degree loops retain their midpoint, subdivision, and
+lease-admitted scratch path.
+For positive-area search cells, a straight edge coincident with a cell side
+or touching a corner can leave the open interior disjoint. If every loop
+separates from that interior and its total winding is zero, the cell can be
+excluded. Kept points disjoint from the trim have an open neighborhood,
+which would intersect the cell interior even for a point on a cell edge.
+The closed-box classifier retains boundary contact, and both distance
+searches still require a strict inside verdict for each point witness.
 Curve closest-point execution now validates its immutable source once, consumes
 the exact Bezier conversion plan, pre-reserves the admitted heap extent, and
 reuses the admitted source for optional derivative polish. Its 256 MiB payload
@@ -1036,9 +1054,10 @@ enclosures and grant no field regularity, certified Lipschitz, distance,
 sphere-tracing, or no-tunneling authority. The primitive does not consume a
 caller budget, migrate the report/refit pipeline, own drain/finalize, or promise
 wall-time preemption.
-`measure_refit_seam_g1_with_cx` composes the exact enforced work envelope for
-one admitted surface-partials request across all 46 nested evaluations before
-its first checkpoint. The same caller gate spans U=0 then U=1 partials at the
+`measure_refit_seam_g1_with_cx` bounds its 46 U-partial evaluations with the
+admitted surface-partials envelope before its first checkpoint. It contracts
+the V value basis, so tangential knots need only a well-defined value at the
+fixed V parameter. The same caller gate spans U=0 then U=1 partials at the
 23 fixed interior V parameters, stable tangent normalization, finite-angle and
 degeneracy reduction, and final tuple publication; nested partials retain their
 existing parameter, continuity, temporary-payload, allocation, and
@@ -1061,13 +1080,68 @@ which even a zero-split query exceeds the ceiling is not constructible. The SDF
 control-support primitive has an effective fixed-stride `Cx` checkpoint and
 final publication gate. `distance_with_budget_and_cx` carries one gate through
 conversion, kept-region search, trim classification, polish and publication.
-`ShellSdfChart::eval` now carries the caller's Cx through that query, gradient
-partials and regular-witness sign fallback; cancellation returns only the
-existing non-finite `NoClaim` sample. Nested kernels retain their fixed-stride
+`ShellSdfChart::eval` carries the caller's Cx through that query, gradient
+partials and regular-witness sign fallback. For trimmed surfaces the
+substitute stays on the original owning spans and an exact inside verdict
+must cover its entire connecting parameter box. This classification spends
+the query's remaining trim allowance. Cancellation returns the non-finite
+`NoClaim` sample. Nested kernels retain their fixed-stride
 polling; destructors, allocators and wall-time preemption remain outside this
-claim. The legacy tile generator and refit paths still lack a workflow-wide
-Cx. None of these APIs owns executor scope drain/finalize or charges the
-executor's budget, so the complete P4/P7 orchestration gate remains open.
+claim.
+Normal Chart evaluation checks the caller's absolute deadline at those same
+checkpoints. A missed deadline or a timed context without an ambient clock
+returns the non-finite `NoClaim` sample and requests executor drain through
+the caller's cancellation gate. Use `eval_with_cx` for a typed deadline or
+quota stop and a caller-owned shared work and poll ledger.
+
+The caller can carry one `Cx` and `AdmittedBudget` through
+`ShellSdf::new_with_cx`, `ShellSdfChart::new_with_cx`,
+`ShellSdfChart::eval_with_cx`, and `generate_tile_with_cx`. Admit the
+accountant with `AdmittedBudget::admit_ambient`. Each entry point checks the
+cancellation gate, ambient clock, limits and memory ledger against that
+admission before spending quota. Shell admission checks the existing shape
+caps before it visits any trim slot. Each exact trim work charge is reserved
+before loop, knot, control and endpoint validation, against both the existing
+shell ceiling and the caller's cost quota. Shell surface planning charges its
+validation and knot scans before reading the source. Its nested knots,
+control-net validation, Bézier plan, and query subdivision span counts observe
+the same cancellation gate, deadline and poll quota. Chart preparation
+charges its plan scan and
+control support before traversal. Point and tile queries charge the admitted
+search envelopes using that same accountant. Interruption exposes neither
+an unfinished shell or chart nor a measured sample from interrupted work.
+
+With an operation lease, moving buffers into a shell admits the capacities
+of the surface and trim arrays, knot vectors, control-net rows, trim loops
+and their curves. A budgeted chart adopts existing buffers on the same
+terms. The charge follows the shell into the chart until storage drops.
+Leased geometry requires the same memory ledger, including when the caller
+uses a cloned handle. An unleased chart can still be borrowed as externally
+owned geometry. The execution path reserves the planned closest-search
+frontier and conversion peak, the differential workspace, and exact-trim
+generation and classification scratch on the caller's lease. The upper
+bound covers requested payload, and caller-side allocation before transfer,
+allocator overhead and thread stacks are outside that accounting.
+
+The chart retains the control-support box and distance plan validated at
+construction. Each point query checks its coordinates and reuses that plan.
+`generate_tile_with_cx` walks the same x-fastest grid and uses the same
+coarse and fine distance estimates and f32 storage as `generate_tile`. The tile
+validates both search plans once and checks its sample and value-buffer limits
+before allocation. A caller-owned `AdmittedBudget` reserves the conservative
+whole-tile work envelope before sampling, and retains the charge on an
+interrupted run. Reusing one accountant across tiles shares cost and poll
+quotas. Its checkpoints cover planning, both nested searches, sign witnesses,
+storage and the final publication boundary. The published
+`SdfTileOutput` holds the quantized sample allocation's lease until drop.
+With a lease, insufficient bytes return a typed memory refusal before the
+affected allocation. The nonfallible `Chart::eval` reports a lease fault
+to its executor and returns a no-claim value. Cancellation or work-budget
+exhaustion returns a typed stop with no tile. The tile is restart-only and exposes no
+checkpoint or partial buffer. The caller still owns executor-scope
+drain/finalize and the nested kernels retain their static frontier caps.
+The individual legacy point and refit routes do not charge this accountant.
+The complete P4/P7 orchestration gate remains open.
 
 Structural admission proves representation well-formedness only. It does not
 grant enclosure, geometric certification, cancellation, caller-budget,
@@ -1080,8 +1154,11 @@ Zero `unsafe`.
 ## Feature flags
 
 All OFF by default per the Ambition-Tag rule:
-- `nurbs-sdf` [F] — the NURBS→SDF converter; disabled until its
-  Gauntlet tier is green. Gates the `sdf` integration target.
+- `nurbs-distance` [F] enables outward point and segment clearance, including
+  the trimmed distance primitives. It gates `distance`, `segment_distance`,
+  and `trimmed_distance` independently of the SDF adapter.
+- `nurbs-sdf` [F] enables the NURBS→SDF converter and implies `nurbs-distance`.
+  It gates the `sdf` integration target and remains opt-in pending its Gauntlet tier.
 - `nurbs-refit` [F] — the SDF→NURBS refit (implies `nurbs-sdf`; its current
   acceptance evidence is sampled and does not close a continuum certificate).
   Gates the `refit` integration target.
@@ -1176,3 +1253,44 @@ refinement + partials vs central differences.
   remain explicit successor work.
 - G¹ cross-seam continuity is measured, not enforced; pole rows are
   least-squares-collapsed, not pinned.
+
+
+## Certified Affine-Arithmetic NURBS Distance & Homotopy Sign (`certified_distance`, `certified_sign`)
+
+- `certified_distance::certified_distance_nurbs_surface` evaluates Cox–de Boor
+  basis functions over admitted knot spans in correlated `fs_ivl::affine::Affine`
+  arithmetic with outward-rounded Chebyshev positive-weight reciprocals (`O(h^2)`
+  wrapping instead of `O(h)` plain-interval explosion), strict positive-weight
+  preflight (`WeightEnclosureNonPositive`), coverage-complete best-first B&B,
+  and outward-rounded witness evaluation.
+- `certified_sign::certified_signed_distance_nurbs_shell` combines certified
+  unsigned NURBS distance bounds with `fs_rep_mesh::CertifiedWindingTree` under
+  the strict homotopy guard `d_lo > cage_hausdorff_ub`, returning
+  `CertifiedInside`/`CertifiedOutside` only when both distance and winding
+  bounds separate cleanly and returning honest `IndeterminateSign` otherwise.
+- `certified_sign::admit_closed_shell_topology` gates global sign and uniform
+  field-chart authority behind a content-addressed `ClosedShellTopologyReceipt`
+  verifying finite vertices, non-degenerate triangles, closed oriented
+  2-manifold edges, single-cycle vertex-link manifoldness (rejecting pinch /
+  bowtie vertices), per-component outward-rounded interval signed volume with
+  strict nesting for negative-volume cavities (rejecting inverted and opposing
+  multi-component shells), and non-adjacent triangle-triangle self-intersection
+  freedom, with cooperative `Cx` cancellation checkpoints. Shells without an
+  admitted receipt preserve unsigned distance enclosures and refuse sign
+  promotion (`TopologyNotAdmitted`).
+- `certified_sign::build_certified_uniform_field_chart` publishes an exhaustive
+  1-Lipschitz uniform field chart (`CertifiedNurbsFieldChart`) with four
+  strictly non-confusable authority grades (`UnsignedEnclosure`,
+  `LocalOrientationEstimate`, `GloballyCertifiedSign`,
+  `UniformFieldChartAuthority`), three-valued cell classification (`Inside`,
+  `Outside`, `BoundaryOrUnknown`), outward-rounded half-diagonal 1-Lipschitz
+  uniform envelopes `[c_lo - r_cell, c_hi + r_cell]`, cell-count budget caps,
+  and transactional `Cx` cancellation (zero partial chart published).
+- `certified_checker::verify_certified_nurbs_field_chart` independently
+  reconstructs exhaustive grid partition coverage, raw closed-manifold mesh
+  topology, outward half-diagonals, 1-Lipschitz uniform bounds, three-valued
+  sign soundness, and cell/chart hashes without sharing the builder's decision
+  code, failing closed on gaps, duplicates, reordering, bounds shifts, forged
+  Lipschitz envelopes, unsound signs, hash tampering, or authority laundering
+  (verified by `scripts/ci/nurbs_authority_e2e.sh --case closest-sdf`).
+- Both modules are purely additive and leave `sdf.rs` and `closest.rs` untouched.

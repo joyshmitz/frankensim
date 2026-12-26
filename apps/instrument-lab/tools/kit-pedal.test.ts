@@ -2,19 +2,24 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
+import { pressureGain, settleSnare } from "../public/live/kit/levels.js";
+import { bongoStriker, bongoStrikers } from "../src/drums/technique.ts";
 
 // Run the production worker and audio-frame scheduler. Only WASM physics and
 // browser ports are substituted; native rod/contact trajectories have Rust tests.
 async function kit(options: Record<string, unknown> = {}, prepare = true,
-  features: { filmCurve?: boolean; copy?: boolean; expectReady?: boolean; curveError?: string } = {}) {
+  features: { solid?: boolean; strikers?: boolean; filmCurve?: boolean; copy?: boolean; expectReady?: boolean; curveError?: string; preloadFrames?: number; lower?: boolean } = {}) {
   let wall = 0, benchmarking = true, corrections = 0;
+  let source: unknown;
   const tasks: (() => void)[] = [], messages: any[] = [], audio: any[] = [];
   const instances: Piece[] = [];
   class Piece {
     pedal = 0;
     hits = 0;
     active = false;
+    preload = features.preloadFrames ?? 0;
     freed = false;
+    copiedFrom?: Piece;
     inputs: unknown[] = [];
     factory = "legacy";
     filmCurve = false;
@@ -24,6 +29,23 @@ async function kit(options: Record<string, unknown> = {}, prepare = true,
     constructor(name: string, scale: number) { this.name = name; this.scale = scale; instances.push(this); }
     static withGas(...args: [string, number, ...unknown[]]) {
       const p = new Piece(args[0], args[1]); p.inputs = args.slice(2); return p;
+    }
+    static fromCards = Piece.withGas;
+    static fromDescription = Piece.withGas;
+    extra = new Map<number, number>();
+    masses: number[] = [];
+    contacts: number[][] = [];
+    addStriker(data: Float64Array) {
+      assert.ok(data instanceof Float64Array);
+      const handle = this.extra.size + 10 * instances.indexOf(this);
+      this.extra.set(handle, data[0]!);
+      return handle;
+    }
+    strikeBy(id: number, x: number, y: number, speed: number) {
+      assert.ok(this.extra.has(id));
+      this.masses.push(this.extra.get(id)!);
+      this.contacts.push([x, y, speed]);
+      this.strike();
     }
     static withMaterials = Piece.withGas;
     static withGasSources = Piece.withGas;
@@ -39,6 +61,9 @@ async function kit(options: Record<string, unknown> = {}, prepare = true,
     prepareHiHatPedal(force: number) { this.pedal = force; }
     copy() {
       const p = new Piece(this.name, this.scale);
+      p.copiedFrom = this;
+      p.extra = new Map(this.extra);
+      p.preload = this.preload;
       p.pedal = this.pedal; p.inputs = this.inputs; p.factory = this.factory; p.filmCurve = this.filmCurve; return p;
     }
     setPedalForce(force: number, seconds: number) {
@@ -47,19 +72,33 @@ async function kit(options: Record<string, unknown> = {}, prepare = true,
     strike() { this.hits++; this.active = true; }
     render(n: number, gain: number) {
       if (benchmarking) wall++;
+      if (this.preload > 0 && !this.hits) {
+        this.preload -= n;
+        return new Float32Array(n).fill(gain);
+      }
       return new Float32Array(n).fill((this.pedal + this.hits * 100) * gain);
     }
-    asleep() { return !this.active; }
+    asleep() { return !this.active && this.preload <= 0; }
     free() { this.freed = true; }
     radius() { return 0.2; }
     surfaceXY() { return new Float32Array([0, 0]); }
     surfaceH() { return 0.01; }
-    info() { return JSON.stringify({ piece: this.name,
+    info() { return JSON.stringify({ piece: this.name, rate: 48000,
+      bodies: [{ name: this.name }, { name: "striker" },
+        { name: this.name === "hihat" ? "hi-hat bottom 14" : "snare 14x6 resonant", nodes: 2, h: .02, facing: this.name === "hihat" ? 1 : -1 },
+        ...(this.name === "snare" ? [{ name: "wire -1" }, { name: "wire 0" }] : [])],
       ...(this.filmCurve ? { materials: { filmLossCurve: FILM_RECEIPT }, headLoss: FILM_RECEIPT.edgeLoss } : {}) }); }
     force() { return 0; }
     kinetic() { return 0; }
     velocity() { return new Float32Array(1); }
+    displacement() { return Float32Array.of(-this.pedal / 20000); }
+    bodyXY(i: number) { assert.equal(i, 2); return Float32Array.of(0, 0, .02, 0); }
+    bodyVelocity(i: number) { return Float32Array.of(0, (i-1)*this.hits); }
+    bodyDisplacement(i: number) { return Float32Array.of(0, i===2 ? -this.pedal / 40000 : i*.0001); }
   }
+  if (!features.strikers) for (const method of ["addStriker", "strikeBy"]) Object.defineProperty(Piece.prototype, method, { value: undefined });
+  if (features.solid) Object.defineProperty(Piece.fromCards, "length", { value: 8 });
+  if (!features.lower) Object.defineProperty(Piece.prototype, "bodyXY", { value: undefined });
   if (!prepare) Object.defineProperty(Piece.prototype, "prepareHiHatPedal", { value: undefined });
   if (features.copy === false) Object.defineProperty(Piece.prototype, "copy", { value: undefined });
   if (features.filmCurve === false) {
@@ -78,8 +117,9 @@ async function kit(options: Record<string, unknown> = {}, prepare = true,
     .replace(/^import .*;\n/gm, "")
     .replaceAll("import.meta.url", '"https://example.invalid/live/kit/worker.js"');
   runInNewContext(`${lane}\n${worker}`, {
-    self, KitPiece: Piece, init: async () => {}, MessageChannel: Channel, setInterval: () => 0,
-    performance: { now: () => wall }, URL, Float32Array, Uint8Array,
+    self, KitPiece: Piece, init: async ({ module_or_path }: { module_or_path: unknown }) => { source = module_or_path; },
+    MessageChannel: Channel, setInterval: () => 0, settleSnare, pressureGain,
+    performance: { now: () => wall }, URL, Float32Array, Float64Array, Uint8Array,
     fetch: async () => ({ ok: true, clone() { return this; },
       arrayBuffer: async () => new ArrayBuffer(0), json: async () => ({ measured: true }) }),
     gasSourcePacket: (_record: unknown, sources: unknown) => sources,
@@ -87,12 +127,12 @@ async function kit(options: Record<string, unknown> = {}, prepare = true,
   });
   const send = (m: Record<string, unknown>) => self.onmessage({ data: m });
   await send({ type: "init", piece: "hihat", port, gain: 1, scales: [7],
-    minRealtime: 1, benchMs: 40, bursts: false, fieldHz: 0,
+    benchMs: 40, bursts: false, fieldHz: 0,
     hihatPedal: { initialForceN: 80 }, ...options });
   if (features.expectReady ?? prepare) assert.ok(messages.some(m => m.type === "ready"), JSON.stringify(messages));
   benchmarking = false;
   const live = instances.find(p => !p.freed);
-  return { send, messages, instances, live, corrections,
+  return { send, messages, instances, live, corrections, source,
     clock() {
       port.onmessage({ data: { type: "clock", frame: 0, sampleRate: 48000 } });
       let turns = 0;
@@ -105,6 +145,289 @@ async function kit(options: Record<string, unknown> = {}, prepare = true,
     },
   };
 }
+
+test("the plate pair retains the new solid through pedal preparation, a fresh grid and joint replay", async () => {
+  const solid = [8e10, .35, 13600, .001];
+  const plate = { piece: "hihat", scale: 5, cards: { solid }, hihatPedal: { initialForceN: 60 } };
+  const old = await kit(plate, true, { expectReady: false });
+  assert.match(old.messages.at(-1).message, /cannot change the solid/);
+  assert.equal(old.instances.length, 0);
+  const k = await kit(plate, true, { solid: true });
+  assert.equal(k.messages.find(m => m.type === "ready").canCast, true);
+  await k.send({ type: "compare", ...plate, finer: 2, x: .12, y: 0, v: 2 });
+  await k.send({ type: "phrase", frames: 128, tracks: [{ ...plate, events: [{ frame: 0, x: .12, y: 0, speed: 2 }] }] });
+  assert.equal(k.messages.at(-1).type, "phrase");
+  for (const p of [k.live!, ...k.instances.slice(-3)]) {
+    assert.equal(p.pedal, 60);
+    assert.equal(p.inputs[4], undefined);
+    assert.deepEqual(p.inputs[5], Float64Array.from(solid));
+  }
+});
+
+test("both snare tensions reach each grid and joint replay alongside the strainer", async () => {
+  const cards = { headTensions: [1450, 2112], strandLoadPerM: .16 };
+  const drum = { piece: "snare", scale: 8, hihatPedal: undefined, cards };
+  const old = await kit(drum, true, { expectReady: false });
+  assert.match(old.messages.at(-1).message, /cannot tune/);
+  assert.equal(old.instances.length, 0);
+  const k = await kit(drum, true, { solid: true });
+  assert.equal(k.messages.find(m => m.type === "ready").canTune, true);
+  await k.send({ type: "compare", ...drum, finer: 4, x: .01, y: 0, v: 1 });
+  await k.send({ type: "phrase", frames: 128, tracks: [{ ...drum, events: [{ frame: 0, x: .01, y: 0, speed: 1 }] }] });
+  assert.equal(k.messages.at(-1).type, "phrase");
+  for (const p of [k.live!, ...k.instances.slice(-3)]) {
+    assert.equal(p.inputs[0], .16);
+    assert.deepEqual(p.inputs[4], Float64Array.from(cards.headTensions));
+    assert.equal(p.inputs[5], undefined);
+  }
+});
+
+test("kit replay keeps the first stroke ringing under the next and sums on the shared clock", async () => {
+  const k = await kit();
+  const hit = (frame: number) => ({ frame, x: .02, y: .01, speed: 2 });
+  await k.send({ type: "phrase", frames: 666, tracks: [
+    { piece: "snare", scale: 8, cards: { strandLoadPerM: .15 }, events: [hit(0), hit(191)] },
+    { piece: "hihat", scale: 5, cards: {}, hihatPedal: { initialForceN: 40 },
+      events: [hit(60), { frame: 191, pedalForceN: 0, transitionSeconds: .03 }] },
+  ] });
+  const result = k.messages.at(-1);
+  assert.equal(result.type, "phrase");
+  assert.equal(result.samples.length, 666);
+  for (const [i, x] of result.samples.entries()) assert.equal(x, i < 60 ? .5 : i < 191 ? Math.fround(.5 + Math.fround(.7)) : 1.5);
+  const [snare, hat] = k.instances.slice(-2);
+  assert.equal(snare!.inputs[0], .15);
+  assert.deepEqual(hat!.changes, [[0, .03]]);
+  assert.ok(snare!.freed && hat!.freed && !k.live!.freed);
+});
+
+test("the same hand bears on a described film for replay and both comparison grids", async () => {
+  const k = await kit({}, true, { strikers: true });
+  const setup = { piece: "bongo-macho", description: "film", scale: 2.2, strikers: bongoStrikers,
+    gasRecord: "293.15 50662.5 0", reduction: { slowestClockHz: 24000 } };
+  const press = { frame: -233, pedalForceN: 7, transitionSeconds: .004 };
+  const hit = { frame: 0, x: 0, y: 0, speed: 2, striker: "tip" };
+  await k.send({ type: "phrase", frames: 500, tracks: [{ ...setup, events: [
+    press, hit, { ...hit, frame: 96, x: .018 }, { frame: 197, pedalForceN: 0, transitionSeconds: .015 },
+  ] }] });
+  const result = k.messages.at(-1);
+  assert.equal(result.type, "phrase");
+  assert.deepEqual(k.instances.at(-1)!.inputs, [setup.gasRecord, 24000, undefined]);
+  assert.deepEqual(k.instances.at(-1)!.masses, [bongoStrikers.tip[0], bongoStrikers.tip[0]]);
+  for (const [i, x] of result.samples.entries()) assert.equal(x, Math.fround((i < 96 ? 107 : i < 197 ? 207 : 200) * .005));
+  await k.send({ type: "compare", ...setup, finer: 1.2, hand: [press], ...hit, v: 2 });
+  const trial = k.messages.at(-1);
+  assert.equal(trial.type, "trial");
+  for (const { samples } of trial.results) assert.equal(samples[0], result.samples[0]);
+  assert.ok(k.instances.slice(-3).every(p => p.freed));
+});
+
+test("grid comparison starts both solves at rest with the same two contacts and receiver", async () => {
+  const k = await kit();
+  await k.send({ type: "compare", piece: "snare", cards: { strandLoadPerM: .09 }, scale: 8, finer: 4,
+    reduction: { slowestClockHz: 16000, airReach: 9 }, x: .04, y: 0, v: 2, pair: { at: 96, x: .06, y: 0, v: 2 } });
+  const [live, fine] = k.instances.slice(-2);
+  assert.deepEqual(live!.inputs, [.09, undefined, 16000, 9]);
+  assert.deepEqual(fine!.inputs, [.09, undefined, undefined, undefined]);
+  assert.deepEqual([live!.scale, fine!.scale], [8, 4]);
+  assert.ok(live!.freed && fine!.freed && !k.live!.freed);
+  const result = k.messages.at(-1);
+  assert.equal(result.type, "trial");
+  assert.equal(result.results.length, 2);
+  for (const { samples } of result.results) {
+    assert.equal(samples.length, 24000);
+    assert.equal(samples[95], .5);
+    assert.equal(samples[96], 1);
+    assert.equal(samples[23999], 1);
+  }
+});
+
+test("both comparison grids settle under the captured pedal load without touching the live pair", async () => {
+  const k = await kit();
+  for (const initialForceN of [36, 0]) {
+    await k.send({ type: "compare", piece: "hihat", cards: {}, scale: 5, finer: 2,
+      hihatPedal: { initialForceN }, reduction: { slowestClockHz: 24000 }, x: .16, y: 0, v: 2 });
+    const result = k.messages.at(-1);
+    assert.equal(result.type, "trial");
+    for (const { samples } of result.results) assert.equal(samples[0], Math.fround((100 + initialForceN) * .005));
+    assert.equal(k.live!.pedal, 80);
+    assert.equal(k.live!.hits, 0);
+  }
+});
+
+test("the index, thumb and delayed fingertip pair use the chosen bodies on every grid", async () => {
+  const setup = { piece: "bongo-macho", description: "film", hihatPedal: undefined, strikers: bongoStrikers };
+  for (const copy of [true, false]) {
+    const k = await kit({ ...setup, waitForInput: true, aheadFrames: 8000 }, true, { strikers: true, copy });
+    assert.deepEqual([...k.messages.find(m => m.type === "ready").strikers], ["index", "tip", "thumb"]);
+    const base = { x: 0, y: 0, speed: 2 };
+    await k.send({ type: "strike", ...base, frame: 512, striker: bongoStriker("finger") });
+    await k.send({ type: "score", events: [
+      { ...base, frame: 1200, striker: bongoStriker("thumb") },
+      { ...base, frame: 2400, striker: bongoStriker("pair"), second: { x: .018, y: 0, offset: 96 } },
+    ] });
+    k.clock();
+    assert.deepEqual(k.live!.masses, [.0074, .022, .0061, .0061]);
+    await k.send({ type: "compare", ...setup, scale: 3, finer: 1.2, x: 0, y: 0, v: 2,
+      striker: "tip", pair: { x: .018, y: 0, at: 96, v: 2 } });
+    assert.equal(k.messages.at(-1).type, "trial");
+    for (const p of k.instances.slice(-2)) assert.deepEqual(p.masses, [.0061, .0061]);
+  }
+  const old = await kit(setup);
+  assert.equal(old.messages.find(m => m.type === "ready").strikers, undefined);
+  await old.send({ type: "compare", ...setup, scale: 3, finer: 1.2, x: 0, y: 0, v: 2, striker: "thumb" });
+  assert.match(old.messages.at(-1).message, /No striker named thumb/);
+  assert.ok(old.instances.at(-1)!.freed);
+});
+
+test("a late bongo sweep keeps all three speeds and offsets on the live and comparison clocks", async () => {
+  const setup = { piece: "bongo-hembra", description: "film", hihatPedal: undefined, strikers: bongoStrikers };
+  const main = { x: 0, y: .01, speed: 2, striker: bongoStriker("triple"), others: [
+    { x: -.018, y: .01, speed: 2.1, offset: 14 }, { x: .018, y: .01, speed: 1.9, offset: 29 },
+  ] };
+  const k = await kit({ ...setup, aheadFrames: 30000, waitForInput: true, gain: undefined }, true, { strikers: true });
+  await k.send({ type: "score", events: [{ ...main, frame: 300, takeId: 300 }] });
+  await k.send({ type: "score", events: [], fromFrame: 300 });
+  await k.send({ type: "strike", ...main, frame: 1, takeId: 1 });
+  k.clock();
+  const takes = k.messages.filter(m => m.type === "take");
+  assert.deepEqual(takes.map(m => m.id), [1]);
+  await k.send({ type: "compare", ...setup, ...main, v: main.speed, scale: 2.2, finer: 1.2 });
+  assert.equal(k.messages.at(-1).type, "trial");
+  for (const { samples } of [...takes, ...k.messages.at(-1).results]) {
+    assert.deepEqual([0, 13, 14, 28, 29].map(i => samples[i]), [.5, .5, 1, 1, 1.5]);
+  }
+  for (const p of [k.live!, ...k.instances.slice(-2)]) {
+    assert.deepEqual(p.masses, Array(3).fill(bongoStrikers.tip[0]));
+    assert.deepEqual(p.contacts, [[0, .01, 2], [-.018, .01, 2.1], [.018, .01, 1.9]]);
+  }
+});
+
+test("a running worker receives both pads before it can step past the second one", async () => {
+  for (const frame of [512, 1]) {
+    const k = await kit({ aheadFrames: 30000, waitForInput: true, gain: undefined, hihatPedal: undefined });
+    if (frame === 512) k.clock(); // live clock, enough horizon to render immediately
+    await k.send({ type: "strike", frame, takeId: frame, x: 0, y: 0, speed: 2, second: { x: .018, y: 0, offset: 96 } });
+    k.clock(); // frame 1 was already late when the clock opened
+    const take = k.messages.find(m => m.type === "take");
+    assert.equal(take.id, frame);
+    assert.equal(take.samples[95], .5);
+    assert.equal(take.samples[96], 1);
+  }
+});
+
+test("a two-finger take includes the first 96 frames and both physical landings", async () => {
+  const k = await kit({ aheadFrames: 25000, waitForInput: true });
+  for (const frame of [512, 608]) {
+    await k.send({ type: "strike", frame, takeId: 512, x: 0, y: 0, speed: 2 });
+  }
+  k.clock();
+  const takes = k.messages.filter(m => m.type === "take");
+  assert.equal(takes.length, 1);
+  assert.equal(takes[0].id, 512);
+  assert.equal(takes[0].steadyForceN, 80);
+  assert.equal(takes[0].samples.length, 24000);
+  assert.notEqual(k.sample(607), k.sample(608));
+  for (const i of [0, 95, 96, 23999]) assert.equal(takes[0].samples[i], k.sample(512+i));
+});
+
+test("only pressure changes overlapping the captured samples rule out a steady comparison", async () => {
+  for (const [start, release, expected] of [[703, 24704, undefined], [704, 24703, undefined], [704, 24704, 9]] as const) {
+    const k = await kit({ aheadFrames: 26000, waitForInput: true });
+    await k.send({ type: "pedal", frame: 512, forceN: 9, transitionSeconds: .004 });
+    await k.send({ type: "strike", frame: start, takeId: start, x: 0, y: 0, speed: 2 });
+    await k.send({ type: "pedal", frame: release, forceN: 0, transitionSeconds: .015 });
+    k.clock();
+    const take = k.messages.find(m => m.type === "take");
+    assert.equal(take.steadyForceN, expected);
+    assert.equal(k.live!.pedal, 0);
+  }
+});
+
+test("the impact keeps both fingers and the peak across a split quarter millisecond", async () => {
+  const k = await kit({ aheadFrames: 25000, waitForInput: true, fieldFrames: 1024, bursts: true });
+  const p = k.live!;
+  p.velocity = () => Float32Array.of(p.hits);
+  // The pedal splits the first 12-frame window after just four frames.
+  p.force = () => p.pedal === 80 ? 20 : 3;
+  p.kinetic = () => p.pedal * p.hits / 8;
+  for (const frame of [512, 608]) {
+    await k.send({ type: "strike", frame, takeId: 512, x: 0, y: 0, speed: 2 });
+  }
+  await k.send({ type: "pedal", frame: 516, forceN: 5, transitionSeconds: .004 });
+  k.clock();
+  const bursts = k.messages.filter(m => m.type === "burst");
+  assert.equal(bursts.length, 1);
+  const [b] = bursts;
+  assert.equal(b.takeId, 512);
+  assert.equal(b.count * b.stepMs, 8);
+  assert.equal(b.v[7], 1);
+  assert.equal(b.v[8], 2);
+  assert.equal(b.forceN[0], 20);
+  assert.equal(b.forceN[1], 3);
+  // Force keeps the early maximum. Energy follows the final state in
+  // each window, including the second fingertip at 2 ms.
+  assert.deepEqual(b.kineticJ, Float64Array.from({ length: 32 }, (_, i) => i < 8 ? 5/8 : 10/8));
+  assert.equal(k.messages.find(m => m.type === "field" && m.frame > 512).force, 20);
+});
+
+test("only common-pressure lanes use shared code, monitoring still receives engine bytes", async () => {
+  const options = { piece: "kick", hihatPedal: undefined, compiled: {} };
+  const common = await kit({ ...options, gain: undefined });
+  assert.equal(common.source, options.compiled);
+  const monitor = await kit(options);
+  assert.notEqual(monitor.source, options.compiled);
+  assert.equal(typeof (monitor.source as Response).arrayBuffer, "function");
+});
+
+test("the snare settles before joining the mix and wakes on its first scheduled hit", async () => {
+  const options = { piece: "snare", hihatPedal: undefined };
+  for (const copy of [true, false]) {
+    const k = await kit(options, true, { copy, preloadFrames: 512 });
+    assert.equal(k.live!.preload, 0);
+    assert.equal(k.live!.hits, 0);
+    await k.send({ type: "strike", frame: 512, x: 0.05, y: 0, speed: 0.65 });
+    k.clock();
+    assert.equal(k.live!.hits, 1);
+    assert.equal(k.corrections, 0, "old levels were measured before wire settlement");
+    assert.equal(k.sample(512), 100);
+  }
+  const failed = await kit(options, true, { preloadFrames: Infinity, expectReady: false });
+  assert.equal(failed.live, undefined);
+  assert.deepEqual(failed.messages.map(m => m.type), ["error"]);
+  assert.match(failed.messages[0].message, /preload did not settle/);
+});
+
+test("a loaded hi-hat settles once; a copy is timed and the settled piece plays unstruck", async () => {
+  for (const piece of ["hihat", "hihat-closed"]) {
+    const hihatPedal = piece === "hihat" ? { initialForceN: 80 } : undefined;
+    const k = await kit({ piece, hihatPedal });
+    const [built, timed] = k.instances;
+    assert.equal(k.instances.length, 2);
+    assert.ok(built && timed);
+    assert.equal(timed.copiedFrom, built);
+    assert.equal(timed.pedal, hihatPedal?.initialForceN ?? 0);
+    assert.equal(timed.hits, 1);
+    assert.ok(timed.freed);
+    assert.equal(k.live, built);
+    assert.equal(built.hits, 0);
+  }
+});
+
+test("without copies the first build is timed and a second one from the same source plays", async () => {
+  const gasRecord = "293.15 101325 0";
+  for (const initialForceN of [0, 80]) {
+    const k = await kit({ hihatPedal: { initialForceN }, gasRecord }, true, { copy: false });
+    const [timed, built] = k.instances;
+    assert.equal(k.instances.length, 2);
+    assert.ok(timed && built);
+    assert.equal(timed.hits, 1);
+    assert.ok(timed.freed);
+    assert.equal(k.live, built);
+    assert.equal(built.hits, 0);
+    assert.deepEqual(built.inputs, [gasRecord]);
+    assert.equal(built.pedal, initialForceN);
+  }
+});
 
 for (const mode of ["direct", "score", "sequence"]) {
   test(`${mode}: pedal moves the ringing instrument at its audio frame without a stick strike`, async () => {
@@ -132,6 +455,46 @@ for (const mode of ["direct", "score", "sequence"]) {
     assert.equal(k.sample(700), 280, "same-frame pedal target precedes the next stroke");
   });
 }
+
+test("the live picture starts on the loaded rod before any clock tick or strike", async () => {
+  const k = await kit({ cards: {}, waitForInput: true, displacement: true });
+  const [ready, field] = k.messages;
+  assert.equal(ready.lower, undefined);
+  assert.equal(field.lower, undefined);
+  assert.equal(ready.type, "ready");
+  assert.equal(field.type, "field");
+  assert.equal(field.frame, 0);
+  assert.equal(field.displacement[0], Math.fround(-.004));
+  assert.equal(field.force, 0);
+  assert.equal(k.live!.hits, 0);
+  assert.equal(k.live!.asleep(), true);
+});
+
+test("the lower plate keeps its own grid, preload and velocity at the upper plate's frame", async () => {
+  const options = { cards: {}, waitForInput: true, displacement: true, fieldFrames: 128 };
+  const k = await kit(options, true, { lower: true });
+  const [ready, rest] = k.messages;
+  assert.deepEqual(ready.lower.xy, Float32Array.of(0, 0, .02, 0));
+  assert.equal(ready.lower.h, .02);
+  assert.equal(ready.lower.facing, 1);
+  assert.equal(rest.wires, undefined);
+  assert.equal(rest.frame, 0);
+  assert.deepEqual(rest.lower.displacement, Float32Array.of(0, -.002));
+  await k.send({ type: "strike", frame: 512, x: 0, y: 0, speed: 2 });
+  k.clock();
+  const moving = k.messages.find(m => m.type === "field" && m.frame > 512);
+  assert.deepEqual(moving.lower.v, Float32Array.of(0, 1));
+  const snare = await kit({ ...options, piece: "snare", hihatPedal: undefined }, true, { lower: true });
+  assert.equal(snare.messages[0].lower.facing, -1);
+  assert.equal(snare.messages[0].wireRows, 2);
+  assert.deepEqual(snare.messages[1].wires[-1].displacement, Float32Array.of(0, .0003));
+  await snare.send({ type:"strike", frame:512, x:0, y:0, speed:2 });
+  snare.clock();
+  const struck = snare.messages.find(m => m.type === "field" && m.frame > 512);
+  assert.deepEqual(struck.wires[0].v, Float32Array.of(0, 3));
+  assert.deepEqual(struck.wires[-1].v, Float32Array.of(0, 2));
+  assert.deepEqual(struck.lower.v, Float32Array.of(0, 1));
+});
 
 test("initial pedal settlement preserves custom sources and precedes the benchmark clone", async () => {
   const gas = "mixture 300 80000 mole 2 N2 0.8 CO2 0.2";
@@ -163,12 +526,13 @@ const FILM_MATERIALS = { surfacePack: new Uint8Array([1, 2]), secondaryPack: new
 const filmInputs = (gasRecord: string) => [gasRecord, FILM_MATERIALS.surfacePack, FILM_MATERIALS.secondaryPack,
   FILM_MATERIALS.strikerPack, "T", 293.15, 9e-6, 0.005, 0.05, "frequency"];
 
-test("film source selection reaches every grid and retained clone, with native receipts unchanged", async () => {
+test("film source selection reaches the piece and its copy, with native receipts unchanged", async () => {
   const gasRecord = "293.15 98000 0.4";
   const k = await kit({ piece: "tom-12", hihatPedal: undefined, gasRecord,
     materials: FILM_MATERIALS, scales: [6, 7] });
-  assert.ok(k.instances.length > 2, "the search exercised multiple grids and clones");
+  assert.equal(k.instances.length, 2, "the piece that plays and the copy that is timed");
   for (const p of k.instances) {
+    assert.equal(p.scale, 6, "the finest grid asked for is played");
     assert.equal(p.factory, "film-curve");
     assert.deepEqual(p.inputs, filmInputs(gasRecord));
   }
@@ -180,14 +544,13 @@ test("film source selection reaches every grid and retained clone, with native r
   assert.equal(k.corrections, 0);
 });
 
-test("film curves retain the full gas packet on slow-probe retry and rebuild without clone support", async () => {
+test("film curves retain the full gas packet on the rebuild without clone support", async () => {
   const gasRecord = "thermochemical 293.15 80000 mole 1 carbon-dioxide 1";
   const gasSources = [new Uint8Array([7, 8, 9]), new Uint32Array([1, 1, 1]), "water-source", "liquid-water"];
-  // The fixture computes about 2.67x realtime. Requesting 3x exercises the first
-  // timing retry; disabling copies forces another native construction for play.
+  // disabling copies forces a second native construction for play
   const k = await kit({ piece: "snare", hihatPedal: undefined, gasRecord,
-    gasSources, materials: FILM_MATERIALS, minRealtime: 3 }, true, { copy: false });
-  assert.ok(k.instances.length >= 3, "probe, timing retry and final play must all construct from the same sources");
+    gasSources, materials: FILM_MATERIALS }, true, { copy: false });
+  assert.equal(k.instances.length, 2, "the timed piece and the played one both construct from the same sources");
   for (const p of k.instances) {
     assert.equal(p.factory, "film-curve+gas");
     assert.deepEqual(p.inputs, [...filmInputs(gasRecord), ...gasSources]);

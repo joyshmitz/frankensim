@@ -18,11 +18,12 @@ use fs_exec::solver::snapshot_v2::{
     SnapshotLimitsV2, SnapshotPauseRequestIdV2, SnapshotProvenanceIdV2, SnapshotRngCounterIdV2,
 };
 use fs_exec::{Budget, CancelGate, Cx, DrainTracker, ExecMode, RunId, StreamKey};
+use fs_ports::component::conformance::{Case, Failure, check_stage_residual};
 use fs_ports::component::{
     Class, Component, PortRole, PortSpec, PortTangent, Proposal, Receipt, StageResidual,
 };
 use fs_ports::{PortKind, StableId};
-use fs_system::elements::{Damper, HeatCapacity, Mass, Motion, Spring};
+use fs_system::elements::{Damper, HeatCapacity, Mass, Motion, Slider, Slip, Spring};
 use fs_system::{
     AcceptedStateCache, AdaptiveConfig, AitkenConfig, BlockSolveMode, BlockSolverPolicy,
     BudgetKind, ErrorNorm, ErrorTolerance, FixedPointMethod, IqnIlsConfig, MonolithicConfig,
@@ -254,6 +255,7 @@ impl StageResidual for StageMass {
         inputs: &[f64],
         z: &[f64],
         new: &mut f64,
+        _cx: &Cx<'_>,
     ) -> Result<Receipt, StageOwnerRefusal> {
         *new = z[0];
         let v_mid = 0.5 * (old + *new);
@@ -445,6 +447,7 @@ impl StageResidual for StageDuffingSpring {
         inputs: &[f64],
         z: &[f64],
         new: &mut f64,
+        _cx: &Cx<'_>,
     ) -> Result<Receipt, StageOwnerRefusal> {
         *new = z[0];
         let f = self.force(*old, *new);
@@ -456,7 +459,8 @@ impl StageResidual for StageDuffingSpring {
     }
 }
 
-/// Viscous damper with heat outlet implementing Component + PortTangent + StageResidual.
+/// Viscous damper with heat outlet and no internal stage unknowns. Its
+/// algebraic force and heat still close the coupled interface equations.
 struct StageDamper {
     c: f64,
     ports: [PortSpec; 3],
@@ -562,17 +566,16 @@ impl PortTangent for StageDamper {
 
 impl StageResidual for StageDamper {
     fn unknowns(&self) -> usize {
-        1
+        0
     }
 
     fn initial_guess(
         &self,
         (): &(),
         _dt_s: f64,
-        inputs: &[f64],
-        z: &mut [f64],
+        _inputs: &[f64],
+        _z: &mut [f64],
     ) -> Result<(), StageOwnerRefusal> {
-        z[0] = self.c * (inputs[0] - inputs[1]);
         Ok(())
     }
 
@@ -581,8 +584,8 @@ impl StageResidual for StageDamper {
         (): &(),
         _dt_s: f64,
         inputs: &[f64],
-        z: &[f64],
-        r: &mut [f64],
+        _z: &[f64],
+        _r: &mut [f64],
         outputs: &mut [f64],
         cx: &Cx<'_>,
     ) -> Result<(), StageOwnerRefusal> {
@@ -592,10 +595,10 @@ impl StageResidual for StageDamper {
         if !(t_k.is_finite() && t_k > 0.0) {
             return Err(StageOwnerRefusal(3));
         }
-        r[0] = z[0] - self.c * dv;
-        outputs[0] = z[0];
-        outputs[1] = -z[0];
-        outputs[2] = -z[0] * dv;
+        let force = self.c * dv;
+        outputs[0] = force;
+        outputs[1] = -force;
+        outputs[2] = -force * dv;
         Ok(())
     }
 
@@ -603,19 +606,15 @@ impl StageResidual for StageDamper {
         &self,
         (): &(),
         _dt_s: f64,
-        inputs: &[f64],
+        _inputs: &[f64],
         _z: &[f64],
-        dz: &[f64],
-        dr: &mut [f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
         d_outputs: &mut [f64],
         cx: &Cx<'_>,
     ) -> Result<(), StageOwnerRefusal> {
         cx.checkpoint().map_err(|_| StageOwnerRefusal(999))?;
-        let dv = inputs[0] - inputs[1];
-        dr[0] = dz[0];
-        d_outputs[0] = dz[0];
-        d_outputs[1] = -dz[0];
-        d_outputs[2] = -dz[0] * dv;
+        d_outputs.fill(0.0);
         Ok(())
     }
 
@@ -623,16 +622,14 @@ impl StageResidual for StageDamper {
         &self,
         (): &(),
         _dt_s: f64,
-        inputs: &[f64],
+        _inputs: &[f64],
         _z: &[f64],
-        bar_r: &[f64],
-        bar_outputs: &[f64],
-        bar_z: &mut [f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
         cx: &Cx<'_>,
     ) -> Result<(), StageOwnerRefusal> {
         cx.checkpoint().map_err(|_| StageOwnerRefusal(999))?;
-        let dv = inputs[0] - inputs[1];
-        bar_z[0] = bar_r[0] + bar_outputs[0] - bar_outputs[1] - dv * bar_outputs[2];
         Ok(())
     }
 
@@ -641,12 +638,14 @@ impl StageResidual for StageDamper {
         (): &(),
         dt_s: f64,
         inputs: &[f64],
-        z: &[f64],
+        _z: &[f64],
         (): &mut (),
+        _cx: &Cx<'_>,
     ) -> Result<Receipt, StageOwnerRefusal> {
         let dv = inputs[0] - inputs[1];
         let t_k = inputs[2];
-        let diss_j = dt_s * z[0] * dv;
+        let p_diss = self.c * dv * dv;
+        let diss_j = dt_s * p_diss;
         Ok(Receipt {
             stored_change_j: 0.0,
             dissipated_j: diss_j,
@@ -818,6 +817,7 @@ impl StageResidual for StageThermalBody {
         inputs: &[f64],
         z: &[f64],
         new: &mut f64,
+        _cx: &Cx<'_>,
     ) -> Result<Receipt, StageOwnerRefusal> {
         *new = z[0];
         let d_e = self.c_j_k * (*new - old);
@@ -881,6 +881,256 @@ fn build_five_component_chain() -> (System, [NodeId; 5]) {
     let mut sys = b.seal().unwrap();
     assert!(sys.guess(dh, &[300.0]));
     (sys, [m1, s1, m2, d, body])
+}
+
+/// An algebraic signal relation. The accepted counter lets the test detect
+/// publication of an algebraic owner's candidate after a later refusal.
+struct AlgebraicSignal {
+    gain: f64,
+    offset: f64,
+    ports: [PortSpec; 2],
+    fault: Rc<Cell<u8>>,
+}
+
+impl AlgebraicSignal {
+    fn new(gain: f64, offset: f64) -> Self {
+        Self {
+            gain,
+            offset,
+            ports: [
+                PortSpec::signal_in(id("in"), NonZeroUsize::MIN),
+                PortSpec::signal_out(id("out"), NonZeroUsize::MIN),
+            ],
+            fault: Rc::new(Cell::new(0)),
+        }
+    }
+}
+
+impl Component for AlgebraicSignal {
+    type State = usize;
+    type Error = StageOwnerRefusal;
+
+    fn ports(&self) -> &[PortSpec] {
+        &self.ports
+    }
+
+    fn class(&self) -> Class {
+        Class::ExactLinear
+    }
+
+    fn stored_energy_j(&self, _state: &usize) -> Result<f64, Self::Error> {
+        Ok(0.0)
+    }
+
+    fn propose(
+        &self,
+        old: &usize,
+        _dt_s: f64,
+        inputs: &[f64],
+        new: &mut usize,
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<Proposal, Self::Error> {
+        cx.checkpoint().map_err(|_| StageOwnerRefusal(999))?;
+        *new = old + 1;
+        outputs[0] = self.offset + self.gain * inputs[0];
+        Ok(Proposal::Step(Receipt::lossless(0.0, 0.0)))
+    }
+}
+
+impl StageResidual for AlgebraicSignal {
+    fn unknowns(&self) -> usize {
+        0
+    }
+
+    fn initial_guess(
+        &self,
+        _old: &usize,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &mut [f64],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn residual(
+        &self,
+        old: &usize,
+        dt_s: f64,
+        inputs: &[f64],
+        _z: &[f64],
+        _r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), Self::Error> {
+        if self.fault.get() == 1 {
+            return Err(StageOwnerRefusal(42));
+        }
+        if self.fault.get() == 3 {
+            cx.cancel_gate().request();
+        }
+        let mut candidate = *old;
+        self.propose(old, dt_s, inputs, &mut candidate, outputs, cx)?;
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        _old: &usize,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _dz: &[f64],
+        _dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), Self::Error> {
+        cx.checkpoint().map_err(|_| StageOwnerRefusal(999))?;
+        d_outputs.fill(if self.fault.get() == 4 { 1.0 } else { 0.0 });
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        _old: &usize,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        _bar_r: &[f64],
+        _bar_outputs: &[f64],
+        _bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), Self::Error> {
+        cx.checkpoint().map_err(|_| StageOwnerRefusal(999))
+    }
+
+    fn accept(
+        &self,
+        old: &usize,
+        _dt_s: f64,
+        _inputs: &[f64],
+        _z: &[f64],
+        new: &mut usize,
+        _cx: &Cx<'_>,
+    ) -> Result<Receipt, Self::Error> {
+        if self.fault.get() == 2 {
+            return Err(StageOwnerRefusal(84));
+        }
+        *new = old + 1;
+        Ok(Receipt::lossless(0.0, 0.0))
+    }
+}
+
+#[test]
+fn zero_unknown_stage_conformance_checks_outputs_and_acceptance() {
+    let gate = CancelGate::new_clock_free();
+    with_cx(&gate, |cx| {
+        check_stage_residual(
+            &Damper::new(3.0).unwrap(),
+            &Case {
+                state: &(),
+                stale: &(),
+                dt_s: 0.01,
+                inputs: &[0.8, -0.4, 300.0],
+            },
+            &[],
+            1.0e-7,
+            1.0e-12,
+            cx,
+        )
+        .expect("native zero-unknown damper conforms");
+
+        let signal = AlgebraicSignal::new(0.25, 1.0);
+        let case = Case {
+            state: &10,
+            stale: &99,
+            dt_s: 0.01,
+            inputs: &[2.0],
+        };
+        check_stage_residual(&signal, &case, &[], 1.0e-7, 1.0e-12, cx)
+            .expect("algebraic owner with an accepted counter conforms");
+        signal.fault.set(4);
+        assert!(matches!(
+            check_stage_residual(&signal, &case, &[], 1.0e-7, 1.0e-12, cx),
+            Err(Failure::Law {
+                law: "jvp_z output derivative matches finite differences",
+                ..
+            })
+        ));
+    });
+}
+
+#[test]
+fn monolithic_all_algebraic_loop_solves_and_refuses_atomically() {
+    let policies = [
+        BlockSolverPolicy::Auto,
+        BlockSolverPolicy::ByTier {
+            fixed_point: FixedPointMethod::IqnIls(IqnIlsConfig::default()),
+            monolithic: MonolithicConfig::default(),
+        },
+        BlockSolverPolicy::MonolithicNewtonKrylov(MonolithicConfig::default()),
+    ];
+    for policy in policies {
+        let mut b = SystemBuilder::new();
+        let a = b
+            .add_with_stage_residual("a", AlgebraicSignal::new(0.25, 1.0), 10)
+            .unwrap();
+        let signal_b = AlgebraicSignal::new(0.5, 2.0);
+        let fault = Rc::clone(&signal_b.fault);
+        let other = b.add_with_stage_residual("b", signal_b, 20).unwrap();
+        let ao = b.port(a, "out").unwrap();
+        let bo = b.port(other, "out").unwrap();
+        b.signal(ao, b.port(other, "in").unwrap()).unwrap();
+        b.signal(bo, b.port(a, "in").unwrap()).unwrap();
+        let mut sys = b.seal().unwrap();
+        sys.set_solver_policy(policy);
+        assert_eq!(
+            sys.block_modes(),
+            vec![BlockSolveMode::MonolithicNewtonKrylov]
+        );
+        let plan = sys.execution_plan();
+        assert_eq!(plan.blocks[0].stage_unknowns, 0);
+        assert_eq!(plan.blocks[0].kept_unknowns, 2);
+        assert_eq!(plan.blocks[0].tear_variables.len(), 2);
+        assert!(!plan.explain().contains("missing StageResidual"));
+
+        for code in 1..=3 {
+            fault.set(code);
+            let gate = CancelGate::new_clock_free();
+            let err = with_cx(&gate, |cx| sys.step(0.01, cx)).expect_err("injected refusal");
+            match (code, err) {
+                (1 | 2, SystemError::Component { node, error, .. }) => {
+                    assert_eq!(node, "b");
+                    let expected = if code == 1 { 42 } else { 84 };
+                    assert_eq!(
+                        error.downcast_ref::<StageOwnerRefusal>(),
+                        Some(&StageOwnerRefusal(expected))
+                    );
+                }
+                (3, SystemError::Cancelled) => {}
+                (_, other) => panic!("incorrect refusal: {other:?}"),
+            }
+            assert_eq!(*sys.state::<usize>(a).unwrap(), 10);
+            assert_eq!(*sys.state::<usize>(other).unwrap(), 20);
+            assert_eq!(sys.steps(), 0);
+            assert_eq!(sys.time_s(), 0.0);
+            assert_eq!(sys.last_output(ao), &[0.0]);
+            assert_eq!(sys.last_output(bo), &[0.0]);
+            assert_eq!(sys.ledger().energy_residual_j(), 0.0);
+        }
+
+        fault.set(0);
+        let gate = CancelGate::new_clock_free();
+        with_cx(&gate, |cx| sys.step(0.01, cx)).expect("clean retry");
+        // Independent solution of y_a = 1 + y_b/4, y_b = 2 + y_a/2.
+        assert!((sys.last_output(ao)[0] - 12.0 / 7.0).abs() < 1.0e-13);
+        assert!((sys.last_output(bo)[0] - 20.0 / 7.0).abs() < 1.0e-13);
+        assert_eq!(*sys.state::<usize>(a).unwrap(), 11);
+        assert_eq!(*sys.state::<usize>(other).unwrap(), 21);
+        assert_eq!(sys.steps(), 1);
+        assert_eq!(sys.last_receipts().len(), 2);
+        assert_eq!(sys.ledger().energy_residual_j(), 0.0);
+    }
 }
 
 #[test]
@@ -1434,5 +1684,351 @@ fn budgets_return_typed_partial_outcomes_and_step_diagnosed_emits_valid_jsonl() 
         "\"verdict\":\"accepted\"",
     ] {
         assert!(line.contains(required), "JSONL missing {required}: {line}");
+    }
+}
+
+#[test]
+fn opt_in_block_timing_accumulates_wall_ns_without_changing_physics() {
+    let gate = CancelGate::new_clock_free();
+    let (mut sys_off, _) = build_five_component_chain();
+    let (mut sys_on, _) = build_five_component_chain();
+
+    assert!(sys_off.block_timings_ns().is_empty());
+    assert!(sys_on.block_timings_ns().is_empty());
+
+    sys_on.set_block_timing_enabled(true);
+    assert_eq!(
+        sys_on.block_timings_ns().len(),
+        sys_on.execution_plan().blocks.len()
+    );
+    assert!(sys_on.block_timings_ns().iter().all(|&ns| ns == 0));
+
+    for _ in 0..5 {
+        let (_, diag_off) =
+            with_cx(&gate, |cx| sys_off.step_diagnosed(0.01, cx)).expect("step off");
+        let (_, diag_on) = with_cx(&gate, |cx| sys_on.step_diagnosed(0.01, cx)).expect("step on");
+        assert_eq!(
+            diag_off.to_jsonl(),
+            diag_on.to_jsonl(),
+            "opt-in block timing must never perturb deterministic step diagnostics"
+        );
+    }
+
+    assert!(sys_off.block_timings_ns().is_empty());
+    assert!(
+        sys_on.block_timings_ns().iter().copied().sum::<u64>() > 0,
+        "enabled block timing must accumulate positive nanoseconds: {:?}",
+        sys_on.block_timings_ns()
+    );
+    sys_on.reset_block_timings();
+    assert!(sys_on.block_timings_ns().iter().all(|&ns| ns == 0));
+}
+
+#[test]
+fn condensed_zero_unknown_stage_residual_probes_and_accepts_once_in_interface_newton() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct CountingDamper {
+        inner: StageDamper,
+        propose_calls: Rc<Cell<usize>>,
+        residual_calls: Rc<Cell<usize>>,
+        accept_calls: Rc<Cell<usize>>,
+    }
+
+    impl Component for CountingDamper {
+        type State = ();
+        type Error = StageOwnerRefusal;
+        fn ports(&self) -> &[PortSpec] {
+            self.inner.ports()
+        }
+        fn class(&self) -> Class {
+            self.inner.class()
+        }
+        fn stored_energy_j(&self, s: &()) -> Result<f64, StageOwnerRefusal> {
+            self.inner.stored_energy_j(s)
+        }
+        fn propose(
+            &self,
+            old: &(),
+            dt_s: f64,
+            inputs: &[f64],
+            new: &mut (),
+            outputs: &mut [f64],
+            cx: &Cx<'_>,
+        ) -> Result<Proposal, StageOwnerRefusal> {
+            self.propose_calls.set(self.propose_calls.get() + 1);
+            self.inner.propose(old, dt_s, inputs, new, outputs, cx)
+        }
+    }
+
+    impl PortTangent for CountingDamper {
+        fn jvp(
+            &self,
+            old: &(),
+            dt_s: f64,
+            inputs: &[f64],
+            d_inputs: &[f64],
+            d_outputs: &mut [f64],
+            cx: &Cx<'_>,
+        ) -> Result<(), StageOwnerRefusal> {
+            self.inner.jvp(old, dt_s, inputs, d_inputs, d_outputs, cx)
+        }
+        fn vjp(
+            &self,
+            old: &(),
+            dt_s: f64,
+            inputs: &[f64],
+            bar_outputs: &[f64],
+            bar_inputs: &mut [f64],
+            cx: &Cx<'_>,
+        ) -> Result<(), StageOwnerRefusal> {
+            self.inner
+                .vjp(old, dt_s, inputs, bar_outputs, bar_inputs, cx)
+        }
+    }
+
+    impl StageResidual for CountingDamper {
+        fn unknowns(&self) -> usize {
+            0
+        }
+        fn initial_guess(
+            &self,
+            old: &(),
+            dt_s: f64,
+            inputs: &[f64],
+            z: &mut [f64],
+        ) -> Result<(), StageOwnerRefusal> {
+            self.inner.initial_guess(old, dt_s, inputs, z)
+        }
+        fn residual(
+            &self,
+            old: &(),
+            dt_s: f64,
+            inputs: &[f64],
+            z: &[f64],
+            r: &mut [f64],
+            outputs: &mut [f64],
+            cx: &Cx<'_>,
+        ) -> Result<(), StageOwnerRefusal> {
+            self.residual_calls.set(self.residual_calls.get() + 1);
+            self.inner.residual(old, dt_s, inputs, z, r, outputs, cx)
+        }
+        fn jvp_z(
+            &self,
+            old: &(),
+            dt_s: f64,
+            inputs: &[f64],
+            z: &[f64],
+            dz: &[f64],
+            dr: &mut [f64],
+            d_outputs: &mut [f64],
+            cx: &Cx<'_>,
+        ) -> Result<(), StageOwnerRefusal> {
+            self.inner
+                .jvp_z(old, dt_s, inputs, z, dz, dr, d_outputs, cx)
+        }
+        fn vjp_z(
+            &self,
+            old: &(),
+            dt_s: f64,
+            inputs: &[f64],
+            z: &[f64],
+            bar_r: &[f64],
+            bar_outputs: &[f64],
+            bar_z: &mut [f64],
+            cx: &Cx<'_>,
+        ) -> Result<(), StageOwnerRefusal> {
+            self.inner
+                .vjp_z(old, dt_s, inputs, z, bar_r, bar_outputs, bar_z, cx)
+        }
+        fn accept(
+            &self,
+            old: &(),
+            dt_s: f64,
+            inputs: &[f64],
+            z: &[f64],
+            new: &mut (),
+            cx: &Cx<'_>,
+        ) -> Result<Receipt, StageOwnerRefusal> {
+            self.accept_calls.set(self.accept_calls.get() + 1);
+            self.inner.accept(old, dt_s, inputs, z, new, cx)
+        }
+    }
+
+    let build = |with_stage_residual: bool, with_load_line: bool, policy: BlockSolverPolicy| {
+        let propose_calls = Rc::new(Cell::new(0_usize));
+        let residual_calls = Rc::new(Cell::new(0_usize));
+        let accept_calls = Rc::new(Cell::new(0_usize));
+        let mut b = SystemBuilder::new();
+        // Nonlinear Duffing spring forces multiple iterations per step.
+        let m1 = b
+            .add_with_tangent("m1", StageMass::new(1.0), 1.5_f64)
+            .unwrap();
+        let s1 = b
+            .add_with_tangent("s1", StageDuffingSpring::new(18.0, 25.0), 0.3_f64)
+            .unwrap();
+        let m2 = b
+            .add_with_tangent("m2", StageMass::new(0.8), -0.4_f64)
+            .unwrap();
+        let damper_comp = CountingDamper {
+            inner: StageDamper::new(2.0),
+            propose_calls: Rc::clone(&propose_calls),
+            residual_calls: Rc::clone(&residual_calls),
+            accept_calls: Rc::clone(&accept_calls),
+        };
+        let damper = if with_stage_residual {
+            b.add_with_tangent_and_stage_residual("damper", damper_comp, ())
+                .unwrap()
+        } else {
+            b.add_with_tangent("damper", damper_comp, ()).unwrap()
+        };
+        let body = b
+            .add_with_tangent("body", StageThermalBody::new(50.0), 300.0_f64)
+            .unwrap();
+        b.common_flow(
+            b.port(m1, "p").unwrap(),
+            &[b.port(s1, "a").unwrap(), b.port(damper, "a").unwrap()],
+        )
+        .unwrap();
+        let dh = b.port(damper, "heat").unwrap();
+        let mut sh = None;
+        if with_load_line {
+            // Add a dry-friction load-line slider so the block enters
+            // BlockSolveMode::LoadLineNewton (exercising find_lent_single and
+            // line_flows alongside the condensed zero-unknown StageResidual).
+            let slider = b
+                .add_on_line(
+                    "slider",
+                    Slider::new(5.0, 0.4, 0.3).unwrap(),
+                    Slip::sliding(0.4),
+                )
+                .unwrap();
+            b.common_flow(
+                b.port(m2, "p").unwrap(),
+                &[
+                    b.port(s1, "b").unwrap(),
+                    b.port(damper, "b").unwrap(),
+                    b.port(slider, "a").unwrap(),
+                ],
+            )
+            .unwrap();
+            b.boundary(
+                b.port(slider, "b").unwrap(),
+                Box::new(|_, _, out| out[0] = 0.0),
+            )
+            .unwrap();
+            let slider_heat = b.port(slider, "heat").unwrap();
+            b.common_effort(b.port(body, "heat").unwrap(), &[dh, slider_heat])
+                .unwrap();
+            sh = Some(slider_heat);
+        } else {
+            b.common_flow(
+                b.port(m2, "p").unwrap(),
+                &[b.port(s1, "b").unwrap(), b.port(damper, "b").unwrap()],
+            )
+            .unwrap();
+            b.bond(dh, b.port(body, "heat").unwrap()).unwrap();
+        }
+        let mut sys = b.seal().unwrap();
+        assert!(sys.guess(dh, &[300.0]));
+        if let Some(slider_heat) = sh {
+            assert!(sys.guess(slider_heat, &[300.0]));
+        }
+        sys.set_solver_policy(policy);
+        (
+            sys,
+            [m1, s1, m2, body],
+            propose_calls,
+            residual_calls,
+            accept_calls,
+        )
+    };
+
+    let gate = CancelGate::new_clock_free();
+    let cases = [
+        (
+            false,
+            BlockSolverPolicy::InterfaceNewton,
+            BlockSolveMode::InterfaceNewton,
+        ),
+        (
+            true,
+            BlockSolverPolicy::InterfaceNewton,
+            BlockSolveMode::LoadLineNewton,
+        ),
+        (
+            false,
+            BlockSolverPolicy::FixedPointAitken(AitkenConfig::default()),
+            BlockSolveMode::FixedPointAitken,
+        ),
+        (
+            false,
+            BlockSolverPolicy::FixedPointIqnIls(IqnIlsConfig::default()),
+            BlockSolveMode::FixedPointIqnIls,
+        ),
+    ];
+    for (with_load_line, policy, expected_mode) in cases {
+        let (mut sys_sr, nodes_sr, p_sr, r_sr, a_sr) = build(true, with_load_line, policy);
+        let (mut sys_ref, nodes_ref, p_ref, r_ref, a_ref) = build(false, with_load_line, policy);
+
+        for step in 1..=5 {
+            let (_, diag_sr) =
+                with_cx(&gate, |cx| sys_sr.step_diagnosed(0.01, cx)).expect("sr step");
+            let (_, diag_ref) =
+                with_cx(&gate, |cx| sys_ref.step_diagnosed(0.01, cx)).expect("ref step");
+            assert!(
+                diag_sr.blocks.iter().any(|diag| diag.mode == expected_mode),
+                "expected {expected_mode:?}, got {:?}",
+                diag_sr.blocks
+            );
+            assert_eq!(
+                diag_sr.to_jsonl(),
+                diag_ref.to_jsonl(),
+                "step diagnostics/receipts drifted at step {step} ({expected_mode:?})"
+            );
+            for i in 0..nodes_sr.len() {
+                assert_eq!(
+                    sys_sr.state::<f64>(nodes_sr[i]).unwrap().to_bits(),
+                    sys_ref.state::<f64>(nodes_ref[i]).unwrap().to_bits(),
+                    "state {i} drifted at step {step} ({expected_mode:?})"
+                );
+            }
+            assert_eq!(
+                sys_sr.ledger().energy_residual_j().to_bits(),
+                sys_ref.ledger().energy_residual_j().to_bits(),
+                "ledger energy residual drifted at step {step} ({expected_mode:?})"
+            );
+            assert_eq!(
+                p_sr.get(),
+                0,
+                "condensed node must never call propose in looped solve ({expected_mode:?})"
+            );
+            assert_eq!(
+                a_sr.get(),
+                step,
+                "condensed node must call accept exactly once per step ({expected_mode:?})"
+            );
+            assert!(
+                r_sr.get() > a_sr.get(),
+                "nonlinear loop must probe residual multiple times per step ({} vs {}, {expected_mode:?})",
+                r_sr.get(),
+                a_sr.get()
+            );
+            assert_eq!(r_ref.get(), 0);
+            assert_eq!(a_ref.get(), 0);
+            assert_eq!(p_ref.get(), r_sr.get());
+        }
+
+        // Cancelled trial must never call accept on condensed zero-unknown nodes.
+        let cancelled = CancelGate::new_clock_free();
+        cancelled.request();
+        let err = with_cx(&cancelled, |cx| sys_sr.step(0.01, cx)).expect_err("cancelled step");
+        assert!(matches!(err, SystemError::Cancelled));
+        assert_eq!(
+            a_sr.get(),
+            5,
+            "cancelled trial must not invoke accept ({expected_mode:?})"
+        );
     }
 }

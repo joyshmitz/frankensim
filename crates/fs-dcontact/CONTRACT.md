@@ -13,6 +13,34 @@ LCP, no bespoke scheme).
 
 ## Public types and semantics
 
+- `hertz_sphere::compliance` returns one half-space's contribution to
+  inverse reduced modulus. `duration_s` estimates the elastic dwell time
+  for a positive reduced mass, contact coefficient and approach speed.
+  G1 compares a ball striking an anvil with direct integration of the
+  energy balance. G3 scales mass and stiffness together. `loss_reference`
+  treats that duration as a half-cycle to convert a supplied loss tangent
+  to a retardation time. This estimate makes no restitution claim for a
+  damped collision or a flexible support.
+- `impact::PowerImpactor` launches a free mass against a prescribed or
+  moving surface. A `FreeImpact` step returns a candidate state and the
+  opposite surface load evaluated at the start of the interval. It uses
+  the same compressed force as the distributed gradient. Positive motion
+  closes clearance. Update velocity before position. A gap transmits
+  zero load and the mass continues in free flight, allowing recontact.
+  G1/G3 check a drop weight against a linear stop and a co-moving copy.
+  This explicit interface leaves step selection and work-error accounting
+  to the caller. It offers no unconditional stability or exact energy
+  guarantee and does not change the discrete-gradient stepping path.
+- `Trace::relative_row` assembles the difference of two local normal
+  displacement maps in a caller-budgeted generalized basis. Overlapping
+  columns accumulate. The transpose distributes a reaction by virtual work.
+  An empty trace represents a fixed support. `Obstacle::spherical_point`
+  accepts this row or an independently assembled one, a signed clearance in
+  metres, reduced modulus in Pa and effective radius in metres. It uses unit
+  point measure and the existing unilateral power potential with exponent
+  3/2. This is local elastic half-space contact with spherical relative
+  curvature. The G1/G3 press fixture checks clearance, equal and opposite
+  reactions, dissipative work and invariance under carriage motion.
 - `Obstacle` — collocation matrix `Phi[i][k]`, per-point gaps and
   physical quadrature measures, shared `(K, alpha)` power law with a PROVENANCE
   string (logged, never invented; receipted construction via
@@ -270,6 +298,12 @@ changes with it.
   Negative relative compliance refuses. For nonnegative compliance, the
   elastic secant and nonnegative loss factor are monotone in final closure,
   so the reaction at zero trial reaction bounds the same scalar root.
+  With internal loss, one unused iteration may refine an accepted midpoint
+  by linear interpolation of the bracketing residuals. The contact law is
+  evaluated again strictly inside the bracket. The trial replaces the
+  midpoint only if it reduces the absolute residual and meets its own
+  tolerance. This limits force jumps seen by coupled neighbours while
+  preserving the conservative modal bisection and the iteration budget.
   With zero compliance the step is `propose`'s, to the bit.
 - `ContactSolve` carries the fields and admission of fs-couple's
   `ModalContactConfig`: `max_iterations` in `1..=128`, positive finite force
@@ -280,6 +314,11 @@ changes with it.
 - `reading_ends([a, b])` adds signal inputs `a.end` and `b.end` for
   neighbours that tell the end of their flow; the law uses only the mean
   closure rate, so the end flows are checked finite and not otherwise used.
+  For the same reason an interface that reads no end input answers
+  `LoadLine::reads_mean_flows_only` with `true`: its ends are joined to
+  neighbours of any `EndOfStep`, one whose flow does not end its step by the
+  midpoint relation and does not tell its end included. One that reads an end
+  input answers `false` and is joined as before.
 
 ## Conformance tests
 
@@ -386,6 +425,12 @@ that generated heat is neither lost nor duplicated.
   outlet requires a connected thermal owner or an explicit reservoir.
   Its tests do not compare it with fs-couple's modal impact owner; that
   comparison belongs to the drum's kernel graph.
+
+- `ContactInterface::publishing_reaction` appends a scalar `SignalOut` port
+  `reaction_n` carrying `trial.reaction >= 0` [N], the exact settled reaction
+  used in the contact's discrete momentum update over `dt_s`. Contacts built
+  without it retain their original ports and `identity_words` bit for bit;
+  calling `publishing_reaction` twice refuses.
 
 ## Shared unilateral power-potential remainder
 

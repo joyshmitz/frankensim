@@ -21,47 +21,47 @@
 use fs_blake3::hash_domain;
 
 pub mod abcompare;
-pub mod adapter;
-pub mod addedmass;
-pub mod addedmasspanel;
-pub mod aerowarp;
+pub use fs_mbd::geom_adapter as adapter;
+pub use fs_mbd::added_mass as addedmass;
+pub use fs_mbd::added_mass_panel as addedmasspanel;
+pub use fs_wing::aero_warp as aerowarp;
 pub mod aircraft;
-pub mod assist;
+pub use fs_wing::control_assist as assist;
 pub mod atmosphere;
 pub mod augmented;
-pub mod bemscreen;
+pub use fs_bem::screen as bemscreen;
 pub mod campaign;
-pub mod canardmech;
-pub mod checkpoint;
-pub mod cinematic_export;
-pub mod contact;
-pub mod dragledger;
-pub mod effectowners;
+pub use fs_wing::control_linkage as canardmech;
+pub use fs_evidence::checkpoint;
+pub use fs_mbd::cinematic_export;
+pub use fs_contact::skid as contact;
+pub use fs_wing::drag_ledger as dragledger;
+pub use fs_wing::effect_owners as effectowners;
 pub mod equilibrate;
-pub mod fieldsvc;
-pub mod freecontrol;
+pub use fs_vpm::field_service as fieldsvc;
+pub use fs_wing::free_control as freecontrol;
 pub mod hcampaign;
-pub mod hinference;
-pub mod horchestrator;
+pub use fs_robust::hierarchical as hinference;
+pub use fs_robust::hierarchical::orchestrator as horchestrator;
 pub mod lateral;
 pub mod longitudinal;
 pub mod partitioned;
-pub mod perception;
-pub mod pilot;
-pub mod prelaunch;
-pub mod propcoupling;
-pub mod rail;
-pub mod referee;
+pub use fs_mbd::pilot_perception as perception;
+pub use fs_mbd::crossover_pilot as pilot;
+pub use fs_mbd::prelaunch;
+pub use fs_airscrew::wing_coupling as propcoupling;
+pub use fs_mbd::launch_rail as rail;
+pub use fs_wing::referee;
 pub mod refereeharness;
-pub mod registryaudit;
-pub mod replay;
+pub use fs_evidence::registry_audit as registryaudit;
+pub use fs_mbd::state_replay as replay;
 pub mod replayenv;
-pub mod robustopt;
+pub use fs_robust::robust_screen as robustopt;
 pub mod sections;
 pub mod simloop;
 pub mod spine;
-pub mod sweptevents;
-pub mod webgpu_experiment;
+pub use fs_airscrew::swept_events as sweptevents;
+pub use fs_vpm::field_service::webgpu_experiment;
 
 /// Identity domain for design digests.
 pub const DESIGN_DIGEST_DOMAIN: &str = "org.frankensim.fs-flyer.design.v1";
@@ -94,24 +94,9 @@ pub const PUBLISHED_IYY_KGM2: f64 = 271.0 * 1.355_817_9;
 /// Yaw inertia reference [kg·m²].
 pub const PUBLISHED_IZZ_KGM2: f64 = 1343.0 * 1.355_817_9;
 
-/// A typed refusal (workspace law).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Refusal {
-    /// Stable machine-readable code.
-    pub code: &'static str,
-    /// Human-readable diagnosis.
-    pub message: String,
-    /// Ranked repairs, most likely fix first.
-    pub ranked_repairs: Vec<String>,
-}
-
-fn refuse(code: &'static str, message: String, repair: &str) -> Refusal {
-    Refusal {
-        code,
-        message,
-        ranked_repairs: vec![repair.into()],
-    }
-}
+/// A typed refusal (workspace law; owned by `fs-evidence::refusal`).
+pub use fs_evidence::refusal::Refusal;
+use fs_evidence::refusal::refuse;
 
 /// 1903 vs later lateral-control wiring (plan Round-2 field).
 #[derive(Clone, Copy, Debug, PartialEq)]

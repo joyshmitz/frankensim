@@ -4,7 +4,7 @@ use fs_couple::bernoulli_aperture::{
     BernoulliAperture,
     dynamic::{ApertureDrive, ApertureState, DynamicAperture, DynamicApertureSpec},
     modal::{ApertureMode, ModalAperture, ModalApertureSpec},
-    paired::{BladeState, PairedApertureLimits},
+    paired::{ApertureBlade, BladePropagator, BladeState, PairedAperture, PairedApertureLimits, PairedApertureSpec},
 };
 use fs_couple::cavity_modal::shared::{CavitySurface, SharedCavity};
 use fs_couple::cavity_modal::{CavityNeckLoss, HelmholtzModalCavity};
@@ -377,7 +377,7 @@ fn window_audit_closes_per_module() {
     receipt("DoubleActingGasPiston", &d, true);
     let mut a = dynamic();
     let f = a.step_with_force(drive(), 0.001).unwrap();
-    receipt("DynamicAperture", &a, false);
+    receipt("DynamicAperture", &a, true);
     let work: f64 = a
         .last_window_transfers()
         .unwrap()
@@ -393,7 +393,135 @@ fn window_audit_closes_per_module() {
     receipt("ModalAperture", &m, true);
     let mut r = reed();
     r.step_block(&mut [0.; 2]).unwrap();
-    receipt("ReedBoreVoice", &r, false);
+    receipt("ReedBoreVoice", &r, true);
+}
+
+#[test]
+fn reed_line_audits_driven_windows_through_the_fir_ring_wrap() {
+    let mut reed = reed();
+    let mut samples = [0.0; 1024];
+    let mut audited = 0;
+    let mut total_loss = 0.0;
+    let mut worst_residual = 0.0_f64;
+    let mut worst_fraction = 0.0_f64;
+    for block in 1..=9 {
+        reed.step_block(&mut samples).unwrap();
+        if ![1, 4, 8, 9].contains(&block) {
+            continue;
+        }
+        let ModuleWindowAudit::Available(report) = reed.audit_last_window().unwrap() else {
+            panic!("missing reed line audit after block {block}");
+        };
+        assert!(report.is_green(), "block {block}: {:?}", report.violations());
+        let dissipation = report
+            .contributions()
+            .iter()
+            .find(|row| row.manifest_entry().contribution_id().as_str() == "dissipation")
+            .expect("explicit line dissipation");
+        let loss = -dissipation.transfer().energy_into().value();
+        assert!(loss >= 0.0);
+        total_loss += loss;
+        let residual = report.residuals().first_law().value().abs();
+        worst_residual = worst_residual.max(residual);
+        worst_fraction =
+            worst_fraction.max(residual / report.spec().tolerances().energy().value());
+        audited += 1;
+    }
+    assert!(total_loss > 0.0);
+    println!(
+        "reed FIR audited {audited} windows through 9216 samples: total_loss_j={total_loss:e}, \
+         max_abs_residual_j={worst_residual:e}, max_residual_to_tolerance={worst_fraction:e}"
+    );
+}
+
+#[test]
+fn dynamic_aperture_audits_both_propagators_and_retains_the_window_on_refusal() {
+    let template = dynamic();
+    for propagator in [BladePropagator::Midpoint, BladePropagator::ExactZoh] {
+        let mut aperture = DynamicAperture::new_with_propagator(
+            *template.spec(),
+            template.state(),
+            template.contact_law().clone(),
+            propagator,
+        )
+        .unwrap();
+        aperture.step_with_force(drive(), 0.001).unwrap();
+        let accepted = aperture.audit_last_window().unwrap();
+        let ModuleWindowAudit::Available(report) = &accepted else {
+            panic!("accepted {propagator:?} step has no energy audit");
+        };
+        assert!(report.violations().is_empty(), "{propagator:?}: {:?}", report.violations());
+        assert!(report.spec().tolerances().energy().value() > 0.0);
+        let invalid = ApertureDrive { body_flow_m3_s: f64::NAN, ..drive() };
+        assert!(aperture.step(invalid).is_err());
+        assert_eq!(aperture.audit_last_window().unwrap(), accepted);
+    }
+}
+
+#[test]
+fn paired_aperture_audits_independent_blade_work_and_retains_the_window_on_refusal() {
+    let dt = 1.0 / 192_000.0;
+    let first = ApertureBlade {
+        mass_kg: 0.001,
+        stiffness_n_m: 1_000.0,
+        damping_n_s_m: 0.01,
+        pressure_area_m2: 1e-4,
+    };
+    let spec = PairedApertureSpec {
+        rest_opening_m: 0.001,
+        width_m: 0.01,
+        blades: [first, ApertureBlade { mass_kg: 0.0016, pressure_area_m2: 1.4e-4, ..first }],
+        density_kg_m3: 1.2,
+        impedance_pa_s_m3: 1e6,
+        time_step_s: dt,
+        max_steps: 2,
+        limits: PairedApertureLimits {
+            maximum_abs_displacement_m: 0.01,
+            maximum_abs_velocity_m_s: 100.0,
+            maximum_energy_j: 1.0,
+            max_evaluations: 256,
+            velocity_tolerance_m_s: 1e-13,
+            relative_tolerance: 1e-11,
+        },
+    };
+    for propagator in [BladePropagator::Midpoint, BladePropagator::ExactZoh] {
+        let mut aperture = PairedAperture::new_with_propagator(
+            spec,
+            [BladeState::default(); 2],
+            obstacle(),
+            propagator,
+        ).unwrap();
+        schemas(&aperture);
+        assert_eq!(
+            aperture.port_schemas().iter().map(|p| p.id().as_str()).collect::<Vec<_>>(),
+            ["paired-aperture/upstream", "paired-aperture/downstream", "paired-aperture/plate/0", "paired-aperture/plate/1"],
+        );
+        let input = drive();
+        let forces = [0.001, -0.002];
+        let frame = aperture.step_with_forces(input, forces).unwrap();
+        let accepted = aperture.audit_last_window().unwrap();
+        let ModuleWindowAudit::Available(report) = &accepted else {
+            panic!("accepted {propagator:?} step has no energy audit");
+        };
+        assert!(report.violations().is_empty(), "{propagator:?}: {:?}", report.violations());
+        assert_eq!(aperture.last_window_duration_s(), Some(dt));
+        let transfers = aperture.last_window_transfers().unwrap();
+        let volume = dt * (frame.aperture.bore_flow_m3_s - input.body_flow_m3_s);
+        assert_eq!(transfers[0].energy_into().value(), input.upstream_pressure_pa * volume);
+        assert_eq!(transfers[1].energy_into().value(), -frame.aperture.bore_pressure_pa * volume);
+        for blade in 0..2 {
+            let expected = forces[blade] * frame.blades[blade].displacement_m;
+            let actual = transfers[blade + 2].energy_into().value();
+            assert_ne!(expected, 0.0);
+            assert!((actual - expected).abs() <= 16.0 * f64::EPSILON * expected.abs());
+        }
+        assert!(aperture.step_with_forces(input, [forces[0], f64::NAN]).is_err());
+        assert_eq!(aperture.audit_last_window().unwrap(), accepted);
+        aperture.step(input).unwrap();
+        let final_window = aperture.audit_last_window().unwrap();
+        assert!(aperture.step(input).is_err());
+        assert_eq!(aperture.audit_last_window().unwrap(), final_window);
+    }
 }
 
 #[test]

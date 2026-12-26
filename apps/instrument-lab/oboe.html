@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#102632">
+  <title>Oboe · Bach’s Partita in A minor | FrankenSim</title>
+  <link rel="icon" href="./favicon.svg">
+</head>
+<body>
+<main>
+  <header class="line">
+    <a href="https://frankensim.org/#studios" target="_top"><b>FrankenSim</b><span class="kicker">All instruments</span></a>
+    <nav><a href="./oboe-live.html" target="_top">Play live ↗</a><a href="#listening">Listening guide</a><a href="#method">How it works</a></nav>
+  </header>
+  <div class="heading">
+    <h1>Oboe<span>.</span></h1>
+    <div><div class="kicker">J. S. Bach &nbsp; · &nbsp; BWV 1013</div>
+      <h2>Partita in A minor <i>for solo oboe</i></h2></div>
+    <button id="study" aria-pressed="false">
+      <svg viewBox="0 0 48 30" width="44" aria-hidden="true"><path d="M0 17h48M0 21h48M8 17l23-10m-6 7 16-7" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="32" cy="7" r="4"/><circle cx="8" cy="20" r="6"/></svg>
+      <span><small>Try the experiment</small><strong id="question">Can a pinhole raise an octave?</strong></span> <span>→</span>
+    </button>
+  </div>
+  <div id="choices">
+    <nav id="dances" aria-label="Movements"></nav>
+    <div id="studies" hidden>
+      <div class="swap"><button data-take="0" aria-pressed="true">Open hole 3</button><button data-take="1" aria-pressed="false">Plug it</button></div>
+      <button id="freeze">Freeze after closure</button><button id="recover">After the drop</button>
+    </div>
+    <div id="gas" class="swap" role="group" aria-label="Instrument and air">
+      <button data-gas="0" aria-pressed="true">Warm breath</button>
+      <button data-gas="4" title="Same wet cane, with coordinated lip and breath gestures" aria-pressed="false" hidden>Cantabile</button>
+      <button data-gas="5" title="Compare a measured channel and soaked cane with a new player" aria-pressed="false" hidden>Soaked reed</button>
+      <button data-gas="1" aria-pressed="false">Dry air</button>
+    </div>
+    <button id="material" aria-pressed="false" aria-controls="atelier" title="What if the whole oboe were made of 14K gold?" hidden>14K gold oboe</button>
+    <select id="room" aria-label="Microphone and room">
+      <option>Over the keys</option><option>Recital hall · 1.5 m</option><option>Small club · 1.5 m</option>
+      <option>Direct · no walls</option><option selected>Stereo · hall, 1.7 m</option>
+    </select>
+  </div>
+  <div id="console">
+    <section id="atelier" hidden aria-label="Gold and cane">
+      <div id="cuts">
+        <div>
+          <strong id="cutName">14K gold</strong>
+          <p id="cutDetail"></p>
+          <button id="listenGold">Inspect the first E ↘</button>
+          <button id="leaveGold">Return to cane</button>
+        </div>
+        <div class="specimens">
+          <button data-cut="0"><span>Cane</span><canvas aria-hidden="true"></canvas><small></small></button>
+          <button data-cut="2"><span>14K · original</span><canvas aria-hidden="true"></canvas><small></small></button>
+          <button data-cut="3"><span>14K · foil</span><canvas aria-hidden="true"></canvas><small></small></button>
+        </div>
+      </div>
+      <p id="cutFoot">20 ms · centre gap · same scale</p>
+    </section>
+    <section class="player" aria-label="Performance">
+      <button id="play" aria-label="Play" disabled><svg width="22" height="22" viewBox="0 0 24 24"><path id="icon" d="M6 3L21 12L6 21Z"/></svg><span>Play</span></button>
+      <div class="timeline">
+        <canvas id="roll" aria-label="Written pitches and pitch flags"></canvas>
+        <input type="range" min="0" step="0.001" id="seek" value="0" aria-label="Performance position">
+      </div>
+      <div class="time"><span id="clock">0:00</span> / <span id="total"></span></div>
+      <div class="transport">
+        <button id="focus" aria-pressed="false" aria-label="Zoom to the current phrase">Phrase</button>
+        <select id="speed" title="Playback speed changes pitch" aria-label="Playback speed, alters pitch">
+          <option value="1">1×</option><option value="0.75">¾×</option><option value="0.5">½×</option><option value="0.25">¼×</option>
+        </select>
+        <button id="repeat" aria-pressed="false">Loop bar</button>
+      </div>
+    </section>
+    <div class="line strip">
+      <div id="bars">
+        <button id="prev" aria-label="Previous bar">‹</button>
+        <select id="bar" aria-label="Choose a bar"></select>
+        <button id="next" aria-label="Next bar">›</button>
+      </div>
+      <span id="note"></span><span id="context"></span>
+      <button id="slow" aria-pressed="false">Inspect at 1/100 speed</button>
+    </div>
+    <div id="questionBar" hidden>
+      <span class="kicker" id="moment"></span>
+      <p id="questionText"></p>
+      <a href="#listening">All passages ↓</a>
+    </div>
+    <div class="desk">
+      <section class="studio" aria-label="Simulation">
+        <div id="views" class="tabs" role="group" aria-label="View">
+          <button data-view="instrument" aria-pressed="true">Oboe</button>
+          <button data-view="player">Player</button>
+          <button data-view="hands" id="bodyTab" hidden title="Hands, tongue, lips and lungs">Body</button>
+          <button data-view="reed">Reed</button>
+          <button data-view="keys">Keys</button>
+          <button data-view="octave">Octave</button>
+          <button data-view="vents">Airflow</button>
+          <button data-view="bore">Cutaway</button>
+          <button data-view="waves">Waves</button>
+          <button data-view="field">Radiation</button>
+          <button id="expand" aria-label="Expand view" title="Expand or restore" aria-pressed="false">⛶</button>
+        </div>
+        <div class="window">
+          <canvas id="oboe" tabindex="0" aria-label="Oboe. Drag to orbit, scroll to zoom, Home to reset."></canvas>
+          <canvas id="leaders" aria-hidden="true"></canvas>
+          <button class="callout" id="atReed" hidden title="Look between the blades">
+            <span>Double reed ↗</span><strong id="airGap"></strong><small id="wind"></small>
+          </button>
+          <button class="callout" id="atBell" hidden title="See the flow through all outlets">
+            <span>Bell flow ↗</span><strong id="bellFlux"></strong><canvas id="bellPulse" aria-label="Bell volume flow over the captured 20 milliseconds"></canvas>
+          </button>
+          <canvas id="field" tabindex="0" hidden aria-label="Direct pressure. Click a listening point or move it with the arrow keys."></canvas>
+          <canvas id="waves" tabindex="0" hidden aria-label="Space-time pressure. Select a tap and instant, or use the left and right arrows to move along the bore."></canvas>
+          <canvas id="player" tabindex="0" hidden aria-label="Player's gestures. Select a time or use the arrow keys to seek."></canvas>
+          <div id="scale" class="swap" hidden><button data-span="4" aria-pressed="true">4 s</button><button data-span="1">1 s</button><button data-span=".2">200 ms</button></div>
+          <canvas id="slitView" hidden aria-label="Effective reed slit with vertical scale enlarged"></canvas>
+          <div id="load" role="status">Preparing the oboe…</div>
+          <div id="camera">
+            <button id="in" aria-label="Zoom in">+</button><button id="out" aria-label="Zoom out">−</button>
+            <button id="reset" title="Reset camera" aria-label="Reset camera">↺</button>
+            <button id="tags" title="Instrument labels" aria-pressed="true" aria-label="Instrument labels">i</button>
+            <button id="tip" title="Look into the slit" aria-pressed="false" hidden>Tip</button>
+          </div>
+          <span id="renderer"></span>
+          <div id="overlay"><span id="cue"></span><strong id="gauge"></strong></div>
+          <div id="partials" hidden><select id="harmonic" aria-label="Harmonic"></select><button id="solo" aria-pressed="false">Isolate outlet</button><button id="amplitude" aria-pressed="false">Peak map</button></div>
+          <div id="probe" hidden><span id="probeRange"></span><strong id="probePeak"></strong><span id="cancel"></span></div>
+        </div>
+        <div id="bodyInfo" hidden>
+          <div id="bodyViews" class="swap" role="group" aria-label="Player anatomy">
+            <button data-body="hands">Hands</button>
+            <button data-body="lips">Lips</button>
+            <button data-body="mouth">Mouth</button>
+            <button data-body="chest">Breath</button>
+          </div>
+          <div id="bodyTools">
+              <select id="grip" aria-label="Inspect a finger">
+                <option value="-1">Both hands</option>
+                <option value="0">Left index</option><option value="1">Left middle</option>
+                <option value="2">Left ring</option><option value="6">Left little</option>
+                <option value="8">Left thumb</option>
+                <option value="3">Right index</option><option value="4">Right middle</option>
+                <option value="5">Right ring</option><option value="7">Right little</option>
+                <option value="9">Right thumb</option>
+              </select>
+              <button id="bodySection" aria-pressed="false">Inside</button>
+              <button id="findBreath" hidden>Next breath</button>
+              <button id="findStroke" hidden>Inspect stroke</button>
+          </div>
+          <span id="bodyReading"></span>
+          <div id="tongueSteps" hidden>
+            <div class="swap" role="group" aria-label="Tongue contact">
+              <button data-stroke-frame="1">Touch</button>
+              <button data-stroke-frame="2">Peak</button>
+              <button data-stroke-frame="3">Lift</button>
+            </div>
+            <output id="strokeTime"></output>
+          </div>
+        </div>
+        <div id="boreTools" hidden>
+          <label for="station">Pressure tap</label>
+          <input type="range" id="station" min="0" max="63" step="1" value="13">
+          <button id="extremes" aria-pressed="true">20 ms peaks</button>
+        </div>
+        <div id="keystrip">
+          <div><span id="portLabel">Outlets</span><span id="portFlow"></span></div>
+          <div id="ports" role="group" aria-label="Select an outlet. Bar height shows RMS volume flow."></div>
+        </div>
+        <div class="caption">
+          <div id="viewHint"><span class="kicker" id="topic"></span> <span id="caption"></span></div>
+          <div id="ventSteps" hidden>
+            <div class="ventRow">
+              <div class="swap" role="group" aria-label="High A at hole 2">
+                <button data-vent-frame="0">Before</button>
+                <button data-vent-frame="1">+17 ms</button>
+                <button data-vent-frame="7">+117 ms</button>
+              </div>
+              <output id="ventLevel" aria-label="Microphone pressure, 20 ms RMS"></output>
+            </div>
+            Watch hole 2. Does the pressure (20 ms RMS) jump as soon as the pad closes?
+          </div>
+          <div id="trillSteps" hidden>
+            <div class="ventRow">
+              <div class="swap" role="group" aria-label="Sarabande trill at hole 16">
+                <button data-trill-step="0">Closed</button>
+                <button data-trill-step="1">Open</button>
+                <button data-trill-step="2">Closed again</button>
+              </div>
+              <output id="trillPitch" aria-label="Estimated pitch over 20 ms"></output>
+            </div>
+            The staff holds E. What happens to the pitch when hole 16 opens?
+          </div>
+        </div>
+      </section>
+      <aside>
+        <div class="tabs" role="group" aria-label="Physical quantities">
+          <button data-mode="wave" aria-pressed="true">Pulse</button>
+          <button data-mode="force">Forces</button>
+          <button data-mode="loop">Cycle</button>
+          <button data-mode="work">Power</button>
+          <button data-mode="tone">Tone</button>
+          <button data-mode="spectrum">Spectrum</button>
+        </div>
+        <div id="readout">
+          <div class="line"><span class="kicker" id="scope"></span><span id="stamp"></span></div>
+          <canvas id="plot" tabindex="0" aria-label="Probe traces. Select a time to freeze a frame."></canvas>
+          <p id="reading"></p>
+        </div>
+      </aside>
+    </div>
+    <section id="micro" hidden aria-label="Inspect the vibration">
+      <button id="back" aria-label="Previous frame">−1</button><button id="cycle">Hold</button><button id="forward" aria-label="Next frame">+1</button>
+      <button id="touch" title="Jump to the next onset of contact in this capture">Next contact</button>
+      <button id="magnify" hidden>First E · 288 kHz ↘</button>
+      <input id="scrub" type="range" min="0" max="239" value="0" aria-label="Frame in 20 millisecond capture">
+      <span id="elapsed"></span><button id="exit">Done</button>
+    </section>
+    <div id="score"></div>
+    <section id="trial" hidden>
+      <canvas id="chart" aria-label="Both measured pitches. Select a point to seek."></canvas>
+      <div><h3>A note with a memory</h3>
+        <p>One key moves for one second. Breath stays at 7.9 kPa. Watch the pitch after the pad closes at 2.11 s. How long does the upper register survive?</p>
+        <p>Gold follows the vented run. Teal keeps the vent sealed. Select either take above to hear it.</p>
+      </div>
+    </section>
+    <div class="line summary"><span id="slit"></span><span id="pressure"></span><span id="flow"></span><span id="pads"></span><span id="slice"></span></div>
+  </div>
+  <div class="line compare"><div><p id="notice" role="status">Research preview · Some intervals miss their register. Listen for the difference between the score and the sound.</p>
+    <span id="comparison"></span></div><button id="jump">Next pitch flag →</button></div>
+  <details id="native" hidden>
+    <summary><span class="kicker">First E &nbsp; / &nbsp; 288 kHz</span> When do the blades touch?</summary>
+    <div class="line" id="nativeHeading">
+      <span>Follow the opening E for 20 ms, one solver step at a time.</span>
+      <select id="nativeTake" aria-label="Reed in contact study"><option>Wet cane</option><option>Cane · dry air</option><option>14K · original</option><option>14K · foil</option></select>
+    </div>
+    <div id="nativeBody" hidden>
+      <div id="nativeGrid">
+        <div>
+          <canvas id="section" aria-label="Contact and air channel across the tip, with height enlarged"></canvas>
+          <div class="line"><strong id="openness"></strong><span id="volume"></span></div>
+          <p id="finding"></p>
+        </div>
+        <canvas id="race" aria-label="Centre gap, contact force and flow through the slit. Tap a curve to select a step."></canvas>
+      </div>
+      <div id="jumps">
+        <button id="firstTouch">First touch</button><button id="crest">Peak force</button>
+        <button id="pinch">Narrowest gap</button><button id="lift">Release</button>
+        <button id="enlarge" aria-pressed="false">Zoom to contact</button>
+        <button id="subplay">Play at 1/2400</button>
+      </div>
+      <div class="line" id="stepper">
+        <button id="less" aria-label="Previous solver step">−1</button>
+        <input id="substep" aria-label="Solver step from 0.600 seconds" type="range" min="0" max="5759" value="0">
+        <button id="more" aria-label="Next solver step">+1</button>
+        <span id="instant"></span>
+      </div>
+    </div>
+    <p id="nativeStatus" role="status"></p>
+  </details>
+  <section id="listening">
+    <div class="kicker">Guided listening &nbsp; / &nbsp; 06 passages</div>
+    <h2>Follow a phrase through the oboe</h2>
+    <p>Play a passage here, then hear Jihyun Park play it. Each performance has its own pulse. Choose Inspect to pause on a detail inside that phrase. Use the slider or the arrow keys to move one frame at a time.</p>
+    <div id="lineGuide" hidden>
+      <h3>Can you steady the first A?</h3>
+      <p>Compare Warm breath with Cantabile at the start of the Sarabande. The A starts at 309.27 s. When the sound dips, does the breath dip too? Compare the top trace with power entering the bore in the middle and sound at your seat below. Both players start the A on wet cane with the same keys open. In Cantabile the lips yield as breath pressure rises.</p>
+      <div class="swap" role="group" aria-label="Replay the Sarabande opening">
+        <button data-phrase="0">▶ Warm breath</button>
+        <button data-phrase="4">▶ Cantabile</button>
+        <button data-phrase="5" hidden>▶ Soaked reed</button>
+      </div>
+      <div id="soakedGuide" hidden>
+        <p>Try Soaked reed on the same A. In Keys, watch hole 17 open as the A rises to B. In Cutaway, follow the channel to a narrowing 28 mm from the tip. A cast gives its shape, including the 2.5 mm² inlet where the jet expands just past the slit. The model accounts for friction along the flattened walls and uses soaked cane strips to estimate blade stiffness and mass.</p>
+        <div id="highAGuide" hidden>
+          <h3>How does the high A start?</h3>
+          <p>At the end of the Allemande, the tongue releases the reed while two tiny vents are still open. Step through the closing of hole 2. Hole 3 stays open as the high A gathers strength.</p>
+          <button id="lastLeap">▶ Hear the climb</button>
+          <button id="followVent">Follow hole 2</button>
+        </div>
+        <div id="sharpGuide" hidden>
+          <h3>How short is a tongue stroke?</h3>
+          <p>Listen for the drop from E to G♯ in the Sarabande. Freeze while the score still shows E. The pink step lasts <span id="sharpMs"></span> ms. It shows when the player asks the tongue to move. A film takes a picture every 42 ms, so a stroke this short can fall between two of them. Press play to hear the G♯ swell into A.</p>
+          <button id="answerSharp">▶ Hear the descent</button>
+          <button id="sharpTouch">Freeze on the stroke</button>
+        </div>
+        <div id="trillGuide" hidden>
+          <h3>Can one key play a trill?</h3>
+          <p>In bar 36 of the Sarabande the score marks an upper mordent on E. Listen as the player stretches it into a trill. Freeze the first three strokes and compare the pitch as one pad lifts and closes. The other 22 pads stay put.</p>
+          <button id="hearTrill">▶ Hear the turn</button>
+          <button id="followTrill">Follow hole 16</button>
+        </div>
+        <h3>One note, one breath</h3>
+        <p>Stay with the last A of the Sarabande. Breath and jaw waver together about five times a second while the fingers stay put. Compare the breath trace above with the power entering the bore and the sound at the microphone below. Switch to Cantabile, where the lip rolls forward on each pulse.</p>
+        <button id="heldA">▶ Hear the sustained A</button>
+        <div id="breathGuide" hidden>
+          <h3>Who holds the weight?</h3>
+          <p>In Body, choose Hands and Right thumb. As the fingers press their keys, the pad of the thumb flattens against the rest. The estimate combines those key forces with the weight of a 690 g oboe held at 45° without a strap.</p>
+          <h3>How do you connect two notes?</h3>
+          <p>Listen to the two leaps from E to A in the opening bar. Pause on either change to see 200 milliseconds of the player’s movements. Follow the pink tongue trace. It touches the reed before the first A and stays away from the second, where the breath gives a little as the fingers move, then leans into the A while the lips firm up.</p>
+          <button id="opening">▶ Hear both leaps</button>
+          <button id="firstSlur">Inspect first leap</button>
+          <button id="secondSlur">Inspect second leap</button>
+          <h3>Where can you take a breath?</h3>
+          <p>In bar 53 of the Corrente, listen to the high notes fall back to D. Cantabile pauses for a breath before bar 54. On Soaked reed the player carries the air right through. Watch the breath trace as the last D gives way to B.</p>
+          <button id="breathe">▶ With a breath</button>
+          <button id="carry">▶ Play through</button>
+          <div id="phrasing" hidden>
+            <h3>Which side of the note?</h3>
+            <p>Listen across the bar line in the Allemande. The low E completes the phrase. The player lets it ring, takes a breath, then picks up on B. In the Sarabande, listen for the long trill in bar 34. The staff shows one written G♯ while the fingers alternate between A and G♯ under a single breath.</p>
+            <button id="cadence">▶ Low E and pickup</button>
+            <button id="turn">▶ Hear the trill</button>
+            <div id="registers" hidden>
+              <h3>Two G♯s, one vent</h3>
+              <p>In bar 15 of the Corrente, listen for the high G♯ after two Cs. A low G♯ answers just after the low D. Freeze each note and compare hole <span id="sharpVent"></span>. The other 22 pads have the same positions. The player also changes wind and lip support. How far apart are the two pitches at the microphone?</p>
+              <button id="octaves">▶ Hear both G♯s</button>
+              <button id="upperSharp">Freeze high G♯</button>
+              <button id="lowerSharp">Freeze low G♯</button>
+              <div id="twoFalls" hidden>
+                <h3>Where does the player breathe?</h3>
+                <p>Follow A–G–F down twice in the Corrente. In bar 34 the fingers change while the pink tongue trace stays flat, and the player leaves <span id="breathGap"></span> between F and low E. The second descent crosses into bar 41<span id="secondFall"></span> and leaps straight from F to high E.</p>
+                <button id="fallRest">▶ Bar 34 · F and a breath</button>
+                <button id="fallLeap">▶ Bar 40 · F into the leap</button>
+                <p>Why is it still quiet when the breath pressure rises? Compare the centre gap and jet flow on either side of the tongue release. Switch to Reed to see where the blades touch.</p>
+                <button id="windReturn">Freeze before low E</button>
+                <button id="windRelease">Freeze as low E speaks</button>
+              </div>
+              <h3 id="bassGuide">Follow the bass</h3>
+              <p>Listen for low D in bar 48 of the Bourrée and its C answer two bars later. Freeze each note and watch hole 19 close. Follow the keys down to the bell. Holes 21 and 23 stay open as 22 closes.</p>
+              <button id="bassLine">▶ D and its low C answer</button>
+              <button id="bassD">Freeze low D</button>
+              <button id="bassC">Freeze low C</button>
+              <p>On Soaked reed, the staff follows the oboe down an octave from the flute edition on this C and on E and D in Corrente bars 14 and 15.</p>
+              <h3>How does an echo stay clear?</h3>
+              <p>Count two bars of broken chords in the Bourrée. The same notes come back more quietly in bars 9 and 10. Watch the breath pressure fall and the tongue touch the reed between notes. In bar 10 this player takes the high G before F, as in bar 8. The flute edition reverses them.</p>
+              <button id="brokenChords">▶ Hear the two-bar echo</button>
+            </div>
+          </div>
+          <h3>One oboe, two voices</h3>
+          <p>In the Sarabande, listen for a low D followed by five high notes. The bass steps down to C and the same five notes return more quietly. Watch the breath and the unloaded gap fall together on the high answer. In Tone, compare the power entering the bore with the pressure at your seat.</p>
+          <button id="reply">▶ Hear both voices</button>
+        </div>
+        <h3>How does the player make an echo?</h3>
+        <p>Listen for the high run in the Bourrée and its quieter answer. Watch the top two traces in Player. As the wind eases, the jaw narrows the gap between the blades. Follow the pink tongue trace across G and F♯. Where does it first touch the reed on the way down? Compare both runs at the same microphone.</p>
+        <button id="echo">▶ Hear the Bourrée echo</button>
+      </div>
+    </div>
+    <div id="passages"></div>
+  </section>
+  <section id="method">
+    <div class="kicker">Inside the model</div>
+    <h2>From breath to the back of the room</h2>
+    <details id="goldMethod" hidden><summary>Can a metal reed sing?</summary>
+      <p>Choose Tone and inspect the first E. Compare the same instant on cane, solid gold and foil. The top trace follows the player's breath. The middle shows how much power the reed passes into the air column. The bottom measures pressure at your seat. Notice how a breath can carry on even as the sound collapses. Each trace uses its own scale. Compare the numbers at the white line.</p>
+      <p>The original cut in 14K gold barely speaks. Take a look at the slit. Air still flows, but the pressure cannot bend the curved blade very far. A steady jet makes a poor source of musical sound. Compare the three gap traces above the player at the first E. The air supply and fingers are identical in all three.</p>
+      <p>Try the foil cut. We thin the gold until it weighs as much as the wet cane, then flatten its arch until the spring stiffness matches too. The material still loses less energy inside each bend and the jet crosses a shorter channel. Listen for changes on the leaps. Nothing adjusts the volume when you switch.</p>
+      <p>All solid parts are shown in 14K. How much would you have to hold? The mass below the traces is for the hollow body before drilling holes or adding keys. The calculations use PX 0314 density and estimated elastic and loss properties. They cannot establish that the foil would survive playing.</p>
+      <p id="wallLaw" hidden>Choose Cutaway and move the pressure tap along the bore. Each card gives the inner wall’s displacement in picometres at the start of the 20 ms window. Positive means the bore expanded. Each ring pushes back on the air as it moves. The static gold reading below uses the current pressure and ignores inertia. In a separate opening trial, swapping just the barrel under the cane reed made little audible difference. The blade made the striking change. This model leaves out lengthwise bending, radiation from the outside of the wall, flexing keys and imperfect pad seals.</p>
+      <p id="rigidBore">Choose Cutaway and move the pressure tap to see how far the gold wall would move under that pressure in a static ring calculation. Only the two blades flex in this comparison. Keys follow imposed motions, pad seals are ideal and the gas sees a rigid bore.</p>
+    </details>
+    <details open><summary>What makes the reed sing?</summary>
+      <p>Air accelerates through the slit between two pieces of cane. A greater pressure drop draws the blades together, pinching off the jet. The spring of the cane opens the slit again. Downstream, some of the pressure wave travels back up the cone. Its arrival changes the pressure drop driving the blades. That feedback can sustain a tone.</p>
+      <p>Choose Reed and Inspect. Press Tip to look into the slit and Next contact to catch the first 12 kHz snapshot of a touch. A rose line marks the part of the width in contact. The slit is slightly uneven, so one side can still pass air when the centre reaches zero. A negative centre gap represents elastic compression. A capture can contain no contact at all.</p>
+      <p>Forces uses positive for opening. A force does work when the blades move with it. Power uses the products at all 288 integration steps in each millisecond. The jet also loses energy and the blades store and release it. The three traces are selected transfers, so their sum need not vanish.</p>
+    </details>
+    <details><summary>How does the player shape the phrase?</summary>
+      <p>Try Player at the last bar of the Allemande. The four curves are instructions to an oboist model. The line follows the score clock. Breath pressure and the unloaded opening follow the commands at limited rates. The white dots show the last measured breath, opening and lip support at the probe time shown below. Pause between captures and the dots sit just left of the line. The tongue presses on the blades before an attack. Zoom to 200 ms to see why a slur needs no fresh tongue stroke.</p>
+      <p>Support 0 and 1 are the softer and firmer loads on the reed card. Above 1, each additional unit advances an estimated clamp by a millimetre along the cane. This shortens the vibrating blade. Its mass and area fall and its stiffness rises. Watch the support trace on the high A at the end of the Allemande. The clamp moves as the player rolls the lips.</p>
+      <p>Choose Cycle and Inspect. The top curve follows opening against the force of the air. On a gold segment, force and motion have the same sign and the air drives the blade. On a teal segment, the blade gives energy back. The second curve shows how the jet can slow even as pressure rises, because the aperture is closing.</p>
+    </details>
+    <details><summary>Why can one fingering give two notes?</summary>
+      <p>Each fingering favours several standing waves. A tiny vent at hole 3 lets pressure escape near a high-pressure part of one mode. A mode with less pressure there is less affected. Try the experiment and freeze just after closure. The two runs have the same input and open holes then, yet the waves already in the tube differ. Even the player’s tongue stays still.</p>
+      <p>Choose Waves. Read down one column to see pressure change at one place, or across a row for the shape of the wave at an instant. Count cycles at the tip. A pressure node looks like a persistent dark stripe. The faint envelope plots the root mean square at each tap on a linear scale.</p>
+      <p>The warm run uses a temperature and gas profile along the bore. Dry air substitutes uniform room air at 20 °C. Changing the speed of sound shifts the resonances. Try both on a leap. The lips, tongue, breath and fingers make exactly the same gestures in each run.</p>
+    </details>
+    <details><summary>Where does the sound come out?</summary>
+      <p>Each of the 23 holes and the bell has its own flow. Select a bar on the instrument to locate a hole. Bar height follows RMS flow within the capture, relative to the strongest outlet. A strong flow need not make the strongest sound at your ear. Waves arrive with different delays and can cancel.</p>
+      <p>Radiation projects the outlets onto the bore axis. It adds outgoing spherical pressure waves with their relative phases from the simulation. Drag the white ring or move it with the arrow keys to sample one harmonic. These calculations omit the walls. Moving the ring leaves playback alone.</p>
+      <p>Inspect shows a moving pressure wave. Some places go dark twice a cycle simply because the pressure passes through zero. Choose Peak map to see which places stay quiet. Cancellation is the fraction lost when the waves add with their actual phases, compared with the sum of their individual peak pressures. Isolate one outlet for comparison. The map masks the first 45 mm around each active source.</p>
+      <p>In Spectrum, read frequency across the top plot and up the lower one. On the lower plot the gold line follows playback. The white tick marks the short capture above. Select a time below to pause, then a harmonic above to see how the outlets combine at that frequency. The colours run from deep blue at −72 dB to pale gold at +6 dB relative to 1 Pa peak.</p>
+      <p>Two microphones 17 cm apart stand 1.7 m from the bell in a hall with the published plan, height and decay time of London’s Wigmore Hall (12.3 × 22.9 m, about 1.5 s). Its walls are plain planes here, without the vault or the balcony. The scope and pitch estimate use the left microphone. Both microphones receive all 24 outlets, with their own distances and delays. There is no stereo widening or panning.</p>
+      <p>The mono spot sits 20 cm above the instrument in a timber room (8.6 × 12.7 × 5.7 m). Direct uses the same position with reflections omitted. Compare the more distant seat 1.5 m beyond the bell, then that seat in a small club (9 × 6.5 × 3.2 m). Reflections reach the microphone only.</p>
+    </details>
+    <details><summary>Which parts are measured, calculated or drawn?</summary>
+      <p>FrankenSim advances one symmetric mode of a double reed coupled to a conical air column at 288 kHz. The 648 mm Conservatoire bore, lip loads, fingerings, articulation, cane contact and jet recovery are estimates. Exterior woodwork, lever linkages, pad travel and blade contours away from the slit illustrate that model. The cutaway spreads a paired port for clarity.</p>
+      <p>The steelwork follows the calculated pad lifts. The bore shows 64 pressure taps. Gold means compression or outward flow and teal means rarefaction or inward flow. The colour and arrow scales compress large magnitudes. Playback samples motion at 60 Hz, too slowly to follow a cycle. Inspect pauses sound and repeats one 20 ms capture at 12,000 samples per second. Four such captures start every second, 100 ms into each quarter second.</p>
+      <p>The staff follows the written score. Breath marks, slurs and timing describe this interpretation. Mic shows the estimated pitch for the current 20 ms of microphone sound. Pitch flags mark microphone estimates more than 150 cents from the written note, a semitone and a half. The flags use a short window 60% through each note. Resonance, echoes, ornaments and weak attacks can all mislead the detector. A dash means the period is unclear. Slower playback also lowers pitch. The readouts always use the original clock.</p>
+      <p>Every sound comes from the model at a fixed scale: 20 Pa full scale at the mono seats, 1.5 Pa in the stereo hall, never adjusted to the music. Park’s recording informed the reading of the score, pulse and breaths. Its audio is absent from this player.</p>
+      <p><a href="https://www.youtube.com/watch?v=yBP2V7-Uuw8">Jihyun Park’s performance ↗</a> · <a href="https://www.mutopiaproject.org/cgibin/piece-info.cgi?id=1528">Jacob Shapiro’s public-domain edition ↗</a> · <a href="https://arxiv.org/abs/physics/0607011">Almeida et al. on double reeds ↗</a></p>
+    </details>
+    <small id="credit"></small>
+  </section>
+</main>
+<script type="module" src="./src/oboe.ts"></script>
+</body>
+</html>

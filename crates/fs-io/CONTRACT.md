@@ -20,6 +20,30 @@ L6. Consumers: the P4 frame flagship (AISC catalogs), fs-fab.
 
 ## Public types and semantics
 
+- **MJCF `<flexcomp>` deformable specification & canonical round-trip**
+  (`mjcf`, `mjcf_writer` modules): parses MuJoCo 3.x/4.x `<flexcomp>`
+  declarations in `<worldbody>` and `<body>` (propagating enclosing `<frame>`
+  poses and `<replicate>` suffixes), including `type`, `count`, `cellcount`,
+  `spacing`, `scale`, `origin`, `mass`, `inertiabox`, `dim`, `radius`, `dof`
+  (`full|radial|trilinear|quadratic|2d`), inline `point`/`element`/`texcoord`,
+  and child `<elasticity>`, `<contact>` (including `passive="true"`), `<edge>`,
+  and repeatable `<pin id|range|grid|gridrange/>` specifications, with
+  fail-closed physical/indexing validation and byte-idempotent canonical XML
+  re-emission via `write_mjcf_str`. `<geom>` and `<contact><pair>` also parse
+  and canonically round-trip nonnegative translated-cone contact `adhesion` `[N]`
+  (including `<default>` inheritance), and `write_mjcf_str` preserves geom
+  `surfacevel`, `fluidshape`, and `fluidcoef`.
+
+- **Self-contained `.mjz` / STORED `.zip` robot bundling** (`asset_cache` module):
+  `pack_stored_zip` writes byte-deterministic, fixed-zero-timestamp STORED ZIP32
+  archives in lexicographic entry order with zip-slip and `ZipReadLimits` enforcement
+  matching `unpack_stored_zip`. `pack_mjz_bundle` packages an MJCF XML entry and binary
+  assets with path sanitization (`assets/<basename>`), BLAKE3 content deduplication,
+  deterministic `_N` collision renaming, and `file="..."` / `file='...'` XML attribute
+  rewriting. `resolve_mjz_entry_xml` implements MuJoCo's 4-candidate entry probe
+  (`model.xml` -> `<stem>.xml` -> single root `.xml` -> single nested `.xml`) and fails
+  closed (`MjzEntryError::Ambiguous` / `NotFound`) on ambiguity.
+
 - **Imports** (`stl`, `obj`, `ply` modules): binary STL (auto-detected
   by exact sizing, so binary files beginning with "solid" still parse)
   + ASCII STL; OBJ subset (`v`/`f`, fan triangulation, negative indices,
@@ -46,7 +70,16 @@ L6. Consumers: the P4 frame flagship (AISC catalogs), fs-fab.
   the fs-rep-mesh repair suite, re-censuses, and either yields
   `Evidence<Soup>` (exact numerics, receipt-chained provenance) plus the
   `trust: promoted` receipt JSON, or a `PromotionRefusal` with blocking
-  defects, ACTIONABLE fixes, and a `trust: refused` receipt.
+  defects, localized `fault_edges` (exact count and 3-D positions whenever
+  topology blocks), ACTIONABLE fixes, and a `trust: refused` receipt.
+  `promote_bodies` (bead `frankensim-a1etx`) extends quarantine promotion to
+  multi-solid and touching-shell STL/OBJ/PLY files: a single closed shell
+  delegates verbatim to `promote` (bit-identical output); separate shells and
+  shells touching along resolvable even-valence edges decompose via
+  `fs_rep_mesh::decompose_closed_shells` into independent watertight,
+  vertex-manifold, outward-oriented `Evidence<Soup>` bodies with zero invented
+  thermal/mechanical joints; unresolvable non-manifold or crossing edges refuse
+  with exact `fault_edges` counts and 3-D endpoint positions.
   `census_with_policy`/`promote_with_policy` are the tolerance-aware path:
   callers declare a positive model tolerance, cancellation stride, and either
   an exhaustive raw triangle-pair budget or an evenly spaced deterministic
@@ -918,3 +951,61 @@ No-claim boundaries:
   `fs_mesh::solid_parts::imported_solid` to an audited volume mesh, within
   1e-12 of the tessellation volume. A leak and a non-manifold fin refuse at
   import and as a PLC.
+
+### Phase E7 CAD/STEP Interchange Release Gate (`e7.cad_step`, `frankensim-ext-cad-step-interchange-8uxb`)
+
+`crates/fs-io/tests/cad_step_interchange_e7.rs` and
+`tests/e2e/new_domains/contributions/8uxb/e7.toml` register the `e7.cad_step`
+release gate over `parse_step`, `decode_faceted_brep_with_limits`,
+`import_step_tessellation`, and `export_decoded_faceted_brep`:
+- quarantined AP203 `FACETED_BREP` decode -> `TiledSdf` conversion with honest
+  `NumericalKind::Estimate` authority, outward-rounded combined error bound,
+  explicit `sign_confidence: "uncertified"`, interior/exterior SDF separation,
+  and provenance sensitivity;
+- deterministic pure-Rust STEP re-export and re-import verifying bit-for-bit
+  identical IEEE-754 vertex coordinates, identical triangles, and `0.0`
+  round-trip SDF discrepancy;
+- bitwise BLAKE3 replay and 6/6 hostile typed refusals (localized leaky-solid
+  `BoundaryEdge` without concealed hole-fill, non-manifold edge, `Fast` mode,
+  export vertex cap, non-ASCII metadata, and cooperative cancellation).
+Smooth NURBS re-fit export and Betti-number topology-optimization fixtures
+remain explicitly outside this `FACETED_BREP` round-trip gate.
+
+### Native Pure-Rust STEP AP203/AP214/AP242 `ADVANCED_BREP` Interchange & Supplier Export (`step_brep`, `frankensim-ext-cad-step-interchange-8uxb`)
+
+`crates/fs-io/src/step_brep.rs` and `crates/fs-io/tests/step_brep.rs` provide the
+pure-Rust (`#![forbid(unsafe_code)]`, zero OpenCASCADE/FFI) CAD B-rep import,
+NURBS/topology-preserving SDF re-fit export, and supplier manufacturability lane:
+
+- **Native STEP `ADVANCED_BREP` decode & crack-free tessellation (`decode_step_brep`,
+  `tessellate_step_brep`, `import_step_brep_to_sdf`):** decodes `MANIFOLD_SOLID_BREP` ->
+  `CLOSED_SHELL` -> `ADVANCED_FACE` (`PLANE`, `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`,
+  `SPHERICAL_SURFACE`, `TOROIDAL_SURFACE`, `B_SPLINE_SURFACE_WITH_KNOTS`, complex
+  `RATIONAL_B_SPLINE_SURFACE`) and `EDGE_CURVE` (`LINE`, `CIRCLE`, `ELLIPSE`,
+  `B_SPLINE_CURVE_WITH_KNOTS`, complex `RATIONAL_B_SPLINE_CURVE`, unwrapping
+  `SURFACE_CURVE`/`SEAM_CURVE`) with automatic `LENGTH_UNIT` (`SI_UNIT` mm/cm/m/um and
+  `CONVERSION_BASED_UNIT` inch/foot) scaling to SI metres. Shared edge discretization
+  ensures zero seam cracks across adjacent faces, routes directly through
+  `import_step_tessellation` (preserving quarantine, localized leak refusal, and
+  `NumericalKind::Estimate` honesty), and validates against the stock OpenCASCADE 7.8
+  `holed_block.step` fixture (matching `2077.8053 mm^3` and Betti numbers `[1, 2, 1]`).
+- **Pure-Rust STEP AP203/AP214/AP242 B-rep export & SDF refit (`export_step_brep`,
+  `refit_sdf_to_step_brep`):** emits full ISO 10303-21 product/unit/context/B-rep
+  structures (analytic and rational/polynomial NURBS), fits G⁰-watertight 6-patch
+  bicubic `B_SPLINE_SURFACE_WITH_KNOTS` shells for smooth star-shaped genus-0 SDFs
+  or topology-preserving `ADVANCED_BREP` shells via QEF dual contouring + Newton
+  zero-set projection for arbitrary-genus topology-optimized parts (preserving exact
+  Betti numbers `[b0, b1, b2]`), measures surface-to-SDF deviation (`NumericalKind::Estimate`),
+  registers Rep Router `ConverterSpec` edges (`step_brep_import_converter_spec`,
+  `step_nurbs_refit_export_converter_spec`), and verifies built-in export -> re-import
+  round-trip agreement.
+- **Supplier manufacturing predicate receipts (`evaluate_manufacturing_predicates`):**
+  computes BVH-accelerated watertight-ray minimum wall thickness, two-part mold draft
+  angle & undercut shadowing, gravity drainability / trapped-pocket detection, and
+  bounding-envelope clearance.
+- **Honesty / no-claim boundary:** tessellation deviation bounds, NURBS refit
+  Hausdorff residuals, and manufacturing predicates carry `Estimate` authority;
+  certified analytic B-rep error enclosures and full EXPRESS AP global-rule proof
+  remain explicitly uncertified.
+
+

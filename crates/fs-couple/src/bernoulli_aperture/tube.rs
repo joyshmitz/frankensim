@@ -200,12 +200,12 @@ impl ApertureTube {
     pub fn step_with_force(&mut self, drive: TubeDrive, force_n: f64)
         -> Result<TubeFrame, AcousticRealizeError>
     {
-        let trial = self.aperture.preview_step_with_force(ApertureDrive {
+        let trial = self.aperture.preview_wall(ApertureDrive {
             upstream_pressure_pa: drive.upstream_pressure_pa,
             incoming_pressure_pa: self.line.incoming_pressure_pa(),
             body_flow_m3_s: drive.body_flow_m3_s,
-        }, force_n)?;
-        let aperture = trial.frame;
+        }, &[force_n], [0.0; 2])?;
+        let aperture = DynamicAperture::wall_frame(&trial);
         let waveguide = self.line.preview_step(aperture.outgoing_pressure_pa)
             .map_err(|e| AcousticRealizeError::Nonlinear(e.to_string()))?;
         let dt = self.aperture.spec().time_step_s;
@@ -228,7 +228,7 @@ impl ApertureTube {
         // infallible commit. On any error neither participant has changed.
         self.line.step(aperture.outgoing_pressure_pa)
             .map_err(|e| AcousticRealizeError::Nonlinear(e.to_string()))?;
-        self.aperture.accept_frame(trial);
+        self.aperture.accept_wall(trial);
         Ok(frame)
     }
 

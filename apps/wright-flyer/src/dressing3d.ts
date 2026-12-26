@@ -7,7 +7,7 @@
 import * as THREE from "three";
 import {
   campLayout,
-  DEFAULT_HEADWIND_MPS,
+  type SceneWind,
   emberAt,
   exhaustPuff,
   type FlybyPath,
@@ -28,8 +28,8 @@ import {
   smokePuff,
   streamerPoint,
 } from "./dressing.ts";
-import { strideFreqHz } from "./figure.ts";
-import { createBrotherFigure } from "./figure3d.ts";
+import { DANIELS, DANIELS_HANDS, DOUGH, ETHERIDGE, GroundMan, ORVILLE, Stander } from "./people.ts";
+import { PARKED_ORIGIN_HEIGHT_M, TRUCK_SKID_HEIGHT_M } from "./flightView.ts";
 import {
   groundHazeColor,
   horizonColor,
@@ -48,6 +48,10 @@ import {
 export const SUN_DIRECTION: readonly [number, number, number] = [0.438, 0.468, 0.767];
 /** Warm low-winter-sun tint for lights and glints. */
 export const SUN_COLOR = 0xffe3bd;
+/** The lower wing's rear spar above the airframe model's origin [m]: 1.33 m above the sand with the machine standing on its skids, whose feet are 1.2 m under the origin. */
+const SPAR_ABOVE_ORIGIN_M = 0.13;
+/** As high as Orville's left hand reaches a spar as he runs beside the machine [m]. */
+const ORVILLE_REACH_M = 2.0;
 
 /* ---------- procedural textures (canvas, deterministic) ---------- */
 
@@ -108,7 +112,7 @@ function sandRecipe(): { strokes: SandStroke[]; specks: SandSpeck[] } {
   return { strokes, specks };
 }
 
-const SAND_SRGB = new THREE.Color("#c2b088");
+const SAND_SRGB = new THREE.Color("#c7b9a0");
 
 /** Full PBR sand set (T1.2): albedo with wind-ripple banding, a normal
  * map derived from the SAME ripple height field, and a roughness map
@@ -164,7 +168,8 @@ function sandMaps(): {
   const rImg = rctx.createImageData(size, size);
   const at = (x: number, y: number): number =>
     data[(((y + size) % size) * size + ((x + size) % size)) * 4]! / 255;
-  const strength = 2.2;
+  // Ripples are shallow: a stronger relief reads as ploughed furrows from a camera two metres up.
+  const strength = 0.8;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const dxl = at(x - 1, y);
@@ -201,8 +206,31 @@ function sandMaps(): {
   if (actx !== null) {
     actx.fillStyle = SAND_SRGB.getStyle();
     actx.fillRect(0, 0, size, size);
+    // Grain-to-grain mottling, a few decimetres to a couple of metres across, each blotch drawn again where it
+    // wraps so the tile stays seamless: a flat wash reads as painted board wherever the camera comes close.
+    const rand = lcg(1904);
+    for (let i = 0; i < 70; i += 1) {
+      const x = rand() * size;
+      const y = rand() * size;
+      const r = 24 + rand() * 70;
+      const light = rand() < 0.5;
+      for (const dx of [-size, 0, size]) {
+        for (const dy of [-size, 0, size]) {
+          const cx = x + dx;
+          const cy = y + dy;
+          if (cx + r < 0 || cx - r > size || cy + r < 0 || cy - r > size) {
+            continue;
+          }
+          const blotch = actx.createRadialGradient(cx, cy, 0, cx, cy, r);
+          blotch.addColorStop(0, light ? "rgba(238,224,192,0.16)" : "rgba(150,128,94,0.14)");
+          blotch.addColorStop(1, "rgba(0,0,0,0)");
+          actx.fillStyle = blotch;
+          actx.fillRect(cx - r, cy - r, 2 * r, 2 * r);
+        }
+      }
+    }
     for (const st of strokes) {
-      actx.strokeStyle = st.bright ? "rgba(232,218,184,0.20)" : "rgba(150,130,96,0.18)";
+      actx.strokeStyle = st.bright ? "rgba(238,228,206,0.07)" : "rgba(150,134,108,0.065)";
       actx.lineWidth = st.width;
       actx.beginPath();
       actx.moveTo(0, st.y * size);
@@ -217,7 +245,7 @@ function sandMaps(): {
       actx.stroke();
     }
     for (const sp of specks) {
-      actx.fillStyle = `rgba(${sp.tone},${sp.tone - 16},${sp.tone - 46},0.28)`;
+      actx.fillStyle = `rgba(${sp.tone},${sp.tone - 14},${sp.tone - 34},0.28)`;
       actx.fillRect(sp.x * size, sp.y * size, 1.4, 1.4);
     }
   }
@@ -563,7 +591,7 @@ export function buildOuterGround(
       roughnessMap: sandMapsKdh.roughnessMap,
       color: 0xcabb95,
       roughness: 1,
-      normalScale: new THREE.Vector2(0.55, 0.55),
+      normalScale: new THREE.Vector2(0.25, 0.25),
     }),
   );
   skirt.rotation.x = -Math.PI / 2;
@@ -655,7 +683,7 @@ export function sandTileMaterial(): THREE.MeshStandardMaterial {
     roughnessMap: maps.roughnessMap,
     vertexColors: true,
     roughness: 1,
-    normalScale: new THREE.Vector2(0.8, 0.8),
+    normalScale: new THREE.Vector2(0.3, 0.3),
   });
 }
 /* --------------------------- the rail ---------------------------- */
@@ -942,79 +970,9 @@ function buildWindPost(): THREE.Group {
 
 /* -------------------------- the people --------------------------- */
 
-export interface Figure {
-  group: THREE.Group;
-  leftLeg: THREE.Mesh;
-  rightLeg: THREE.Mesh;
-  leftArm: THREE.Group;
-  rightArm: THREE.Group;
-  glasses: THREE.Mesh;
-}
-
-/** A standing 1900s figure (dark suit, flat cap) with poseable limbs
- * — Orville on the ground. ~1.78 m tall. */
-export function buildFigure(): Figure {
-  const group = new THREE.Group();
-  const torso = box(0.34, 0.62, 0.22, SUIT, 0, 1.18, 0);
-  group.add(torso);
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.115, 12, 10), SKIN);
-  head.position.set(0, 1.66, 0);
-  group.add(head);
-  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.135, 0.055, 12), SUIT);
-  cap.position.set(0, 1.755, 0);
-  group.add(cap);
-  const brim = box(0.12, 0.015, 0.1, SUIT, 0, 1.73, 0.13);
-  group.add(brim);
-  const mkLeg = (side: number): THREE.Mesh => {
-    const leg = box(0.11, 0.85, 0.13, SUIT, side * 0.09, 0.445, 0);
-    leg.geometry.translate(0, -0.36, 0);
-    leg.position.y = 0.85;
-    return leg;
-  };
-  const leftLeg = mkLeg(-1);
-  const rightLeg = mkLeg(1);
-  group.add(leftLeg, rightLeg);
-  const mkArm = (side: number): THREE.Group => {
-    const arm = new THREE.Group();
-    arm.position.set(side * 0.22, 1.44, 0);
-    const upper = box(0.09, 0.52, 0.1, SUIT, 0, -0.24, 0);
-    arm.add(upper);
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), SKIN);
-    hand.position.set(0, -0.52, 0);
-    arm.add(hand);
-    return arm;
-  };
-  const leftArm = mkArm(-1);
-  const rightArm = mkArm(1);
-  group.add(leftArm, rightArm);
-  // Field glasses: hidden until the pose raises them.
-  const glasses = box(0.14, 0.05, 0.07, IRON, 0, 1.62, 0.16);
-  glasses.visible = false;
-  group.add(glasses);
-  return { group, leftLeg, rightLeg, leftArm, rightArm, glasses };
-}
-
-/** Wilbur prone on the lower wing (the pilot the player embodies —
- * visible in chase/wingtip/Daniels views). Lies along +x, head fore. */
-export function buildProneWilbur(): THREE.Group {
-  const group = new THREE.Group();
-  const torso = box(0.62, 0.16, 0.3, SUIT, 0, 0.08, 0);
-  group.add(torso);
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 10), SKIN);
-  head.position.set(0.4, 0.12, 0);
-  group.add(head);
-  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.115, 0.045, 12), SUIT);
-  cap.position.set(0.4, 0.2, 0);
-  group.add(cap);
-  for (const side of [-1, 1]) {
-    const leg = box(0.5, 0.11, 0.12, SUIT, -0.55, 0.06, side * 0.08);
-    group.add(leg);
-    const arm = box(0.34, 0.09, 0.09, SUIT, 0.28, 0.06, side * 0.2);
-    arm.rotation.y = side * 0.25;
-    group.add(arm);
-  }
-  return group;
-}
+/* The people are the kitchen lab's people system, dressed for 1903 and posed in people.ts: Orville at the right
+ * wingtip and Daniels behind his camera (assembled below), two more of the camp watching, and the pilot, whom
+ * flyerScene.ts lays on the lower wing. */
 
 /* ----------------------------- gulls ----------------------------- */
 
@@ -1105,9 +1063,14 @@ function buildGullMesh(): GullMesh {
 
 /** The 1903 takeoff dolly (T2.1): two wheeled axles with a plank
  * platform the skids rested on. The machine rides it on the rail and
- * it STAYS BEHIND at liftoff (the scene latches the drop). */
+ * it STAYS BEHIND at liftoff (the scene latches the drop). Its planks
+ * reach the skids where the engine's card carries them
+ * (`TRUCK_SKID_HEIGHT_M`): drawn lower, it left the machine hanging in
+ * the air above it. */
 export function buildTakeoffDolly(): THREE.Group {
   const group = new THREE.Group();
+  const plankT = 0.04;
+  const plankUnderside = TRUCK_SKID_HEIGHT_M - plankT;
   for (const ax of [-0.95, 0.95]) {
     const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 1.86, 8), IRON);
     axle.rotation.x = Math.PI / 2;
@@ -1131,15 +1094,16 @@ export function buildTakeoffDolly(): THREE.Group {
         group.add(spoke);
       }
     }
-    // Strut rising to the skid plate.
-    const strut = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.34, 1.8), WOOD);
-    strut.position.set(ax, 0.56, 0);
+    // Strut rising from the axle to the skid plate.
+    const strutBottom = 0.36;
+    const strut = new THREE.Mesh(new THREE.BoxGeometry(0.07, plankUnderside - strutBottom, 1.8), WOOD);
+    strut.position.set(ax, (plankUnderside + strutBottom) / 2, 0);
     group.add(strut);
   }
   // Cross planks the skid runners rest on.
   for (const px of [-0.95, 0, 0.95]) {
     const plank = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.04, 1.9), WOOD);
-    plank.position.set(px, 0.75, 0);
+    plank.position.set(px, TRUCK_SKID_HEIGHT_M - plankT / 2, 0);
     group.add(plank);
   }
   group.traverse((o) => {
@@ -1157,8 +1121,9 @@ function buildGull(path: GullPath): GullRig {
 
 /* --------------------- atmosphere & life systems -------------------- */
 
-/** Shared sway clock for vegetation (advanced by animateDressing). */
-export const SWAY_TIME: { value: number } = { value: 0 };
+/** Shared sway of the vegetation (advanced by `animate`): its phase [rad] and its reach per metre of height. */
+const SWAY_PHASE: { value: number } = { value: 0 };
+const SWAY_REACH: { value: number } = { value: 0 };
 
 function softDotTexture(inner: string, outer: string): THREE.CanvasTexture {
   return canvasTexture(64, (ctx, s) => {
@@ -1218,7 +1183,7 @@ function makeSpritePool(n: number, tex: THREE.CanvasTexture, baseScale: number):
 
 /** Deterministic scrub field meshes (T1.3): instanced tufts/bushes/
  * pines seated on the sampled terrain, tufts and bushes swaying with
- * SWAY_TIME (presentation-only vertex bend). */
+ * the wind (presentation-only vertex bend). */
 function buildVegetation(
   scrub: readonly {
     x: number;
@@ -1244,9 +1209,10 @@ function buildVegetation(
   const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4c3a24, roughness: 1 });
   const addSway = (mat: THREE.MeshStandardMaterial): void => {
     mat.onBeforeCompile = (shader) => {
-      shader.uniforms["uSway"] = SWAY_TIME;
+      shader.uniforms["uSway"] = SWAY_PHASE;
+      shader.uniforms["uReach"] = SWAY_REACH;
       shader.vertexShader =
-        "uniform float uSway;\n" +
+        "uniform float uSway;\nuniform float uReach;\n" +
         shader.vertexShader.replace(
           "#include <begin_vertex>",
           [
@@ -1254,7 +1220,7 @@ function buildVegetation(
             "#ifdef USE_INSTANCING",
             // Bend proportional to local height; phase varies per instance.
             "float ph = instanceMatrix[3][0] * 0.53 + instanceMatrix[3][2] * 0.41;",
-            "transformed.x += sin(uSway * 1.8 + ph) * 0.06 * max(transformed.y, 0.0);",
+            "transformed.x += sin(uSway + ph) * uReach * max(transformed.y, 0.0);",
             "#endif",
           ].join("\n"),
         );
@@ -1422,51 +1388,16 @@ function buildRibbon(
   };
 }
 
-/** John T. Daniels and his Korona view camera at the tripod (T2.3):
- * static period figure in shirtsleeves + suspenders and a boater hat,
- * hand on the shutter. Returns the flash sprite + light the animate
- * loop pulses when the machine passes. */
-function buildDaniels(): { group: THREE.Group; flash: THREE.Sprite; lamp: THREE.PointLight } {
+/** John T. Daniels at the tripod with his Korona view camera (T2.3): in his shirtsleeves and a boater, both hands
+ * on the camera. Returns the flash sprite + light the animate loop pulses when the machine passes, and the man. */
+function buildDaniels(): { group: THREE.Group; flash: THREE.Sprite; lamp: THREE.PointLight; man: Stander } {
   const group = new THREE.Group();
-  const SHIRT = new THREE.MeshStandardMaterial({ color: 0xd8d2c0, roughness: 0.92 });
   const SUSPENDER = new THREE.MeshStandardMaterial({ color: 0x3a3226, roughness: 0.95 });
-  const TROUSERS = new THREE.MeshStandardMaterial({ color: 0x59534a, roughness: 0.95 });
-  const HAT = new THREE.MeshStandardMaterial({ color: 0xcfc4a2, roughness: 0.9 });
-  // Legs + torso.
-  for (const dz of [-0.11, 0.11]) {
-    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.065, 0.86, 8), TROUSERS);
-    leg.position.set(0, 0.43, dz);
-    group.add(leg);
-  }
-  const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.17, 0.42, 4, 10), SHIRT);
-  torso.position.y = 1.18;
-  torso.scale.set(1.15, 1, 0.8);
-  group.add(torso);
-  for (const dz of [-0.09, 0.09]) {
-    const strap = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.46, 0.02), SUSPENDER);
-    strap.position.set(0, 1.26, dz * 1.6);
-    strap.rotation.x = 0.08;
-    group.add(strap);
-  }
-  // Head + boater hat.
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.115, 12, 10), SKIN);
-  head.position.y = 1.63;
-  group.add(head);
-  const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.125, 0.09, 12), HAT);
-  crown.position.y = 1.76;
-  group.add(crown);
-  const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.19, 0.014, 14), HAT);
-  brim.position.y = 1.72;
-  group.add(brim);
-  // Arms: right hand low on the shutter, left cradling the lens bed.
-  const armR = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.042, 0.5, 8), SHIRT);
-  armR.position.set(-0.02, 1.28, 0.3);
-  armR.rotation.set(-1.15, 0, 0.15);
-  group.add(armR);
-  const armL = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.042, 0.48, 8), SHIRT);
-  armL.position.set(0.05, 1.24, -0.28);
-  armL.rotation.set(1.05, 0, -0.12);
-  group.add(armL);
+  // Behind the camera's back: the Korona looks down -x, and he stands over it facing the same way.
+  const man = new Stander(DANIELS, 5, DANIELS_HANDS, [0.2, 1.45, 0]);
+  man.holder.position.set(0.42, 0, 0);
+  man.holder.rotation.y = -Math.PI / 2;
+  group.add(man.holder);
   // Korona view camera on a wooden tripod, aimed WEST (-x) at the rail.
   const CAM = new THREE.MeshStandardMaterial({ color: 0x33241a, roughness: 0.7 });
   for (const a of [0.4, 2.5, 4.6]) {
@@ -1500,26 +1431,37 @@ function buildDaniels(): { group: THREE.Group; flash: THREE.Sprite; lamp: THREE.
   const lamp = new THREE.PointLight(0xfff2cc, 0, 30, 2);
   lamp.position.set(-0.4, 1.6, 0);
   group.add(lamp);
-  return { group, flash, lamp };
+  return { group, flash, lamp, man };
 }
 
 /* ------------------------ assembled diorama ---------------------- */
 
 export interface Dressing {
   group: THREE.Group;
-  /** Advance every animated element to scene time t. `machine` is
-   * supplied while a real/simulated aircraft state exists (attract
-   * mode omits it → no plumes); rpm01/gust01 are clamped [0,1]. */
+  /**
+   * Advance every animated element. `flightT` is the story's clock, the aircraft's own timeline: the engine's
+   * time while a flight runs, and wall time after it ends, so Orville finishes his run to the machine. It clocks
+   * Orville's run and Daniels' flash. `worldT` is the world's clock, wall time whenever no flight runs: the sea,
+   * the clouds, the birds, the fire and the smoke. `wind` is the engine's wind at the aircraft: the flag, the
+   * sand, the grass, the smoke, the far birds and the ripples on the sea follow it. `machine` is supplied while an
+   * aircraft state exists (without it there are no plumes); rpm01 is clamped [0,1].
+   */
   animate(
-    t: number,
+    flightT: number,
+    worldT: number,
+    wind: SceneWind,
     orville: {
       onRail: boolean;
       aircraftX: number;
+      /** The airframe model's origin above the launch ground [m]; where the aircraft waits when omitted. */
+      aircraftY?: number;
       releaseX: number | null;
       releaseT: number | null;
       /** Set once the machine is DOWN (ground contact): he runs to it. */
       landedX?: number | null;
-      machine?: { x: number; rpm01: number; gust01: number; dustT?: number };
+      /** When it touched down [s]: his run to it starts there. */
+      landedT?: number | null;
+      machine?: { x: number; rpm01: number; dustT?: number };
     },
   ): void;
   /** QoS presentation budget (T0.6): 0 = full, 1 = secondary plumes
@@ -1537,14 +1479,17 @@ export interface Dressing {
       releaseX: number | null;
       releaseT: number | null;
       landedX?: number | null;
+      landedT?: number | null;
     },
   ): [number, number, number];
+  /** Free the people's bodies and clothes. */
+  dispose(): void;
 }
 
 /** Named contract for the camp flagpole rig. */
 export interface Flagpole {
   group: THREE.Group;
-  writeFlag: (pts: readonly { x: number; y: number; z: number }[]) => void;
+  writeFlag: (pts: readonly ReturnType<typeof flagPoint>[]) => void;
 }
 
 /** Camp flagpole: 6 m pole, truck ball, and a cream weathered flag
@@ -1558,7 +1503,7 @@ function buildFlagpole(): Flagpole {
   const truck = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), IRON);
   truck.position.y = 6.03;
   group.add(truck);
-  // Cloth hangs from just under the truck, streaming downwind (-x).
+  // Cloth hangs from just under the truck; the group's turn points it downwind.
   const segs = 8;
   const geo = new THREE.BufferGeometry();
   const positions = new Float32Array((segs + 1) * 2 * 3);
@@ -1586,21 +1531,21 @@ function buildFlagpole(): Flagpole {
       for (let s = 0; s <= segs; s += 1) {
         const p = pts[Math.min(s, pts.length - 1)]!;
         const o = s * 6;
-        positions[o] = p.x;
-        positions[o + 1] = 5.9 + p.y;
-        positions[o + 2] = p.z - 0.28;
-        positions[o + 3] = p.x;
-        positions[o + 4] = 5.9 + p.y;
-        positions[o + 5] = p.z + 0.28;
+        positions[o] = p.top.x;
+        positions[o + 1] = 5.95 + p.top.y;
+        positions[o + 2] = p.top.z;
+        positions[o + 3] = p.foot.x;
+        positions[o + 4] = 5.95 + p.foot.y;
+        positions[o + 5] = p.foot.z;
       }
       (geo.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
+      geo.computeVertexNormals();
     },
   };
 }
 /** Build the full diorama around the launch point. `groundY` samples
  * terrain height for prop placement (launch-relative x/z in metres).
- * `windMps` is the scenario headwind driving every wind-made-visible
- * system; `withLife` gates the vegetation/particle systems for the QoS
+ * `withLife` gates the vegetation/particle systems for the QoS
  * Critical tier and headless tests. */
 export function buildDressing(
   launch: readonly [number, number, number],
@@ -1609,7 +1554,6 @@ export function buildDressing(
   withOcean: boolean,
   baseY: number,
   groundY: (xRel: number, zRel: number) => number,
-  windMps: number = DEFAULT_HEADWIND_MPS,
   withLife: boolean = true,
 ): Dressing {
   const group = new THREE.Group();
@@ -1668,10 +1612,20 @@ export function buildDressing(
     obj.rotation.y = p.rotY;
     group.add(obj);
   }
-  // guzez.14: the anthropometric Orville (photo face, hinged joints)
-  // replaces the v1 block figure; buildFigure stays for reference.
-  const orvilleFig = createBrotherFigure("orville");
-  group.add(orvilleFig.group);
+  // Orville at the right wingtip: the kitchen lab's people system, running alongside the machine and watching it go.
+  const orvilleFig = new GroundMan(ORVILLE, 3);
+  group.add(orvilleFig.holder);
+  // Two more of the five men there that morning, near Daniels' camera, facing the rail.
+  const watchers = [
+    { man: new Stander(ETHERIDGE, 5, null), at: [-7.6, 11.6] as const },
+    { man: new Stander(DOUGH, 9, null), at: [-10.6, 12.2] as const },
+  ];
+  for (const { man, at } of watchers) {
+    man.holder.position.set(launch[0] + at[0], launch[1] + groundY(at[0], at[1]), launch[2] + at[1]);
+    // The people face +z; turned thus, they face a point a little way along the rail.
+    man.holder.rotation.y = Math.atan2(2 - at[0], -at[1]);
+    group.add(man.holder);
+  }
   const fleet = gullFleet(14, 1903);
   const gulls = fleet.map((path) => {
     const rig = buildGull(path);
@@ -1775,11 +1729,31 @@ export function buildDressing(
   // Daniels' flash latch: fires once per run release, presentation-only.
   let flashAtT: number | null = null;
   let armedRelease: number | null = null;
+  // Orville's last place and time, for how far and how fast the choreography has moved him.
+  let lastAt: [number, number] | null = null;
+  let lastT = 0;
+  // The landing dust: which touchdown it plays, on the story's clock, and when that began on the world's.
+  let dustStartT: number | null = null;
+  let dustWorldT = 0;
   // QoS particle tier witness (set by setParticleLevel, read by animate):
   let plumesHidden = false;
+  // Lengths of air that have gone past since the scene was built [m], and the world's time they were counted to.
+  let airRunM = 0;
+  let seaRunM = 0;
+  let windCountedToT: number | null = null;
   return {
     group,
-    animate(t, orville): void {
+    animate(flightT, worldT, wind, orville): void {
+      // Two clocks. The story (`flightT`) is the aircraft's own timeline: Orville's run and Daniels' flash read it.
+      // Everything else reads the world's (`t`), which ran before the flight and runs on after it: the sea, the
+      // clouds, the birds, the fire and the smoke neither freeze when the engine is paused nor jump when a flight
+      // begins.
+      const t = worldT;
+      const windDt = windCountedToT === null ? 0 : Math.max(0, t - windCountedToT);
+      windCountedToT = t;
+      airRunM += wind.speedMps * windDt;
+      // A calm day still has a swell from elsewhere, so the sea's ripples never stop.
+      seaRunM += Math.max(2, wind.speedMps) * windDt;
       // The sea hangs off ONE wall-clock t (frame rate never changes
       // the ocean): swell phase, shoreward normal scroll, and the
       // breathing surf-foam line below.
@@ -1788,10 +1762,9 @@ export function buildDressing(
         // Wind (from the east) drives waves shoreward (-x): scroll the
         // normal field against it; the slow cross term breaks the
         // symmetry so the sparkle is not a conveyor belt.
-        const drift = Math.max(2, windMps);
         waterNrm.offset.set(
-          (((-t * 0.016 * drift) % 1) + 1) % 1,
-          (((t * 0.005 * drift) % 1) + 1) % 1,
+          (((-seaRunM * 0.016) % 1) + 1) % 1,
+          (((seaRunM * 0.005) % 1) + 1) % 1,
         );
       }
       if (foamMesh !== undefined) {
@@ -1818,37 +1791,54 @@ export function buildDressing(
       const flick = 0.82 + 0.18 * Math.sin(11 * t) * Math.sin(17.3 * t + 1.2);
       fire.light.intensity = 14 * flick;
       fire.flame.scale.setScalar(0.9 + 0.2 * flick);
-      // Orville (guzez.14): the tested gait model drives the hinged
-      // figure; while the machine is on the rail within reach, his
-      // LEFT arm tracks the actual right wingtip — the Daniels-photo
+      // A new run rewinds the clock: he is where that run says, and has travelled nothing to get there.
+      if (flightT < lastT) {
+        lastAt = null;
+      }
+      // Orville: the tested choreography says where he is and how he faces; people.ts makes it a stride, with his
+      // LEFT arm on the right wingtip while the machine is within reach, as in Daniels' photograph.
       const pose = orvillePose(
-        t,
+        flightT,
         orville.onRail,
         orville.aircraftX,
         orville.releaseX,
         orville.releaseT,
         orville.landedX ?? null,
+        orville.landedT ?? null,
       );
-      orvilleFig.group.position.set(
+      orvilleFig.holder.position.set(
         launch[0] + pose.x,
         launch[1] + groundY(pose.x, pose.z),
         launch[2] + pose.z,
       );
-      orvilleFig.group.rotation.y = pose.headingRad;
+      let headingRad = pose.headingRad;
       if (pose.glassesUp) {
         // Face the machine he is watching: Ry(phi) sends +x to
         // (cos phi, -sin phi), so phi = atan2(-dz, dx) for target
         // direction (dx, dz) = (aircraftX - x, 0 - z).
-        orvilleFig.group.rotation.y = Math.atan2(pose.z, orville.aircraftX - pose.x);
+        headingRad = Math.atan2(pose.z, orville.aircraftX - pose.x);
       }
       const chaseGap = orville.aircraftX - pose.x;
-      orvilleFig.setGlasses(pose.glassesUp);
-      orvilleFig.setGait(pose.gaitRad, pose.gaitRad > 0 ? (orville.landedX ? 4.6 : 3.8) : 0);
-      orvilleFig.aimLeftArm(
-        orville.onRail && chaseGap < 2.2
-          ? [chaseGap, 1.45, 6.15 - pose.z] // wingtip: fore, wing-high, on his left
-          : null,
-      );
+      orvilleFig.drive({
+        t,
+        dtS: flightT - lastT,
+        headingRad,
+        gaitRad: pose.gaitRad,
+        cadenceHz: orville.landedX ? 1.45 : 1.3,
+        travelledM: lastAt === null ? 0 : Math.hypot(pose.x - lastAt[0], pose.z - lastAt[1]),
+        // His left hand on the lower wing's rear spar, 0.6 m to his left. The spar rides up with the machine on its
+        // launch truck; as high as a man's hand reaches is `ORVILLE_REACH_M`, and a spar beyond it is his to run under.
+        aim:
+          orville.onRail && chaseGap < 2.2
+            ? [chaseGap, Math.min((orville.aircraftY ?? PARKED_ORIGIN_HEIGHT_M) + SPAR_ABOVE_ORIGIN_M, ORVILLE_REACH_M), 6.15 - pose.z]
+            : null,
+        glassesUp: pose.glassesUp,
+        gaze: pose.glassesUp ? [orville.aircraftX - pose.x, 5, -pose.z] : null,
+      });
+      lastAt = [pose.x, pose.z];
+      lastT = flightT;
+      daniels.man.update(t);
+      for (const { man } of watchers) man.update(t);
       for (const rig of gulls) {
         const p = gullPose(rig.path, t);
         const att = gullAttitude(rig.path, t);
@@ -1872,20 +1862,21 @@ export function buildDressing(
         fb.mesh.leftWing.rotation.x = fp.flapRad;
         fb.mesh.rightWing.rotation.x = -fp.flapRad;
       }
-      // --- wind-made-visible + fire + machine plumes (pure in t) ---
-      SWAY_TIME.value = t;
+      // --- wind-made-visible + fire + machine plumes ---
+      SWAY_PHASE.value = airRunM * 0.164;
+      SWAY_REACH.value = 0.0055 * wind.speedMps;
       // Sand streamers: ribbons rewrite every frame from the pure law.
       // QoS Critical hides them — fold the tier in HERE, or this
       // per-frame visible write would resurrect what setParticleLevel hid.
       for (const [i, r] of streamers) {
-        const show = withLife && windMps > 3 && !plumesHidden;
+        const show = withLife && wind.speedMps > 3 && !plumesHidden;
         r.mesh.visible = show;
         if (!show) {
           continue;
         }
         const pts: { x: number; y: number; z: number }[] = [];
         for (let s = 0; s <= STREAMER_SEGS; s += 1) {
-          const p = streamerPoint(i, s, STREAMER_SEGS, t, windMps);
+          const p = streamerPoint(i, s, STREAMER_SEGS, airRunM, wind);
           // Ride the terrain along the whole ribbon (the anchors run
           // past the launch flat, where dune relief is nonzero).
           const py = groundY(p.x, p.z);
@@ -1899,11 +1890,12 @@ export function buildDressing(
       }
       // Camp flag cloth.
       if (flagpole !== null && withLife) {
-        const pts: { x: number; y: number; z: number }[] = [];
+        const pts: ReturnType<typeof flagPoint>[] = [];
         for (let s = 0; s <= 8; s += 1) {
-          pts.push(flagPoint(s, 8, t, windMps));
+          pts.push(flagPoint(s, 8, airRunM, wind.speedMps));
         }
         flagpole.writeFlag(pts);
+        flagpole.group.rotation.y = wind.turnRad;
       }
       // Fire smoke + embers (strength breathes with the flame flicker).
       const strength = 0.55 + 0.45 * flick;
@@ -1911,9 +1903,10 @@ export function buildDressing(
         if (!withLife) {
           break;
         }
-        const p = smokePuff(i, t, windMps, strength);
+        const p = smokePuff(i, t, wind.speedMps, strength);
         smoke.set(i, p.x, p.y, p.z, p.scale * 1.15, p.opacity);
       }
+      smoke.group.rotation.y = wind.turnRad;
       for (let i = 0; i < 10; i += 1) {
         if (!withLife) {
           break;
@@ -1951,18 +1944,26 @@ export function buildDressing(
         propwash.hideAll();
         exhaust.hideAll();
       }
-      // Landing dust burst (T3.5): outward ring from the touchdown spot.
+      // Landing dust burst (T3.5): an outward ring from the spot the skids touched, not from where the machine
+      // ended its slide. It began on the story's clock and plays out on the world's, so it does not hang in the
+      // air if the flight ends inside its window.
       const dustT = orville.machine?.dustT;
+      if (dustT === undefined) {
+        dustStartT = null;
+      } else if (dustStartT !== dustT) {
+        dustStartT = dustT;
+        dustWorldT = t;
+      }
       if (dustT !== undefined && withLife) {
         for (let i = 0; i < 14; i += 1) {
-          const d = landingDust(i, dustT, t);
+          const d = landingDust(i, dustWorldT, t);
           if (d === null) {
             dust.hideAll(); // past the burst window: no frozen sprites
             continue;
           }
           dust.set(
             i,
-            launch[0] + orville.aircraftX + d.dx,
+            launch[0] + (orville.landedX ?? orville.aircraftX) + d.dx,
             launch[1] + d.dy,
             launch[2] + d.dz,
             d.scale,
@@ -1980,7 +1981,7 @@ export function buildDressing(
           const fs = spr.userData["fs"] as number;
           spr.position.set(
             launch[0] +
-              ((((fx - windMps * 0.35 * t * fs + span / 2) % span) + span) % span) -
+              ((((fx - airRunM * 0.35 * fs + span / 2) % span) + span) % span) -
               span / 2,
             launch[1] + (spr.userData["fy"] as number) + 2.2 * Math.sin(t * 0.21 * fs + fs),
             launch[2] + (spr.userData["fz"] as number),
@@ -1989,14 +1990,18 @@ export function buildDressing(
       }
       // Daniels' plate: ONE flash when THIS run's release is latched
       // (the historic first-photo beat); re-arms per new run.
+      // A run back on the rail has released nothing yet: the plate is armed again.
+      if (orville.releaseT === null) {
+        armedRelease = null;
+      }
       if (orville.releaseT !== null && armedRelease !== orville.releaseT) {
         armedRelease = orville.releaseT;
-        flashAtT = t;
+        flashAtT = flightT;
         // Shutter sound seam: fire EXACTLY at the latch — an edge keyed
         // on the fop window could be stepped over by one slow frame.
         window.dispatchEvent(new CustomEvent("wf-flash"));
       }
-      const fsince = flashAtT === null ? Number.POSITIVE_INFINITY : t - flashAtT;
+      const fsince = flashAtT === null ? Number.POSITIVE_INFINITY : flightT - flashAtT;
       const fop = fsince >= 0 && fsince <= 0.26 ? Math.sin((fsince / 0.26) * Math.PI) : 0;
       (daniels.flash.material as THREE.SpriteMaterial).opacity = fop;
       daniels.lamp.intensity = 30 * fop;
@@ -2009,6 +2014,7 @@ export function buildDressing(
         orville.releaseX,
         orville.releaseT,
         orville.landedX ?? null,
+        orville.landedT ?? null,
       );
       return [launch[0] + pose.x, launch[1] + groundY(pose.x, pose.z) + 1.5, launch[2] + pose.z];
     },
@@ -2026,6 +2032,11 @@ export function buildDressing(
         r.mesh.visible = !none;
       }
       farFlock.visible = !none;
+    },
+    dispose(): void {
+      orvilleFig.dispose();
+      daniels.man.dispose();
+      for (const { man } of watchers) man.dispose();
     },
   };
 }

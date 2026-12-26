@@ -5,7 +5,9 @@
 //! conductivity, behind the heat ports of a
 //! [`ConductionBody`](super::ConductionBody): each named boundary patch is a
 //! mean port or a trace port ([`PatchPort`]), and its heat reaches the owner
-//! through the same Neumann rows. Prepared by
+//! through the same Neumann rows. A volume port supplies a uniform volumetric
+//! source from its total heat rate and returns the volume-mean end temperature.
+//! Prepared by
 //! `MaterialEnthalpyTransport::prepare_uniform`, the chart integrates the
 //! card's Cp(T), the masses hold the card's reference density, and the
 //! conductivity is the card's k(T): every coefficient of the body comes from
@@ -18,12 +20,16 @@
 //! endpoint, whose public adjoint is a transpose solve: the body forms the
 //! port Jacobian one row for each port entry, by one transpose solve each,
 //! and applies that one matrix and its transpose, so the two products are
-//! exact transposes.
+//! exact transposes. The body also offers the step as the owner's Newton
+//! residual in its end enthalpy (`StageResidual`), for a monolithic solve:
+//! its derivative is the tangent the owner's Newton applies, and `accept`
+//! books the receipt `propose` books.
 //!
-//! No claim: the entropy generated inside the body is reported as zero, a
-//! lower bound. The owner's refusals stand: a step whose endpoint leaves the
+//! The entropy generated inside the body is the conduction term alone, as for
+//! a conduction body, over the owner's endpoint operator with its phase
+//! conductivity. The owner's refusals stand: a step whose endpoint leaves the
 //! chart, or whose Newton solve misses its policy, refuses the step. Robin,
-//! Dirichlet and contact rows, volumetric sources and temperature-dependent
+//! Dirichlet and contact rows, unported volumetric sources and temperature-dependent
 //! sheet conduction are refused, as for a conduction body. Latent storage
 //! in the chart is the owner's, and is not tested through ports. No contact
 //! between the traces of two enthalpy bodies is built here.
@@ -37,32 +43,43 @@
 //! to be written or read, as does a body whose boundary carries sheet
 //! conduction.
 
+use std::sync::Arc;
+
 use fs_blake3::DomainHasher;
 use fs_exec::Cx;
 use fs_exec::solver::snapshot_v2::StateIdentityCharterV2;
-use fs_ports::component::{Class, Component, PortSpec, PortTangent, Proposal, Receipt};
+use fs_material::phase::EquilibriumEnthalpyPhaseCurve;
+use fs_ports::component::{
+    Class, Component, PortSpec, PortTangent, Proposal, Receipt, StageResidual,
+};
 
 use super::{
-    Patch, PatchPort, admit_boundary, admit_ports, bind_policy, bind_problem, bind_values,
-    boundary_for, check_width, decode_field, encode_field, heat_in_j, identity_of, input_bars,
-    port_readings, reading_weights, unsheeted,
+    Patch, PatchPort, ProblemStore, admit_boundary, admit_ports, bind_policy, bind_problem,
+    bind_values, boundary_for, check_width, decode_field, encode_field, heat_in_j, identity_of,
+    input_bars, port_readings, reading_weights, source_for, unsheeted,
 };
 use crate::transient::enthalpy::adjoint::EnthalpyAdjointError;
-use crate::transient::enthalpy::{EnthalpyBackwardEuler, EnthalpyStepConfig};
-use crate::{ConductionError, ConductionProblem, LinearConfig};
+use crate::transient::enthalpy::{
+    EnthalpyBackwardEuler, EnthalpyBudget, EnthalpyStepConfig, EnthalpyStepSolution,
+};
+use crate::{
+    ConductionError, ConductionMesh, ConductionProblem, ConductivityModel, LinearConfig,
+    ScalarField, ThermalBoundary,
+};
 
-/// The enthalpy owner behind heat ports on named boundary patches.
+/// The enthalpy owner behind named boundary and whole-body volume heat ports.
 ///
 /// Port `i` has the id of region `ports[i]`, as for a
 /// [`ConductionBody`](super::ConductionBody): a mean port's input is the heat
 /// rate into the body [W] and its output the patch's area-mean end
 /// temperature [K]; a trace port's inputs are the heat loads into the body at
-/// the patch's vertices [W] and its outputs their end temperatures [K]. The
-/// state is the nodal specific enthalpy [J/kg] in vertex order.
+/// the patch's vertices [W] and its outputs their end temperatures [K]. A
+/// volume port takes total heat rate [W] and returns volume-mean end temperature.
+/// The state is the nodal specific enthalpy [J/kg] in vertex order.
 #[derive(Debug)]
 pub struct EnthalpyBody<'m, 'c> {
     solver: EnthalpyBackwardEuler<'m, 'c>,
-    problem: ConductionProblem<'m>,
+    problem: ProblemStore<'m>,
     config: EnthalpyStepConfig,
     /// The transpose solve of every row of the port Jacobian.
     adjoint: LinearConfig,
@@ -73,6 +90,48 @@ pub struct EnthalpyBody<'m, 'c> {
     /// The owner's reference nodal masses [kg]: the stored energy of a field
     /// `h` is `Σ_v m_v h_v`.
     masses: Vec<f64>,
+}
+
+impl EnthalpyBody<'static, 'static> {
+    /// Own the mesh, exact caloric chart and conductivity for a static system
+    /// node. Reference masses are prepared once on the same shared mesh as the
+    /// problem. The existing native owner evaluates the original T(h) and k(T).
+    ///
+    /// # Errors
+    /// Native reference-mass admission, invalid ports or boundary conditions,
+    /// and cancellation. Original caloric and conductivity laws remain intact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn owned(
+        cx: &Cx<'_>,
+        mesh: ConductionMesh,
+        boundary: ThermalBoundary,
+        material: ConductivityModel,
+        curve: EquilibriumEnthalpyPhaseCurve,
+        reference_density_kg_m3: f64,
+        ports: &[PatchPort<'_>],
+        config: EnthalpyStepConfig,
+        adjoint: LinearConfig,
+    ) -> Result<Self, EnthalpyAdjointError> {
+        let budget = EnthalpyBudget {
+            max_vertices: mesh.vertex_count(),
+            max_elements: mesh.element_count(),
+        };
+        let mesh = Arc::new(mesh);
+        let solver = EnthalpyBackwardEuler::uniform_owned(
+            cx,
+            Arc::clone(&mesh),
+            Arc::new(curve),
+            reference_density_kg_m3,
+            budget,
+        )?;
+        let problem = ProblemStore::Owned {
+            mesh,
+            boundary,
+            material,
+            source: ScalarField::Uniform(0.0),
+        };
+        Ok(Self::admit(solver, problem, ports, config, adjoint)?)
+    }
 }
 
 impl<'m, 'c> EnthalpyBody<'m, 'c> {
@@ -94,6 +153,23 @@ impl<'m, 'c> EnthalpyBody<'m, 'c> {
         config: EnthalpyStepConfig,
         adjoint: LinearConfig,
     ) -> Result<Self, ConductionError> {
+        Self::admit(
+            solver,
+            ProblemStore::Borrowed(problem),
+            ports,
+            config,
+            adjoint,
+        )
+    }
+
+    fn admit(
+        solver: EnthalpyBackwardEuler<'m, 'c>,
+        store: ProblemStore<'m>,
+        ports: &[PatchPort<'_>],
+        config: EnthalpyStepConfig,
+        adjoint: LinearConfig,
+    ) -> Result<Self, ConductionError> {
+        let problem = store.as_problem();
         if !std::ptr::eq(solver.mesh(), problem.mesh) {
             return Err(super::invalid(
                 "the solver and the problem must use the same mesh".into(),
@@ -104,7 +180,7 @@ impl<'m, 'c> EnthalpyBody<'m, 'c> {
         let masses = solver.reference_nodal_masses_kg().to_vec();
         Ok(Self {
             solver,
-            problem,
+            problem: store,
             config,
             adjoint,
             ports,
@@ -114,20 +190,48 @@ impl<'m, 'c> EnthalpyBody<'m, 'c> {
         })
     }
 
-    /// Area [m²] of port `port`'s patch.
+    fn problem(&self) -> ConductionProblem<'_> {
+        self.problem.as_problem()
+    }
+
+    /// Number of nodal specific-enthalpy values in the state.
+    #[must_use]
+    pub fn vertex_count(&self) -> usize {
+        self.masses.len()
+    }
+
+    /// Frozen reference mass [kg] at each node, in state order.
+    #[must_use]
+    pub fn reference_nodal_masses_kg(&self) -> &[f64] {
+        &self.masses
+    }
+
+    /// The original uniform caloric chart, including its source identity.
+    #[must_use]
+    pub fn phase_curve(&self) -> &EquilibriumEnthalpyPhaseCurve {
+        self.solver.phase_curve()
+    }
+
+    /// Area [m²] of port `port`'s patch, or zero for a volume port.
     #[must_use]
     pub fn patch_area_m2(&self, port: usize) -> f64 {
         self.patches[port].area_m2
     }
 
     /// The mesh vertices of trace port `port`, in the order of its inputs and
-    /// outputs; `None` for a mean port.
+    /// outputs; `None` for a mean or volume port.
     #[must_use]
     pub fn trace_vertices(&self, port: usize) -> Option<&[usize]> {
         self.patches[port]
             .trace
             .as_ref()
             .map(|trace| trace.vertices.as_slice())
+    }
+
+    /// Borrow the admitted geometry of a trace port for a shared contact law.
+    #[must_use]
+    pub fn heat_trace(&self, port: usize) -> Option<super::HeatTrace<'_>> {
+        super::heat_trace(self.problem().mesh, &self.patches[port])
     }
 
     /// The row-major port Jacobian `d outputs / d inputs` [K/W] of the
@@ -141,10 +245,12 @@ impl<'m, 'c> EnthalpyBody<'m, 'c> {
         cx: &Cx<'_>,
     ) -> Result<Vec<f64>, EnthalpyAdjointError> {
         self.check_width("inputs", inputs.len())?;
-        let boundary = boundary_for(&self.patches, &self.problem, inputs)?;
+        let boundary = boundary_for(&self.patches, &self.problem(), inputs)?;
+        let source = source_for(&self.patches, inputs)?;
         let problem = ConductionProblem {
             boundary: &boundary,
-            ..self.problem
+            source: &source,
+            ..self.problem()
         };
         let step = self
             .solver
@@ -172,7 +278,7 @@ impl<'m, 'c> EnthalpyBody<'m, 'c> {
     /// Whether the identity binds all of this body: the solver is fixed by
     /// its mesh, masses and one chart, and the boundary carries no sheet.
     fn has_codec(&self) -> bool {
-        self.solver.is_plain() && unsheeted(&self.problem)
+        self.solver.is_plain() && unsheeted(&self.problem())
     }
 }
 
@@ -189,10 +295,14 @@ impl Component for EnthalpyBody<'_, '_> {
     });
 
     /// Refuses, writing nothing, for a solver with more than its mesh,
-    /// masses and one chart, and for a boundary with sheet conduction: the
-    /// identity cannot bind them.
+    /// masses and one chart, for a boundary with sheet conduction (whose
+    /// identity cannot be bound), or for a state with the wrong vertex count
+    /// or a non-finite entry.
     fn encode_state(&self, state: &Vec<f64>, words: &mut Vec<u64>) -> bool {
-        if !self.has_codec() {
+        if !self.has_codec()
+            || state.len() != self.masses.len()
+            || !state.iter().all(|value| value.is_finite())
+        {
             return false;
         }
         encode_field(state, words);
@@ -217,7 +327,7 @@ impl Component for EnthalpyBody<'_, '_> {
     /// the policy of the tangent's transpose solves.
     fn identity_words(&self, words: &mut Vec<u64>) {
         let mut hasher = DomainHasher::new("fs-conduction/enthalpy-body/v1");
-        bind_problem(&mut hasher, &self.problem, &self.patches);
+        bind_problem(&mut hasher, &self.problem(), &self.patches);
         bind_values(&mut hasher, &self.masses);
         let chart = self.solver.phase_curve();
         hasher.update(chart.material_card_identity().as_bytes());
@@ -269,22 +379,88 @@ impl Component for EnthalpyBody<'_, '_> {
     ) -> Result<Proposal, EnthalpyAdjointError> {
         self.check_width("inputs", inputs.len())?;
         self.check_width("outputs", outputs.len())?;
-        let boundary = boundary_for(&self.patches, &self.problem, inputs)?;
+        let boundary = boundary_for(&self.patches, &self.problem(), inputs)?;
+        let source = source_for(&self.patches, inputs)?;
         let problem = ConductionProblem {
             boundary: &boundary,
-            ..self.problem
+            source: &source,
+            ..self.problem()
         };
         let step = self
             .solver
             .advance(cx, problem, None, old, dt_s, self.config)?;
+        let receipt = self.step_receipt(cx, problem, old, dt_s, inputs, &step)?;
         port_readings(&self.patches, &step.temperature, outputs);
+        new.clear();
+        new.extend_from_slice(&step.specific_enthalpy_j_kg);
+        Ok(Proposal::Step(receipt))
+    }
+}
+
+impl EnthalpyBody<'_, '_> {
+    /// The receipt of the owner's step from `old` to `step`'s endpoint under
+    /// `inputs`: `propose`'s, and `accept`'s on the monolithic path.
+    fn step_receipt(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        old: &Vec<f64>,
+        dt_s: f64,
+        inputs: &[f64],
+        step: &EnthalpyStepSolution,
+    ) -> Result<Receipt, EnthalpyAdjointError> {
+        let end = &step.specific_enthalpy_j_kg;
+        let generated_j_per_k = self
+            .solver
+            .endpoint_generation_j_k(cx, problem, old, end, dt_s)?;
         let heat_j = heat_in_j(&self.patches, dt_s, inputs);
-        let stored_old_j = self.stored_energy_j(old)?;
-        let stored_new_j = self.stored_energy_j(&step.specific_enthalpy_j_kg)?;
-        // Each stored energy is a sum of `n` positive terms, and the owner's
-        // change one of `n` terms no larger: `(n + 16) eps` of both ends
-        // covers the rounding of all three, as for a conduction body.
+        let _ = self.stored_energy_j(old)?;
+        let _ = self.stored_energy_j(end)?;
+        // Charts rebased to an interior datum `h(T_datum) = 0` hold signed
+        // nodal enthalpies whose net stored energy can cancel to zero, and
+        // balanced port loads (`+Q` / `-Q`) can cancel `heat_j` to zero. Bound
+        // summation rounding by L1 magnitudes (identical when every term is
+        // nonnegative, with per-term scaling if an intermediate sum overflows).
         let units = (self.masses.len() + 16) as f64 * f64::EPSILON;
+        let abs_old_j: f64 = self
+            .masses
+            .iter()
+            .zip(old)
+            .map(|(m, h)| (m * h).abs())
+            .sum();
+        let abs_new_j: f64 = self
+            .masses
+            .iter()
+            .zip(end)
+            .map(|(m, h)| (m * h).abs())
+            .sum();
+        let heat_abs_j: f64 = inputs.iter().map(|q| (dt_s * q).abs()).sum();
+        let sum_abs = abs_old_j + abs_new_j + heat_abs_j;
+        let energy_tolerance_j = if sum_abs.is_finite() {
+            units * sum_abs
+        } else {
+            let scaled_old: f64 = self
+                .masses
+                .iter()
+                .zip(old)
+                .map(|(m, h)| units * (m * h).abs())
+                .sum();
+            let scaled_new: f64 = self
+                .masses
+                .iter()
+                .zip(end)
+                .map(|(m, h)| units * (m * h).abs())
+                .sum();
+            let scaled_heat: f64 = inputs.iter().map(|q| units * (dt_s * q).abs()).sum();
+            scaled_old + scaled_new + scaled_heat
+        };
+        if !energy_tolerance_j.is_finite() {
+            return Err(ConductionError::NonFinite {
+                field: "body energy tolerance",
+                bits: energy_tolerance_j.to_bits(),
+            }
+            .into());
+        }
         // The owner accepts its endpoint when the Newton residual is at most
         // the larger of the absolute tolerance and the relative tolerance
         // times the step's first residual: that target is the receipt's.
@@ -298,16 +474,137 @@ impl Component for EnthalpyBody<'_, '_> {
             stored_change_j: step.stored_energy_change_j,
             dissipated_j: 0.0,
             numerical_loss_j: heat_j - step.stored_energy_change_j,
-            entropy_generated_j_per_k: 0.0,
-            energy_tolerance_j: units * (stored_old_j.abs() + stored_new_j.abs() + heat_j.abs()),
+            entropy_generated_j_per_k: generated_j_per_k,
+            energy_tolerance_j,
             residual: step.newton.residual_norm,
             tolerance: newton
                 .absolute_tolerance
                 .max(newton.relative_tolerance * first),
         };
+        Ok(receipt)
+    }
+}
+
+/// The owner's Newton residual `m (h - h_old) + dt (A(T) T - b)` [J] in the
+/// end enthalpy, with `T = T(h)`, and its tangent. `accept` runs the owner's
+/// accounts and joule gate on the kernel's endpoint and books `propose`'s
+/// receipt, with a zero residual: the owner solves nothing there.
+impl StageResidual for EnthalpyBody<'_, '_> {
+    fn unknowns(&self) -> usize {
+        self.masses.len()
+    }
+
+    fn initial_guess(
+        &self,
+        old: &Vec<f64>,
+        _dt_s: f64,
+        _inputs: &[f64],
+        z: &mut [f64],
+    ) -> Result<(), EnthalpyAdjointError> {
+        if old.len() != z.len() || z.len() != self.masses.len() {
+            return Err(super::invalid("a stage guess needs one entry per vertex".into()).into());
+        }
+        z.copy_from_slice(old);
+        Ok(())
+    }
+
+    fn residual(
+        &self,
+        old: &Vec<f64>,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        r: &mut [f64],
+        outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), EnthalpyAdjointError> {
+        self.check_width("inputs", inputs.len())?;
+        self.check_width("outputs", outputs.len())?;
+        let boundary = boundary_for(&self.patches, &self.problem(), inputs)?;
+        let source = source_for(&self.patches, inputs)?;
+        let problem = ConductionProblem {
+            boundary: &boundary,
+            source: &source,
+            ..self.problem()
+        };
+        let endpoint =
+            self.solver
+                .evaluate_endpoint(cx, problem, None, old, z, dt_s, self.config, None)?;
+        if r.len() != endpoint.residual_j.len() {
+            return Err(super::invalid("a residual needs one entry per vertex".into()).into());
+        }
+        r.copy_from_slice(&endpoint.residual_j);
+        port_readings(&self.patches, &endpoint.temperature, outputs);
+        Ok(())
+    }
+
+    fn jvp_z(
+        &self,
+        old: &Vec<f64>,
+        dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        dz: &[f64],
+        dr: &mut [f64],
+        d_outputs: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), EnthalpyAdjointError> {
+        self.check_width("tangent outputs", d_outputs.len())?;
+        // The port loads enter `b` alone: the derivative holds no input.
+        let solver = &self.solver;
+        let slope = solver.stage_jacobian_apply(cx, self.problem(), old, z, dt_s, false, dz, dr)?;
+        let d_temperature: Vec<f64> = slope.iter().zip(dz).map(|(s, d)| s * d).collect();
+        port_readings(&self.patches, &d_temperature, d_outputs);
+        Ok(())
+    }
+
+    fn vjp_z(
+        &self,
+        old: &Vec<f64>,
+        dt_s: f64,
+        _inputs: &[f64],
+        z: &[f64],
+        bar_r: &[f64],
+        bar_outputs: &[f64],
+        bar_z: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), EnthalpyAdjointError> {
+        self.check_width("adjoint outputs", bar_outputs.len())?;
+        let solver = &self.solver;
+        let slope =
+            solver.stage_jacobian_apply(cx, self.problem(), old, z, dt_s, true, bar_r, bar_z)?;
+        let mut weights = vec![0.0; slope.len()];
+        reading_weights(&self.patches, bar_outputs, &mut weights);
+        for ((bar, s), w) in bar_z.iter_mut().zip(&slope).zip(&weights) {
+            *bar += s * w;
+        }
+        Ok(())
+    }
+
+    fn accept(
+        &self,
+        old: &Vec<f64>,
+        dt_s: f64,
+        inputs: &[f64],
+        z: &[f64],
+        new: &mut Vec<f64>,
+        cx: &Cx<'_>,
+    ) -> Result<Receipt, EnthalpyAdjointError> {
+        self.check_width("inputs", inputs.len())?;
+        let boundary = boundary_for(&self.patches, &self.problem(), inputs)?;
+        let source = source_for(&self.patches, inputs)?;
+        let problem = ConductionProblem {
+            boundary: &boundary,
+            source: &source,
+            ..self.problem()
+        };
+        let step = self
+            .solver
+            .stage_endpoint(cx, problem, old, z, dt_s, self.config)?;
+        let receipt = self.step_receipt(cx, problem, old, dt_s, inputs, &step)?;
         new.clear();
         new.extend_from_slice(&step.specific_enthalpy_j_kg);
-        Ok(Proposal::Step(receipt))
+        Ok(receipt)
     }
 }
 

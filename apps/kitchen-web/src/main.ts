@@ -3,12 +3,21 @@ import "@fontsource-variable/jetbrains-mono";
 import "./styles/main.css";
 
 import { EXEMPLARS, computeKitchenTelemetry, type ExemplarId } from "./sim/exemplars";
+import { loadKitchenWasmRuntime, type KitchenWasmRuntime } from "./sim/wasmBridge";
 import { BRIGADE_PIECES, mountBrigadeStage } from "./three/brigadeStage";
 import { coldPieces, mountColdChainLab } from "./three/coldChainLab";
 import { EQUIPMENT_PIECES, mountEquipmentTurntable } from "./three/equipmentTurntable";
 import { mountHeroKitchen, type HeroController } from "./three/heroKitchen";
 import { OVEN_BOULE_DETAIL, OVEN_PIECES, mountOvenLab } from "./three/ovenLab";
 import { STOVE_PIECES, STOVE_STEAK, mountStoveLab } from "./three/stoveLab";
+import { BOIL_PIECES, mountBoilLab } from "./three/boilLab";
+import { coolPieces, mountCoolLab } from "./three/coolLab";
+import { holdPieces, mountHoldLab } from "./three/holdLab";
+import { hoodPieces, mountHoodLab } from "./three/hoodLab";
+import { caseToPlatePieces, mountCaseToPlateLab } from "./three/caseToPlateLab";
+import { mountTrayLab, trayPieces } from "./three/trayCostLab";
+import { inSeasonPieces, mountInSeasonLab } from "./three/inSeasonLab";
+import { mountWalkInLab, walkInPieces } from "./three/walkInLab";
 import { prefetchSteakTissue } from "./three/models/steakPrefetch";
 import { prefetchBouleLayers } from "./three/models/boulePrefetch";
 import { prefetchFoodTexels } from "./three/models/foodPrefetch";
@@ -16,6 +25,14 @@ import { buildAhead, type Piece } from "./three/models/all";
 import { WEEK_PIECES, mountWeekLab } from "./three/weekLab";
 import { floorPieces, mountFloorLab } from "./three/floorLab";
 import { RUSH_PIECES, mountRushLab } from "./three/rushLab";
+import { MORNING_PIECES, mountMorningLab } from "./three/morningLab";
+import { PIVOT_PIECES, mountPivotLab } from "./three/pivotLab";
+import { CROWD_PIECES, mountCrowdLab } from "./three/crowdLab";
+import { PAIR_PIECES, mountPairLab } from "./three/pairLab";
+import { KIT_PIECES, mountKitLab } from "./three/kitLab";
+import { GLASSES_PIECES, mountGlassesLab } from "./three/glassesLab";
+import { TRIP_PIECES, mountTripLab } from "./three/tripLab";
+import { CAMERAS_PIECES, mountCamerasLab } from "./three/camerasLab";
 
 declare global {
   interface Window {
@@ -23,6 +40,8 @@ declare global {
       hero: HeroController | null;
       mountedChapters: string[];
       forceMountAll: () => void;
+      wasmReady: Promise<KitchenWasmRuntime>;
+      wasm: KitchenWasmRuntime | null;
     };
   }
 }
@@ -188,6 +207,50 @@ function initHowLinks(): void {
   fromAddress();
 }
 
+/**
+ * A jump to a chapter (the nav, a link, an address ending in #) passes figures that mount on the way and grow above
+ * its target as they do (their charts, maps and menus are built when they mount), and a smooth scroll ends where its
+ * target was when it set off: on a phone the reader landed a screen or more short of the chapter. For a few seconds
+ * after a jump, until the reader scrolls themselves, each change in a chapter's or a figure's size puts the target
+ * back where the jump puts it.
+ */
+function initJumpPin(): void {
+  if (!("ResizeObserver" in window)) return;
+  let target: HTMLElement | null = null;
+  let since = 0;
+  let until = 0;
+  const pin = (id: string) => {
+    let el: HTMLElement | null = null;
+    try {
+      el = id ? document.getElementById(decodeURIComponent(id)) : null;
+    } catch {
+      /* a broken escape in the address: no target */
+    }
+    target = el;
+    since = performance.now();
+    until = since + 2500;
+  };
+  // The reader's own scroll ends it. (A tap or a key on a link comes before its click, which pins again.)
+  for (const ev of ["wheel", "touchstart", "pointerdown", "keydown"]) window.addEventListener(ev, () => (target = null), { passive: true, capture: true });
+  document.addEventListener("click", (e) => {
+    const a = (e.target as Element | null)?.closest?.<HTMLAnchorElement>('a[href^="#"]');
+    if (a && a.hash.length > 1) pin(a.hash.slice(1));
+  });
+  if (location.hash.length > 1) pin(location.hash.slice(1));
+  const ro = new ResizeObserver(() => {
+    if (!target) return;
+    const now = performance.now();
+    if (now > until) {
+      target = null;
+      return;
+    }
+    // A figure that mounts late still grows under the pin: each change holds it a little longer, to 12 s at most.
+    until = Math.min(since + 12000, now + 2500);
+    target.scrollIntoView({ block: "start" });
+  });
+  for (const el of document.querySelectorAll("section[id], figure.fig")) ro.observe(el);
+}
+
 /** Mount one 3D chapter. A chapter that fails (no WebGL, a lost context) leaves its section's text and controls in
  * place and never stops the rest of the page from starting. */
 function tryMount<T>(id: string, mount: () => T): T | null {
@@ -220,6 +283,7 @@ function bootstrap(): void {
   for (const el of document.querySelectorAll<HTMLInputElement>("input")) el.value = el.defaultValue;
   initRangeTrackFills();
   initHowLinks();
+  initJumpPin();
   // The stove chapter's ribeye texture is the heaviest single build on the page: start it on another thread now,
   // while the hero kitchen builds, and mount the stove once it has arrived. The oven's loaf crust is the next
   // heaviest; the oven waits for it only to build the loaf, after its own mount.
@@ -247,12 +311,28 @@ function bootstrap(): void {
   const pendingMounts: Pending[] = [
     { id: "equipment", el: document.getElementById("equipment")!, mount: mountEquipmentTurntable, done: false, pieces: EQUIPMENT_PIECES },
     { id: "stove", el: document.getElementById("stove")!, mount: mountStoveLab, done: false, after: steakReady, pieces: () => steakReady.then(() => STOVE_PIECES) },
+    { id: "boil", el: document.getElementById("boil")!, mount: mountBoilLab, done: false, pieces: BOIL_PIECES },
     { id: "oven", el: document.getElementById("oven")!, mount: mountOvenLab, done: false, pieces: OVEN_PIECES },
     { id: "cold", el: document.getElementById("cold")!, mount: mountColdChainLab, done: false, pieces: coldPieces() },
+    { id: "walkin-week", el: document.getElementById("walkin-week")!, mount: mountWalkInLab, done: false, pieces: walkInPieces() },
+    { id: "case-to-plate", el: document.getElementById("case-to-plate")!, mount: mountCaseToPlateLab, done: false, pieces: caseToPlatePieces() },
+    { id: "tray-cost", el: document.getElementById("tray-cost")!, mount: mountTrayLab, done: false, pieces: trayPieces() },
+    { id: "in-season", el: document.getElementById("in-season")!, mount: mountInSeasonLab, done: false, pieces: inSeasonPieces() },
     { id: "brigade", el: document.getElementById("brigade")!, mount: mountBrigadeStage, done: false, pieces: BRIGADE_PIECES },
+    { id: "pivot", el: document.getElementById("pivot")!, mount: mountPivotLab, done: false, pieces: PIVOT_PIECES },
     { id: "week", el: document.getElementById("week")!, mount: mountWeekLab, done: false, pieces: WEEK_PIECES },
+    { id: "cool", el: document.getElementById("cool")!, mount: mountCoolLab, done: false, pieces: coolPieces() },
+    { id: "hold", el: document.getElementById("hold")!, mount: mountHoldLab, done: false, pieces: holdPieces() },
     { id: "floor", el: document.getElementById("floor")!, mount: mountFloorLab, done: false, pieces: floorPieces },
+    { id: "hood", el: document.getElementById("hood")!, mount: mountHoodLab, done: false, after: steakReady, pieces: () => steakReady.then(() => hoodPieces()) },
     { id: "rush", el: document.getElementById("rush")!, mount: mountRushLab, done: false, pieces: RUSH_PIECES },
+    { id: "glasses", el: document.getElementById("glasses")!, mount: mountGlassesLab, done: false, pieces: GLASSES_PIECES },
+    { id: "morning", el: document.getElementById("morning")!, mount: mountMorningLab, done: false, pieces: MORNING_PIECES },
+    { id: "crowd", el: document.getElementById("crowd")!, mount: mountCrowdLab, done: false, pieces: CROWD_PIECES },
+    { id: "pair", el: document.getElementById("pair")!, mount: mountPairLab, done: false, pieces: PAIR_PIECES },
+    { id: "kit", el: document.getElementById("kit")!, mount: mountKitLab, done: false, pieces: KIT_PIECES },
+    { id: "trip", el: document.getElementById("trip")!, mount: mountTripLab, done: false, pieces: TRIP_PIECES },
+    { id: "cameras", el: document.getElementById("cameras")!, mount: mountCamerasLab, done: false, pieces: CAMERAS_PIECES },
   ].filter((entry) => entry.el !== null);
 
   // Each chapter mounts in a task of its own, in the order asked. Two that come into range together, or the stove
@@ -354,6 +434,27 @@ function bootstrap(): void {
     for (const entry of pendingMounts) if (entry.pieces) aheadObserver.observe(entry.el);
   });
 
+  // The figures run the TypeScript models in src/sim/ ("Under the hood" says so); nothing on the page calls the
+  // compiled engines yet. Load them, about 1.6 MB compressed, only when something reads `wasmReady`.
+  let wasmReady: Promise<KitchenWasmRuntime> | null = null;
+  const loadWasmOnce = (): Promise<KitchenWasmRuntime> => {
+    if (wasmReady) return wasmReady;
+    const loading = loadKitchenWasmRuntime();
+    wasmReady = loading;
+    void loading.then(
+      (runtime) => {
+        if (window.__KITCHEN_LAB__) {
+          window.__KITCHEN_LAB__.wasm = runtime;
+        }
+        document.documentElement.dataset.frankensimWasm = "ready";
+        document.documentElement.dataset.frankensimMatdbDigest = runtime.matdbCatalogDigest;
+      },
+      () => {
+        document.documentElement.dataset.frankensimWasm = "unavailable";
+      },
+    );
+    return loading;
+  };
   window.__KITCHEN_LAB__ = {
     hero,
     mountedChapters,
@@ -363,6 +464,10 @@ function bootstrap(): void {
         lazyObserver.unobserve(entry.el);
       }
     },
+    get wasmReady() {
+      return loadWasmOnce();
+    },
+    wasm: null,
   };
 }
 

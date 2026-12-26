@@ -14,12 +14,18 @@ use super::{W3, equilibrium3};
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod neon;
+mod general_bgk;
+mod moment;
 mod stream;
+mod trt;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod x86;
 
+pub use general_bgk::{D3q19GeneralBgkSimdTier, d3q19_general_bgk_simd_tier};
+pub use moment::{D3q19MomentSimdTier, d3q19_moment_simd_tier};
 pub(super) use stream::stream_duct;
 pub use stream::{D3q19StreamSimdTier, d3q19_stream_simd_tier};
+pub use trt::{D3q19TrtSimdTier, d3q19_trt_simd_tier};
 
 pub(super) type TileInput<'a> = [&'a [f64; TILE_CELLS]; Q3];
 pub(super) type TileOutput<'a> = [&'a mut [f64; TILE_CELLS]; Q3];
@@ -63,6 +69,247 @@ struct Dispatch {
 pub(super) struct MacroscopicTile {
     pub(super) rho: [f64; TILE_CELLS],
     pub(super) velocity: [[f64; TILE_CELLS]; 3],
+}
+
+pub(super) struct MaskedTileMacros {
+    pub(super) rho: [f64; TILE_CELLS],
+    pub(super) velocity: [[f64; TILE_CELLS]; 3],
+    pub(super) force: [[f64; TILE_CELLS]; 3],
+    pub(super) forced_mask: u64,
+}
+
+/// Bit-neutral SIMD tile collision for any [`CollisionModel3`] with arbitrary
+/// 3-axis per-lane body force and a 64-bit solid-occupancy mask.
+///
+/// Solid lanes (`solid_mask & (1 << lane) != 0`) are never read as fluid inputs
+/// and their existing output lanes are preserved bit-for-bit.
+pub(super) fn collide_tile_general(
+    input: &TileInput<'_>,
+    output: &mut TileOutput<'_>,
+    solid_mask: u64,
+    model: CollisionModel3,
+    force_for_lane: impl Fn(usize) -> [f64; 3],
+) -> Result<(), (usize, CollisionError3)> {
+    match model {
+        CollisionModel3::Bgk { tau } => {
+            general_bgk::collide_general_bgk_tile(input, output, solid_mask, tau, force_for_lane)
+        }
+        CollisionModel3::Trt { tau, magic } => {
+            trt::collide_trt_tile(input, output, solid_mask, tau, magic, force_for_lane)
+        }
+        CollisionModel3::CentralMoment { .. }
+        | CollisionModel3::CentralMomentBulk { .. }
+        | CollisionModel3::ReducedCumulant { .. } => {
+            moment::collide_moment_tile(input, output, solid_mask, model, force_for_lane)
+        }
+    }
+}
+
+pub(super) fn prepare_masked_tile(
+    input: &TileInput<'_>,
+    solid_mask: u64,
+    force_for_lane: impl Fn(usize) -> [f64; 3],
+) -> Result<MaskedTileMacros, (usize, CollisionError3)> {
+    if solid_mask == 0 {
+        if let Some(macros) = prepare_unmasked_tile_fast(input, &force_for_lane) {
+            return Ok(macros);
+        }
+    }
+    prepare_masked_tile_scalar(input, solid_mask, force_for_lane)
+}
+
+#[inline(always)]
+fn accum_dir<const EX: i8, const EY: i8, const EZ: i8>(
+    slice: &[f64; TILE_CELLS],
+    rho: &mut [f64; TILE_CELLS],
+    mx: &mut [f64; TILE_CELLS],
+    my: &mut [f64; TILE_CELLS],
+    mz: &mut [f64; TILE_CELLS],
+) {
+    for lane in 0..TILE_CELLS {
+        let v = slice[lane];
+        rho[lane] += v;
+        if EX == 1 {
+            mx[lane] += v;
+        } else if EX == -1 {
+            mx[lane] -= v;
+        }
+        if EY == 1 {
+            my[lane] += v;
+        } else if EY == -1 {
+            my[lane] -= v;
+        }
+        if EZ == 1 {
+            mz[lane] += v;
+        } else if EZ == -1 {
+            mz[lane] -= v;
+        }
+    }
+}
+
+/// Contiguous direction-outer, lane-inner macroscopic reduction for all-fluid
+/// tiles (`solid_mask == 0`). Preserves the exact ascending-direction sum order
+/// for density and momentum on every lane while enabling contiguous SIMD loads
+/// and vector division. Because IEEE-754 summation propagates any `NaN` or
+/// `±Inf` input into `rho[lane]`, verifying `rho[lane].is_finite() && rho[lane] > 0.0`
+/// proves all 19 incoming populations were finite; any refusal falls back to
+/// [`prepare_masked_tile_scalar`] so the exact canonical first
+/// `(lane, CollisionError3)` is reported.
+fn prepare_unmasked_tile_fast(
+    input: &TileInput<'_>,
+    force_for_lane: &impl Fn(usize) -> [f64; 3],
+) -> Option<MaskedTileMacros> {
+    let mut force = [[0.0; TILE_CELLS]; 3];
+    let mut forced_mask = 0u64;
+    let mut all_ok = true;
+    for lane in 0..TILE_CELLS {
+        let lane_force = force_for_lane(lane);
+        all_ok &=
+            lane_force[0].is_finite() & lane_force[1].is_finite() & lane_force[2].is_finite();
+        force[0][lane] = lane_force[0];
+        force[1][lane] = lane_force[1];
+        force[2][lane] = lane_force[2];
+        if lane_force[0] != 0.0 || lane_force[1] != 0.0 || lane_force[2] != 0.0 {
+            forced_mask |= 1u64 << lane;
+        }
+    }
+
+    let mut rho = [0.0; TILE_CELLS];
+    let mut mom_x = [0.0; TILE_CELLS];
+    let mut mom_y = [0.0; TILE_CELLS];
+    let mut mom_z = [0.0; TILE_CELLS];
+
+    // Exact ascending E3[0..19] order, reading each 512-byte direction slice once.
+    accum_dir::<0, 0, 0>(input[0], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<1, 0, 0>(input[1], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<-1, 0, 0>(input[2], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<0, 1, 0>(input[3], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<0, -1, 0>(input[4], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<0, 0, 1>(input[5], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<0, 0, -1>(input[6], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<1, 1, 0>(input[7], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<-1, -1, 0>(input[8], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<1, -1, 0>(input[9], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<-1, 1, 0>(input[10], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<1, 0, 1>(input[11], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<-1, 0, -1>(input[12], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<1, 0, -1>(input[13], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<-1, 0, 1>(input[14], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<0, 1, 1>(input[15], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<0, -1, -1>(input[16], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<0, 1, -1>(input[17], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+    accum_dir::<0, -1, 1>(input[18], &mut rho, &mut mom_x, &mut mom_y, &mut mom_z);
+
+    let mut velocity = [[0.0; TILE_CELLS]; 3];
+    for lane in 0..TILE_CELLS {
+        let lane_rho = rho[lane];
+        all_ok &= lane_rho.is_finite() & (lane_rho > 0.0);
+        let ux = (mom_x[lane] + 0.5 * force[0][lane]) / lane_rho;
+        let uy = (mom_y[lane] + 0.5 * force[1][lane]) / lane_rho;
+        let uz = (mom_z[lane] + 0.5 * force[2][lane]) / lane_rho;
+        all_ok &= ux.is_finite() & uy.is_finite() & uz.is_finite();
+        velocity[0][lane] = ux;
+        velocity[1][lane] = uy;
+        velocity[2][lane] = uz;
+    }
+
+    all_ok.then_some(MaskedTileMacros {
+        rho,
+        velocity,
+        force,
+        forced_mask,
+    })
+}
+
+fn prepare_masked_tile_scalar(
+    input: &TileInput<'_>,
+    solid_mask: u64,
+    force_for_lane: impl Fn(usize) -> [f64; 3],
+) -> Result<MaskedTileMacros, (usize, CollisionError3)> {
+    let mut rho = [1.0; TILE_CELLS];
+    let mut velocity = [[0.0; TILE_CELLS]; 3];
+    let mut force = [[0.0; TILE_CELLS]; 3];
+    let mut forced_mask = 0u64;
+    for lane in 0..TILE_CELLS {
+        if solid_mask & (1u64 << lane) != 0 {
+            continue;
+        }
+        let lane_force = force_for_lane(lane);
+        for (axis, value) in lane_force.into_iter().enumerate() {
+            if !value.is_finite() {
+                return Err((lane, CollisionError3::NonFiniteForce { axis, value }));
+            }
+            force[axis][lane] = value;
+        }
+        let mut lane_rho = 0.0;
+        let mut momentum = [0.0; 3];
+        for direction in 0..Q3 {
+            let value = input[direction][lane];
+            if !value.is_finite() {
+                return Err((
+                    lane,
+                    CollisionError3::NonFinitePopulation { direction, value },
+                ));
+            }
+            lane_rho += value;
+            momentum[0] += f64::from(E3[direction].0) * value;
+            momentum[1] += f64::from(E3[direction].1) * value;
+            momentum[2] += f64::from(E3[direction].2) * value;
+        }
+        if !(lane_rho.is_finite() && lane_rho > 0.0) {
+            return Err((lane, CollisionError3::NonPositiveDensity { rho: lane_rho }));
+        }
+        rho[lane] = lane_rho;
+        for axis in 0..3 {
+            let value = (momentum[axis] + 0.5 * lane_force[axis]) / lane_rho;
+            if !value.is_finite() {
+                return Err((lane, CollisionError3::NonFiniteVelocity { axis, value }));
+            }
+            velocity[axis][lane] = value;
+        }
+        if lane_force[0] != 0.0 || lane_force[1] != 0.0 || lane_force[2] != 0.0 {
+            forced_mask |= 1u64 << lane;
+        }
+    }
+    Ok(MaskedTileMacros {
+        rho,
+        velocity,
+        force,
+        forced_mask,
+    })
+}
+
+#[cfg_attr(
+    not(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64"))),
+    allow(dead_code)
+)]
+pub(super) fn validate_masked_output(
+    output: &TileOutput<'_>,
+    solid_mask: u64,
+) -> Result<(), (usize, CollisionError3)> {
+    if solid_mask == 0 {
+        let mut all_finite = true;
+        for direction in 0..Q3 {
+            for &value in output[direction].iter() {
+                all_finite &= value.is_finite();
+            }
+        }
+        if all_finite {
+            return Ok(());
+        }
+    }
+    for lane in 0..TILE_CELLS {
+        if solid_mask & (1u64 << lane) != 0 {
+            continue;
+        }
+        for direction in 0..Q3 {
+            let value = output[direction][lane];
+            if !value.is_finite() {
+                return Err((lane, CollisionError3::NonFiniteOutput { direction, value }));
+            }
+        }
+    }
+    Ok(())
 }
 
 static DISPATCH: OnceLock<Dispatch> = OnceLock::new();

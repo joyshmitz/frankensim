@@ -12,16 +12,17 @@ use core::cell::{Cell, RefCell};
 use core::f64::consts::TAU;
 use core::fmt;
 
-use fs_adjoint::{AdjointReport, ift_gradient_matfree};
+use fs_adjoint::{AdjointReport, FallibleAdjointError, ift_gradient_matfree_fallible};
 use fs_exec::Cx;
 use fs_la::eigen_complex::{EigError, LuComplexError, eig_with_cancel, lu_complex_with_cancel};
 use fs_math::c64::C64;
 use fs_orbit::{
-    HbAnchor, HbBudget, HbScales, OrbitError, OrbitProblem, ScaledHbOrbit, solve_hb_scaled_seeded,
+    FallibleOrbitError, FallibleOrbitProblem, HbAnchor, HbBudget, HbScales, OrbitError,
+    ScaledHbOrbit, solve_hb_fallible_scaled_seeded,
 };
 use fs_solver::{
-    FallibleNewtonError, FallibleNonlinearProblem, GmresState, LinearOp, NewtonKrylovConfig,
-    solve_fallible_newton_krylov,
+    FallibleGmresError, FallibleLinearOp, FallibleNewtonError, FallibleNonlinearProblem,
+    NewtonKrylovConfig, solve_fallible_gmres, solve_fallible_newton_krylov,
 };
 
 use super::{Checkpoint, CheckpointError, Phase, System, SystemError};
@@ -531,6 +532,31 @@ pub struct PeriodicHbSolution {
     pub probe_dt_s: f64,
 }
 
+/// Snapshot budget for Griewank–Walther Revolve binomial checkpointing inside
+/// [`System::trajectory_adjoint`], matching the optimal capacity recurrence of
+/// `fs_ad::revolve::{beta, binomial_reevals}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointBudget {
+    /// Maximum number of accepted-state [`Checkpoint`] snapshots held
+    /// simultaneously during the reverse sweep (including the root snapshot `x_0`).
+    ///
+    /// - Must be `>= 1` for single-step trajectories (`steps == 1`) and `>= 2`
+    ///   for multi-step trajectories (`steps >= 2`, root + active step).
+    /// - When `max_snapshots >= steps`, full-storage checkpointing is used with
+    ///   zero forward recomputations.
+    /// - When `max_snapshots < steps`, the sweep achieves the proven minimum
+    ///   `r * L - beta(s + 1, r - 1)` recomputations for `s = max_snapshots - 1`.
+    pub max_snapshots: usize,
+}
+
+impl CheckpointBudget {
+    /// Construct a binomial checkpoint budget capped at `max_snapshots` live states.
+    #[must_use]
+    pub const fn new(max_snapshots: usize) -> Self {
+        Self { max_snapshots }
+    }
+}
+
 /// Controls for matrix-free tangent and IFT adjoint sensitivity solves.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SensitivityConfig {
@@ -544,6 +570,20 @@ pub struct SensitivityConfig {
     /// When `true` on single-step sensitivity drivers, keep the accepted step
     /// published; when `false` (default), restore the pre-step checkpoint.
     pub commit_step: bool,
+    /// Optional Revolve binomial checkpoint snapshot budget for
+    /// [`System::trajectory_adjoint`]. `None` (default) retains every step's
+    /// snapshot (`O(T)` memory, zero recomputation).
+    pub checkpoint_budget: Option<CheckpointBudget>,
+}
+
+impl SensitivityConfig {
+    /// Enable Revolve binomial checkpointing capped at `max_snapshots`
+    /// simultaneously held accepted-state snapshots.
+    #[must_use]
+    pub const fn with_checkpoint_budget(mut self, max_snapshots: usize) -> Self {
+        self.checkpoint_budget = Some(CheckpointBudget { max_snapshots });
+        self
+    }
 }
 
 impl Default for SensitivityConfig {
@@ -553,6 +593,7 @@ impl Default for SensitivityConfig {
             max_gmres_cycles: 20,
             state_fd_eps: 1.0e-5,
             commit_step: false,
+            checkpoint_budget: None,
         }
     }
 }
@@ -616,6 +657,25 @@ pub struct TrajectoryStepPartials {
     pub dj_db: Vec<f64>,
 }
 
+/// Observation differentiated at the last retained time of a trajectory.
+#[derive(Clone, Copy)]
+pub enum TrajectoryObservation<'a> {
+    /// Gradient of a terminal objective with respect to the final state.
+    Terminal(&'a [f64]),
+    /// Evaluate a pure function of the accepted terminal state once and
+    /// write its gradient in state-map order to the zeroed slice. Any
+    /// parameters outside that state must be fixed during differentiation.
+    Derived(&'a dyn Fn(&System, &mut [f64]) -> Result<f64, AnalysisError>),
+    /// First-order sensor initialized from the observed state. Each
+    /// accepted step holds its endpoint reading over the elapsed interval.
+    FirstOrder {
+        /// Coordinate of the observed state in the caller's state map.
+        slot: usize,
+        /// Positive finite sensor time constant [s].
+        tau_s: f64,
+    },
+}
+
 /// Result of a checkpointed reverse-mode trajectory adjoint sweep.
 #[derive(Debug, Clone)]
 pub struct TrajectoryAdjointResult {
@@ -625,6 +685,9 @@ pub struct TrajectoryAdjointResult {
     pub step_dts_s: Vec<f64>,
     /// Terminal state `x_N` reached at the end of the primal rollout.
     pub final_state: Vec<f64>,
+    /// Derived or filtered reading. A bare terminal gradient specifies no
+    /// value. The physical `final_state` retains its original coordinates.
+    pub observed_value: Option<f64>,
     /// Total gradient `dJ / d x_0` with respect to the initial accepted state.
     pub grad_initial_state: Vec<f64>,
     /// Total gradient `dJ / d b_k` with respect to each step's boundary vector.
@@ -633,6 +696,13 @@ pub struct TrajectoryAdjointResult {
     pub grad_boundary_total: Vec<f64>,
     /// Per-step IFT adjoint solver reports from `fs_adjoint::ift_gradient_matfree`.
     pub step_reports: Vec<AdjointReport>,
+    /// Peak simultaneously held accepted-state [`Checkpoint`] snapshots during
+    /// the sweep (`<= max_snapshots` when [`CheckpointBudget`] is enabled).
+    pub peak_checkpoints: usize,
+    /// Extra primal forward step evaluations executed to recompute unstored
+    /// checkpoints (`0` for full storage; exact Griewank–Walther binomial optimum
+    /// `r * L - beta(s + 1, r - 1)` when `max_snapshots < steps`).
+    pub forward_recomputations: u64,
 }
 
 /// Unified analysis dispatch request so one entry point switches analysis on an
@@ -733,25 +803,21 @@ pub enum AnalysisOutcome {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-struct SystemInterfaceOp<'a, 'cx> {
+struct SystemInterfaceOp<'a> {
     system: &'a System,
-    old_states: &'a [Box<dyn core::any::Any>],
+    old_states: &'a [crate::erased::StateSlot],
     dt_s: f64,
     inputs: &'a [f64],
     outputs: &'a [f64],
-    cx: &'a Cx<'cx>,
-    cancelled: Cell<bool>,
-    error: RefCell<Option<AnalysisError>>,
 }
 
-impl<'a, 'cx> SystemInterfaceOp<'a, 'cx> {
-    fn new(
+impl<'a> SystemInterfaceOp<'a> {
+    const fn new(
         system: &'a System,
-        old_states: &'a [Box<dyn core::any::Any>],
+        old_states: &'a [crate::erased::StateSlot],
         dt_s: f64,
         inputs: &'a [f64],
         outputs: &'a [f64],
-        cx: &'a Cx<'cx>,
     ) -> Self {
         Self {
             system,
@@ -759,42 +825,36 @@ impl<'a, 'cx> SystemInterfaceOp<'a, 'cx> {
             dt_s,
             inputs,
             outputs,
-            cx,
-            cancelled: Cell::new(false),
-            error: RefCell::new(None),
         }
     }
 
-    fn latch_refusal(&self, node: usize, error: crate::erased::OwnerError) {
-        if self.cx.is_cancel_requested() {
-            self.cancelled.set(true);
-        } else if self.error.borrow().is_none() {
-            *self.error.borrow_mut() = Some(AnalysisError::System(SystemError::Component {
+    fn map_node_error(
+        &self,
+        node: usize,
+        error: crate::erased::OwnerError,
+        cx: &Cx<'_>,
+    ) -> AnalysisError {
+        if cx.is_cancel_requested() {
+            AnalysisError::Cancelled
+        } else {
+            AnalysisError::System(SystemError::Component {
                 node: self.system.names[node].clone(),
                 phase: Phase::Propose,
                 error,
-            }));
+            })
         }
-    }
-
-    fn check_status(&self) -> Result<(), AnalysisError> {
-        if self.cancelled.get() || self.cx.is_cancel_requested() {
-            return Err(AnalysisError::Cancelled);
-        }
-        if let Some(err) = self.error.borrow_mut().take() {
-            return Err(err);
-        }
-        Ok(())
     }
 
     /// Evaluate `dy = (df / du) v` across all nodes using exact `PortTangent::jvp`.
-    fn forward_port_jvp(&self, v: &[f64], dy: &mut [f64]) -> Result<(), AnalysisError> {
+    fn forward_port_jvp(
+        &self,
+        v: &[f64],
+        dy: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), AnalysisError> {
         dy.fill(0.0);
         for node in 0..self.system.nodes.len() {
-            if self.cx.is_cancel_requested() {
-                self.cancelled.set(true);
-                return Err(AnalysisError::Cancelled);
-            }
+            cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
             let inp_r = self.system.node_inputs(node);
             let out_r = self.system.node_outputs(node);
             if inp_r.is_empty() || out_r.is_empty() {
@@ -807,31 +867,23 @@ impl<'a, 'cx> SystemInterfaceOp<'a, 'cx> {
                     &self.inputs[inp_r.clone()],
                     &v[inp_r],
                     &mut dy[out_r],
-                    self.cx,
+                    cx,
                 )
-                .map_err(|err| {
-                    if self.cx.is_cancel_requested() {
-                        AnalysisError::Cancelled
-                    } else {
-                        AnalysisError::System(SystemError::Component {
-                            node: self.system.names[node].clone(),
-                            phase: Phase::Propose,
-                            error: err,
-                        })
-                    }
-                })?;
+                .map_err(|err| self.map_node_error(node, err, cx))?;
         }
         Ok(())
     }
 
     /// Evaluate `bar_u = (df / du)^T bar_y` across all nodes using exact `PortTangent::vjp`.
-    fn reverse_port_vjp(&self, bar_y: &[f64], bar_u: &mut [f64]) -> Result<(), AnalysisError> {
+    fn reverse_port_vjp(
+        &self,
+        bar_y: &[f64],
+        bar_u: &mut [f64],
+        cx: &Cx<'_>,
+    ) -> Result<(), AnalysisError> {
         bar_u.fill(0.0);
         for node in 0..self.system.nodes.len() {
-            if self.cx.is_cancel_requested() {
-                self.cancelled.set(true);
-                return Err(AnalysisError::Cancelled);
-            }
+            cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
             let inp_r = self.system.node_inputs(node);
             let out_r = self.system.node_outputs(node);
             if inp_r.is_empty() || out_r.is_empty() {
@@ -844,19 +896,9 @@ impl<'a, 'cx> SystemInterfaceOp<'a, 'cx> {
                     &self.inputs[inp_r.clone()],
                     &bar_y[out_r],
                     &mut bar_u[inp_r],
-                    self.cx,
+                    cx,
                 )
-                .map_err(|err| {
-                    if self.cx.is_cancel_requested() {
-                        AnalysisError::Cancelled
-                    } else {
-                        AnalysisError::System(SystemError::Component {
-                            node: self.system.names[node].clone(),
-                            phase: Phase::Propose,
-                            error: err,
-                        })
-                    }
-                })?;
+                .map_err(|err| self.map_node_error(node, err, cx))?;
         }
         Ok(())
     }
@@ -876,41 +918,17 @@ impl<'a, 'cx> SystemInterfaceOp<'a, 'cx> {
     }
 }
 
-impl LinearOp for SystemInterfaceOp<'_, '_> {
+impl FallibleLinearOp for SystemInterfaceOp<'_> {
+    type Error = AnalysisError;
+
     fn n(&self) -> usize {
         self.inputs.len()
     }
 
-    fn apply(&self, x: &[f64], y: &mut [f64]) {
-        if self.cancelled.get() || self.cx.is_cancel_requested() {
-            self.cancelled.set(true);
-            y.fill(f64::NAN);
-            return;
-        }
-        if self.error.borrow().is_some() {
-            y.fill(f64::NAN);
-            return;
-        }
+    fn apply(&self, x: &[f64], y: &mut [f64], cx: &Cx<'_>) -> Result<(), Self::Error> {
+        cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
         let mut dy = vec![0.0_f64; self.outputs.len()];
-        for node in 0..self.system.nodes.len() {
-            let inp_r = self.system.node_inputs(node);
-            let out_r = self.system.node_outputs(node);
-            if inp_r.is_empty() || out_r.is_empty() {
-                continue;
-            }
-            if let Err(err) = self.system.nodes[node].jvp(
-                self.old_states[node].as_ref(),
-                self.dt_s,
-                &self.inputs[inp_r.clone()],
-                &x[inp_r],
-                &mut dy[out_r],
-                self.cx,
-            ) {
-                self.latch_refusal(node, err);
-                y.fill(f64::NAN);
-                return;
-            }
-        }
+        self.forward_port_jvp(x, &mut dy, cx)?;
         let mut grad = Vec::new();
         for i in 0..self.inputs.len() {
             self.system.drivers[i].gradient(self.outputs, &mut grad);
@@ -920,43 +938,19 @@ impl LinearOp for SystemInterfaceOp<'_, '_> {
             }
             y[i] = x[i] - d_target;
         }
+        Ok(())
     }
 
-    fn apply_transpose(&self, x: &[f64], y: &mut [f64]) {
-        if self.cancelled.get() || self.cx.is_cancel_requested() {
-            self.cancelled.set(true);
-            y.fill(f64::NAN);
-            return;
-        }
-        if self.error.borrow().is_some() {
-            y.fill(f64::NAN);
-            return;
-        }
+    fn apply_transpose(&self, x: &[f64], y: &mut [f64], cx: &Cx<'_>) -> Result<(), Self::Error> {
+        cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
         let mut bar_y = vec![0.0_f64; self.outputs.len()];
         self.scatter_driver_transpose(x, &mut bar_y);
         let mut bar_u = vec![0.0_f64; self.inputs.len()];
-        for node in 0..self.system.nodes.len() {
-            let inp_r = self.system.node_inputs(node);
-            let out_r = self.system.node_outputs(node);
-            if inp_r.is_empty() || out_r.is_empty() {
-                continue;
-            }
-            if let Err(err) = self.system.nodes[node].vjp(
-                self.old_states[node].as_ref(),
-                self.dt_s,
-                &self.inputs[inp_r.clone()],
-                &bar_y[out_r],
-                &mut bar_u[inp_r],
-                self.cx,
-            ) {
-                self.latch_refusal(node, err);
-                y.fill(f64::NAN);
-                return;
-            }
-        }
+        self.reverse_port_vjp(&bar_y, &mut bar_u, cx)?;
         for i in 0..self.inputs.len() {
             y[i] = x[i] - bar_u[i];
         }
+        Ok(())
     }
 }
 
@@ -966,7 +960,7 @@ fn l2_norm(v: &[f64]) -> f64 {
 
 fn clamp_perturbation(base: f64, eps: f64) -> f64 {
     let raw = eps * base.abs().max(1.0);
-    if base > 0.0 && raw >= 0.25 * base {
+    if base > raw && raw >= 0.25 * base {
         0.25 * base
     } else {
         raw
@@ -1166,7 +1160,7 @@ impl System {
         let Some(slot) = self.accepted.get_mut(node.0) else {
             return Err(CheckpointError::Image);
         };
-        let Some(typed) = slot.downcast_mut::<S>() else {
+        let Some(typed) = slot.as_mut().downcast_mut::<S>() else {
             return Err(CheckpointError::State {
                 node: self.names[node.0].clone(),
                 source: self.nodes[node.0]
@@ -1400,8 +1394,7 @@ impl System {
     ) -> Result<StationarySolution, AnalysisError> {
         self.check_analysis_capabilities(AnalysisKind::Stationary)?;
         let n = state_map.dim();
-        if n == 0
-            || !config.probe_dt_s.is_finite()
+        if !config.probe_dt_s.is_finite()
             || config.probe_dt_s <= 0.0
             || !config.absolute_tolerance.is_finite()
             || config.absolute_tolerance <= 0.0
@@ -1412,26 +1405,52 @@ impl System {
             || config.fd_eps <= 0.0
         {
             return Err(AnalysisError::Invalid {
-                what: "stationary solve requires positive state dim, probe_dt_s, tolerances, fd_eps, and max_iterations",
+                what: "stationary solve requires positive probe_dt_s, tolerances, fd_eps, and max_iterations",
             });
         }
         cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
 
         let checkpoint = self.checkpoint()?;
         let saved_policy = self.solver_policy;
+        if n == 0 {
+            self.set_solver_policy(BlockSolverPolicy::MonolithicNewtonKrylov(config.monolithic));
+            let res = self.step_diagnosed(config.probe_dt_s, cx);
+            self.set_solver_policy(saved_policy);
+            let (report, diag) = res.map_err(|(e, _)| {
+                let _ = self.restore(&checkpoint);
+                AnalysisError::from(e)
+            })?;
+            if !diag.residual_l2.is_finite() {
+                let _ = self.restore(&checkpoint);
+                return Err(AnalysisError::NotConverged {
+                    analysis: AnalysisKind::Stationary,
+                    iterations: report.iterations as usize,
+                    residual: diag.residual_l2,
+                });
+            }
+            let (eq_in, eq_out) = (self.accepted_inputs.clone(), self.accepted_outputs.clone());
+            self.restore(&checkpoint)?;
+            if config.commit {
+                self.accepted_inputs.copy_from_slice(&eq_in);
+                self.accepted_outputs.copy_from_slice(&eq_out);
+            }
+            return Ok(StationarySolution {
+                state: Vec::new(),
+                inputs: eq_in,
+                outputs: eq_out,
+                residual_norm: diag.residual_l2,
+                iterations: report.iterations as usize,
+                residual_calls: 1,
+                jacobian_calls: 0,
+            });
+        }
         let mut x0 = vec![0.0_f64; n];
         state_map.read(self, &mut x0)?;
 
-        // Use monolithic StageResidual solve on looped blocks whenever every
-        // looped node declares at least one stage unknown.
-        let all_looped_have_unknowns = self.blocks.iter().filter(|b| b.looped()).all(|b| {
-            b.nodes
-                .iter()
-                .all(|&node| self.nodes[node].stage_unknowns() > 0)
-        });
-        if all_looped_have_unknowns {
-            self.set_solver_policy(BlockSolverPolicy::MonolithicNewtonKrylov(config.monolithic));
-        }
+        // Capability admission above covers every owner, including algebraic
+        // ones whose residual has no internal unknowns. Their port equations
+        // remain part of the same monolithic solve.
+        self.set_solver_policy(BlockSolverPolicy::MonolithicNewtonKrylov(config.monolithic));
 
         struct StationaryState<'a, S: StateMap + ?Sized> {
             system: RefCell<&'a mut System>,
@@ -1552,8 +1571,12 @@ impl System {
             relative_tolerance: config.relative_tolerance,
             linear_restart: config.linear_restart.max(n).min(64),
             max_linear_cycles: config.max_linear_cycles,
-            forcing_minimum: 1.0e-13,
-            forcing_maximum: 1.0e-6,
+            // Central-FD JFNK on `(Phi_dt(x) - x) / dt` has linearity floor
+            // `O(eps_mach / (dt * fd_eps))`; keep the Eisenstat-Walker forcing
+            // floor above that cancellation noise while still achieving >= 1e4
+            // residual reduction per Newton step.
+            forcing_minimum: 1.0e-4,
+            forcing_maximum: 1.0e-3,
             ..NewtonKrylovConfig::default()
         };
 
@@ -1611,9 +1634,7 @@ impl System {
         // Capture equilibrium port values at the converged operating state.
         self.restore(&checkpoint)?;
         state_map.write(self, &sol.x)?;
-        if all_looped_have_unknowns {
-            self.set_solver_policy(BlockSolverPolicy::MonolithicNewtonKrylov(config.monolithic));
-        }
+        self.set_solver_policy(BlockSolverPolicy::MonolithicNewtonKrylov(config.monolithic));
         let step_res = self.step(config.probe_dt_s, cx);
         self.set_solver_policy(saved_policy);
         step_res?;
@@ -1954,7 +1975,7 @@ impl System {
                     mat[r * n + c_idx] = diag - C64::from_re(lin.a[r * n + c_idx]);
                 }
             }
-            let lu_c = lu_complex_with_cancel(&mat, n, || cx.is_cancel_requested()).map_err(
+            let lu_c = lu_complex_with_cancel(&mat, n, cx.cancel_predicate()).map_err(
                 |err| match err {
                     LuComplexError::Cancelled => AnalysisError::Cancelled,
                     LuComplexError::Singular { .. } => AnalysisError::Singular {
@@ -1968,7 +1989,7 @@ impl System {
                 for r in 0..n {
                     rhs[r] = C64::from_re(lin.b[r * m + k]);
                 }
-                lu_c.solve_with_cancel(&mut rhs, || cx.is_cancel_requested())
+                lu_c.solve_with_cancel(&mut rhs, cx.cancel_predicate())
                     .map_err(|_| AnalysisError::Cancelled)?;
                 for out_i in 0..p {
                     let mut acc = C64::from_re(lin.d[out_i * m + k]);
@@ -1990,21 +2011,21 @@ impl System {
                 }
             }
             let lu_d =
-                lu_complex_with_cancel(&mat, n, || cx.is_cancel_requested()).map_err(|err| {
-                    match err {
+                lu_complex_with_cancel(&mat, n, cx.cancel_predicate()).map_err(
+                    |err| match err {
                         LuComplexError::Cancelled => AnalysisError::Cancelled,
                         LuComplexError::Singular { .. } => AnalysisError::Singular {
                             analysis: AnalysisKind::Harmonic,
                             what: "discrete resolvent (exp(i omega dt) I - M_d) is singular",
                         },
-                    }
-                })?;
+                    },
+                )?;
             let mut h_d = vec![C64::ZERO; p * m];
             for k in 0..m {
                 for r in 0..n {
                     rhs[r] = C64::from_re(lin.b_d[r * m + k]);
                 }
-                lu_d.solve_with_cancel(&mut rhs, || cx.is_cancel_requested())
+                lu_d.solve_with_cancel(&mut rhs, cx.cancel_predicate())
                     .map_err(|_| AnalysisError::Cancelled)?;
                 for out_i in 0..p {
                     let mut acc = C64::from_re(lin.d_d[out_i * m + k]);
@@ -2048,7 +2069,7 @@ impl System {
         )?;
         let n = lin.state_dim;
         let a_c64: Vec<C64> = lin.a.iter().map(|&v| C64::from_re(v)).collect();
-        let eigs = eig_with_cancel(&a_c64, n, config.max_qr_sweeps, || cx.is_cancel_requested())?;
+        let eigs = eig_with_cancel(&a_c64, n, config.max_qr_sweeps, cx.cancel_predicate())?;
         let mut modes: Vec<ModalMode> = eigs
             .into_iter()
             .map(|lambda| {
@@ -2281,9 +2302,8 @@ impl System {
             }
             let _ = x_end;
             let mono_c64: Vec<C64> = monodromy.iter().map(|&v| C64::from_re(v)).collect();
-            let mut floquet = eig_with_cancel(&mono_c64, n, config.max_qr_sweeps, || {
-                cx.is_cancel_requested()
-            })?;
+            let mut floquet =
+                eig_with_cancel(&mono_c64, n, config.max_qr_sweeps, cx.cancel_predicate())?;
             floquet.sort_by(|a, b| {
                 b.abs()
                     .total_cmp(&a.abs())
@@ -2358,31 +2378,29 @@ impl System {
         };
 
         struct SystemOrbitAdapter<'a, 'cx, S: StateMap + ?Sized> {
-            system: RefCell<&'a mut System>,
+            system: &'a mut System,
             checkpoint: &'a Checkpoint,
             state_map: &'a S,
             dim: usize,
             probe_dt_s: f64,
             autonomous: bool,
             cx: &'a Cx<'cx>,
-            error: RefCell<Option<AnalysisError>>,
         }
 
-        impl<S: StateMap + ?Sized> OrbitProblem for SystemOrbitAdapter<'_, '_, S> {
+        impl<S: StateMap + ?Sized> FallibleOrbitProblem for SystemOrbitAdapter<'_, '_, S> {
+            type Error = AnalysisError;
+
             fn dim(&self) -> usize {
                 self.dim
             }
 
-            fn island(&self, t: f64, x: &[f64], out: &mut [f64]) {
-                if self.cx.is_cancel_requested() {
-                    *self.error.borrow_mut() = Some(AnalysisError::Cancelled);
-                    out.fill(f64::NAN);
-                    return;
-                }
-                if self.error.borrow().is_some() {
-                    out.fill(f64::NAN);
-                    return;
-                }
+            fn try_island(
+                &mut self,
+                t: f64,
+                x: &[f64],
+                out: &mut [f64],
+            ) -> Result<(), Self::Error> {
+                self.cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
                 let eval_rate =
                     |sys: &mut System, dt: f64| -> Result<(Vec<f64>, f64), AnalysisError> {
                         sys.restore(self.checkpoint)?;
@@ -2398,33 +2416,21 @@ impl System {
                         }
                         Ok((x_next, rep.dt_s))
                     };
-                let mut sys = self.system.borrow_mut();
-                match eval_rate(&mut sys, self.probe_dt_s) {
-                    Ok((d_full, dt1)) => match eval_rate(&mut sys, 0.5 * dt1) {
-                        Ok((d_half, dt2)) => {
-                            let denom = dt1 - dt2;
-                            if denom > 0.0 {
-                                // General O(dt^2) Richardson extrapolation valid even if `limit_dt_s`
-                                // shortened `dt1` or `dt2` unevenly.
-                                let w_half = dt1 / denom;
-                                let w_full = dt2 / denom;
-                                for i in 0..self.dim {
-                                    out[i] = w_half * d_half[i] - w_full * d_full[i];
-                                }
-                            } else {
-                                out.copy_from_slice(&d_half);
-                            }
-                        }
-                        Err(e) => {
-                            *self.error.borrow_mut() = Some(e);
-                            out.fill(f64::NAN);
-                        }
-                    },
-                    Err(e) => {
-                        *self.error.borrow_mut() = Some(e);
-                        out.fill(f64::NAN);
+                let (d_full, dt1) = eval_rate(self.system, self.probe_dt_s)?;
+                let (d_half, dt2) = eval_rate(self.system, 0.5 * dt1)?;
+                let denom = dt1 - dt2;
+                if denom > 0.0 {
+                    // General O(dt^2) Richardson extrapolation valid even if `limit_dt_s`
+                    // shortened `dt1` or `dt2` unevenly.
+                    let w_half = dt1 / denom;
+                    let w_full = dt2 / denom;
+                    for i in 0..self.dim {
+                        out[i] = w_half * d_half[i] - w_full * d_full[i];
                     }
+                } else {
+                    out.copy_from_slice(&d_half);
                 }
+                Ok(())
             }
 
             fn autonomous(&self) -> bool {
@@ -2432,34 +2438,32 @@ impl System {
             }
         }
 
-        let adapter = SystemOrbitAdapter {
-            system: RefCell::new(self),
+        let mut adapter = SystemOrbitAdapter {
+            system: self,
             checkpoint: &checkpoint,
             state_map,
             dim: n,
             probe_dt_s: config.probe_dt_s,
             autonomous: matches!(config.anchor, HbAnchor::Autonomous { .. }),
             cx,
-            error: RefCell::new(None),
         };
-        let hb_res = solve_hb_scaled_seeded(
-            &adapter,
+        let hb_res = solve_hb_fallible_scaled_seeded(
+            &mut adapter,
             config.anchor,
             seed,
             &config.budget,
             &config.scales,
         );
-        let latched = adapter.error.borrow_mut().take();
-        drop(adapter);
 
         let _ = self.restore(&checkpoint);
         if cx.is_cancel_requested() {
             return Err(AnalysisError::Cancelled);
         }
-        if let Some(err) = latched {
-            return Err(err);
-        }
-        let orbit = hb_res?;
+        let orbit = match hb_res {
+            Ok(orbit) => orbit,
+            Err(FallibleOrbitError::Problem(err)) => return Err(err),
+            Err(FallibleOrbitError::Orbit(err)) => return Err(err.into()),
+        };
         Ok(PeriodicHbSolution {
             orbit,
             probe_dt_s: config.probe_dt_s,
@@ -2522,7 +2526,6 @@ impl System {
             report.dt_s,
             &self.accepted_inputs,
             &self.accepted_outputs,
-            cx,
         );
 
         let solve_res = (|| -> Result<StepTangentSensitivity, AnalysisError> {
@@ -2530,26 +2533,39 @@ impl System {
                 (vec![0.0_f64; n_in], 0, 0.0)
             } else {
                 let restart = n_in.clamp(1, 30);
-                let mut gmres = GmresState::new(&rhs, restart);
-                let rep = gmres.run(
+                let sol = solve_fallible_gmres(
                     &op,
                     &rhs,
+                    restart,
                     config.gmres_tolerance,
                     config.max_gmres_cycles,
                     false,
-                );
-                op.check_status()?;
-                if !rep.converged || !gmres.x.iter().all(|v| v.is_finite()) {
+                    cx,
+                )
+                .map_err(|err| match err {
+                    FallibleGmresError::Cancelled => AnalysisError::Cancelled,
+                    FallibleGmresError::Operator(owner) => owner,
+                    FallibleGmresError::NonFiniteOperator { .. }
+                    | FallibleGmresError::NonFiniteRhs { .. } => AnalysisError::Singular {
+                        analysis: AnalysisKind::TangentSensitivity,
+                        what: "tangent GMRES encountered non-finite operator or rhs",
+                    },
+                    FallibleGmresError::InvalidConfig(what) => AnalysisError::Invalid { what },
+                    FallibleGmresError::Dimension { .. } => AnalysisError::Invalid {
+                        what: "tangent GMRES dimension mismatch",
+                    },
+                })?;
+                if !sol.report.converged || !sol.x.iter().all(|v| v.is_finite()) {
                     return Err(AnalysisError::NotConverged {
                         analysis: AnalysisKind::TangentSensitivity,
-                        iterations: rep.iters,
-                        residual: rep.rel_residual,
+                        iterations: sol.report.iters,
+                        residual: sol.report.rel_residual,
                     });
                 }
-                (gmres.x, rep.iters, rep.rel_residual)
+                (sol.x, sol.report.iters, sol.report.rel_residual)
             };
             let mut d_outputs = vec![0.0_f64; self.outputs.len()];
-            op.forward_port_jvp(&d_inputs, &mut d_outputs)?;
+            op.forward_port_jvp(&d_inputs, &mut d_outputs, cx)?;
             Ok(StepTangentSensitivity {
                 dt_s: report.dt_s,
                 d_inputs,
@@ -2646,7 +2662,6 @@ impl System {
             report.dt_s,
             &self.accepted_inputs,
             &self.accepted_outputs,
-            cx,
         );
 
         let solve_res = (|| -> Result<StepAdjointSensitivity, AnalysisError> {
@@ -2654,7 +2669,7 @@ impl System {
             // rhs = dj_du + (df/du)^T dj_dy.
             let mut rhs = vec![0.0_f64; n_in];
             if !objective.dj_dy.is_empty() {
-                op.reverse_port_vjp(&objective.dj_dy, &mut rhs)?;
+                op.reverse_port_vjp(&objective.dj_dy, &mut rhs, cx)?;
             }
             if !objective.dj_du.is_empty() {
                 for i in 0..n_in {
@@ -2662,18 +2677,14 @@ impl System {
                 }
             }
 
-            // Capture solved lambda inside the pullback passed to `ift_gradient_matfree`
-            // so ONE transposed GMRES solve produces both `dJ/db` and `lambda` / `bar_y_total`.
-            let captured_lambda: RefCell<Vec<f64>> = RefCell::new(Vec::new());
             let dr_db_t = |lambda: &[f64]| -> Vec<f64> {
-                *captured_lambda.borrow_mut() = lambda.to_vec();
                 boundary_map
                     .iter()
                     .map(|&(_, _, inp_idx)| -lambda[inp_idx])
                     .collect()
             };
 
-            let (boundary_gradient, adj_report) = if n_in == 0 {
+            let (boundary_gradient, adjoint_inputs, adj_report) = if n_in == 0 {
                 let g = if objective.dj_db.is_empty() {
                     vec![0.0_f64; n_b]
                 } else {
@@ -2681,6 +2692,7 @@ impl System {
                 };
                 (
                     g,
+                    Vec::new(),
                     AdjointReport {
                         iters: 0,
                         adjoint_residual: 0.0,
@@ -2688,17 +2700,38 @@ impl System {
                     },
                 )
             } else {
-                ift_gradient_matfree(
+                let sol = ift_gradient_matfree_fallible(
                     &op,
                     &rhs,
                     &objective.dj_db,
                     &dr_db_t,
                     config.gmres_tolerance,
                     config.max_gmres_cycles,
+                    cx,
                 )
+                .map_err(|err| match err {
+                    FallibleAdjointError::Gmres(FallibleGmresError::Cancelled) => {
+                        AnalysisError::Cancelled
+                    }
+                    FallibleAdjointError::Gmres(FallibleGmresError::Operator(owner)) => owner,
+                    FallibleAdjointError::Gmres(
+                        FallibleGmresError::NonFiniteOperator { .. }
+                        | FallibleGmresError::NonFiniteRhs { .. },
+                    ) => AnalysisError::Singular {
+                        analysis: AnalysisKind::AdjointSensitivity,
+                        what: "adjoint GMRES encountered non-finite operator or rhs",
+                    },
+                    FallibleAdjointError::Gmres(FallibleGmresError::InvalidConfig(what)) => {
+                        AnalysisError::Invalid { what }
+                    }
+                    FallibleAdjointError::Gmres(FallibleGmresError::Dimension { .. })
+                    | FallibleAdjointError::DimensionMismatch { .. } => AnalysisError::Invalid {
+                        what: "adjoint IFT solve dimension mismatch",
+                    },
+                })?;
+                (sol.gradient, sol.lambda, sol.report)
             };
 
-            op.check_status()?;
             if !adj_report.converged || !boundary_gradient.iter().all(|v| v.is_finite()) {
                 return Err(AnalysisError::NotConverged {
                     analysis: AnalysisKind::AdjointSensitivity,
@@ -2707,7 +2740,6 @@ impl System {
                 });
             }
 
-            let adjoint_inputs = captured_lambda.into_inner();
             let mut adjoint_outputs = if objective.dj_dy.is_empty() {
                 vec![0.0_f64; n_out]
             } else {
@@ -2782,6 +2814,85 @@ impl System {
         config: SensitivityConfig,
         cx: &Cx<'_>,
     ) -> Result<TrajectoryAdjointResult, AnalysisError> {
+        self.trajectory_pullback(
+            state_map,
+            dt_s,
+            steps,
+            None,
+            None,
+            TrajectoryObservation::Terminal(terminal_dj_ds),
+            step_partials,
+            config,
+            cx,
+        )
+    }
+
+    /// Terminal-state adjoint at an absolute time [s]. Advance by
+    /// [`Self::step_toward`] and reverse the accepted intervals, including
+    /// event cuts and the last fractional step. Holds the event schedule
+    /// fixed during differentiation. Restores the initial checkpoint.
+    ///
+    /// For a sampled output, pass `Some((sample_time_s, tolerance_s))`
+    /// to stop at the first accepted time within tolerance. The original
+    /// horizon still limits the steps. An observation cannot insert a step.
+    ///
+    /// # Errors
+    /// As for [`Self::trajectory_adjoint`], also refusing an invalid endpoint
+    /// or a rollout that cannot reach it in `max_steps` accepted steps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trajectory_adjoint_to<S: StateMap + ?Sized>(
+        &mut self,
+        state_map: &S,
+        end_s: f64,
+        sample: Option<(f64, f64)>,
+        dt_max_s: f64,
+        max_steps: usize,
+        observation: TrajectoryObservation<'_>,
+        config: SensitivityConfig,
+        cx: &Cx<'_>,
+    ) -> Result<TrajectoryAdjointResult, AnalysisError> {
+        if !end_s.is_finite() || end_s <= self.time_s() {
+            return Err(AnalysisError::Invalid {
+                what: "trajectory endpoint must be finite and after the initial time",
+            });
+        }
+        if let Some((at, tol)) = sample
+            && !(at.is_finite()
+                && tol.is_finite()
+                && tol >= 0.0
+                && at - self.time_s() > tol
+                && at - end_s <= tol)
+        {
+            return Err(AnalysisError::Invalid {
+                what: "trajectory sample must follow the initial time and be within the horizon",
+            });
+        }
+        self.trajectory_pullback(
+            state_map,
+            dt_max_s,
+            max_steps,
+            Some(end_s),
+            sample,
+            observation,
+            &[],
+            config,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn trajectory_pullback<S: StateMap + ?Sized>(
+        &mut self,
+        state_map: &S,
+        dt_s: f64,
+        steps: usize,
+        end_s: Option<f64>,
+        sample: Option<(f64, f64)>,
+        observation: TrajectoryObservation<'_>,
+        step_partials: &[TrajectoryStepPartials],
+        config: SensitivityConfig,
+        cx: &Cx<'_>,
+    ) -> Result<TrajectoryAdjointResult, AnalysisError> {
         self.check_analysis_capabilities(AnalysisKind::AdjointSensitivity)?;
         let n = state_map.dim();
         let n_in = self.inputs.len();
@@ -2791,15 +2902,30 @@ impl System {
             || steps == 0
             || !dt_s.is_finite()
             || dt_s <= 0.0
-            || terminal_dj_ds.len() != n
-            || !terminal_dj_ds.iter().all(|v| v.is_finite())
             || (!step_partials.is_empty() && step_partials.len() != steps)
             || !config.state_fd_eps.is_finite()
             || config.state_fd_eps <= 0.0
         {
             return Err(AnalysisError::Invalid {
-                what: "trajectory_adjoint requires positive dim/steps/dt_s, terminal_dj_ds of length dim, and empty or length-steps step_partials",
+                what: "trajectory_adjoint requires positive dim/steps/dt_s and empty or length-steps step_partials",
             });
+        }
+        match observation {
+            TrajectoryObservation::Terminal(seed)
+                if seed.len() != n || !seed.iter().all(|v| v.is_finite()) =>
+            {
+                return Err(AnalysisError::Invalid {
+                    what: "terminal gradient must be finite and match the state dimension",
+                });
+            }
+            TrajectoryObservation::FirstOrder { slot, tau_s }
+                if slot >= n || !tau_s.is_finite() || tau_s <= 0.0 =>
+            {
+                return Err(AnalysisError::Invalid {
+                    what: "first-order observation requires a state slot and a positive finite time constant",
+                });
+            }
+            _ => {}
         }
         for sp in step_partials {
             if (!sp.dj_ds.is_empty() && sp.dj_ds.len() != n)
@@ -2812,224 +2938,565 @@ impl System {
                 });
             }
         }
+        if let Some(budget) = config.checkpoint_budget {
+            if budget.max_snapshots == 0 {
+                return Err(AnalysisError::Invalid {
+                    what: "trajectory_adjoint checkpoint_budget.max_snapshots must be >= 1",
+                });
+            }
+            if end_s.is_none() && steps > 1 && budget.max_snapshots < 2 {
+                return Err(AnalysisError::Invalid {
+                    what: "trajectory_adjoint checkpoint_budget.max_snapshots must be >= 2 when steps > 1",
+                });
+            }
+        }
         cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
 
-        // 1. Forward primal rollout, checkpointing every accepted state.
-        let mut checkpoints = Vec::with_capacity(steps);
-        let mut step_dts_s = Vec::with_capacity(steps);
+        // An endpoint supplies a ceiling, not an allocation size. Keep the
+        // short trajectory until it actually outgrows its checkpoint budget.
+        let slots = config.checkpoint_budget.map_or(steps, |b| b.max_snapshots);
+        let reserve = if end_s.is_some() { 0 } else { steps };
+        let mut use_revolve = slots < reserve;
+        let mut tail_checkpoints = Vec::with_capacity(if use_revolve {
+            0
+        } else {
+            reserve.saturating_sub(1)
+        });
+        let mut step_dts_s = Vec::with_capacity(reserve);
         let initial_cp = self.checkpoint()?;
         let saved_bias = self.boundary_bias.clone();
 
+        let mut observed_value = None;
         let rollout_res = (|| -> Result<Vec<f64>, AnalysisError> {
-            for _ in 0..steps {
-                cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
-                checkpoints.push(self.checkpoint()?);
-                let rep = self.step(dt_s, cx)?;
-                step_dts_s.push(rep.dt_s);
-            }
             let mut final_state = vec![0.0_f64; n];
-            state_map.read(self, &mut final_state)?;
+            if let TrajectoryObservation::FirstOrder { slot, .. } = observation {
+                state_map.read(self, &mut final_state)?;
+                observed_value = Some(final_state[slot]);
+            }
+            let mut reached = end_s.is_none();
+            for k in 0..steps {
+                cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
+                if !use_revolve && k >= slots {
+                    if slots < 2 {
+                        return Err(AnalysisError::Invalid {
+                            what: "multi-step trajectory needs at least two checkpoints",
+                        });
+                    }
+                    tail_checkpoints.clear();
+                    use_revolve = true;
+                }
+                if !use_revolve && k > 0 {
+                    tail_checkpoints.push(self.checkpoint()?);
+                }
+                let before = self.time_s();
+                let rep = match end_s {
+                    Some(end) => self.step_toward(end, dt_s, cx)?,
+                    None => self.step(dt_s, cx)?,
+                };
+                step_dts_s.push(rep.dt_s);
+                if let Some(end) = end_s {
+                    let now = self.time_s();
+                    if !now.is_finite() || now <= before {
+                        return Err(AnalysisError::Invalid {
+                            what: "trajectory step made no finite clock progress",
+                        });
+                    }
+                    if let (TrajectoryObservation::FirstOrder { slot, tau_s }, Some(value)) =
+                        (observation, &mut observed_value)
+                    {
+                        state_map.read(self, &mut final_state)?;
+                        let gain = 1.0 - (-(now - before) / tau_s).exp();
+                        *value += gain * (final_state[slot] - *value);
+                        if !value.is_finite() {
+                            return Err(AnalysisError::Invalid {
+                                what: "non-finite first-order observation",
+                            });
+                        }
+                    }
+                    reached = sample.map_or(now >= end, |(at, tol)| (now - at).abs() <= tol);
+                    if reached {
+                        break;
+                    }
+                    if now >= end || sample.is_some_and(|(at, _)| now > at) {
+                        return Err(AnalysisError::Invalid {
+                            what: "trajectory sample is not an accepted step",
+                        });
+                    }
+                }
+            }
+            if !reached {
+                return Err(AnalysisError::Invalid {
+                    what: "trajectory step budget exhausted before the endpoint",
+                });
+            }
+            if observed_value.is_none() {
+                state_map.read(self, &mut final_state)?;
+            }
             Ok(final_state)
         })();
         let final_state = match rollout_res {
             Ok(s) => s,
             Err(err) => {
                 self.boundary_bias = saved_bias;
-                let _ = self.restore(&initial_cp);
+                self.restore(&initial_cp)?;
                 return Err(err);
             }
         };
 
-        // 2. Reverse sweep over checkpoints[k], k = steps-1 down to 0.
+        let steps = step_dts_s.len();
+        // 2. Reverse sweep over k = steps-1 down to 0 (full-storage or Revolve binomial checkpointing).
         let boundary_map = self.flat_boundary_map();
         let reverse_res = (|| -> Result<TrajectoryAdjointResult, AnalysisError> {
-            let mut bar_s = terminal_dj_ds.to_vec();
-            let mut grad_boundary_per_step = vec![vec![0.0_f64; n_b]; steps];
-            let mut grad_boundary_total = vec![0.0_f64; n_b];
-            let mut step_reports = Vec::with_capacity(steps);
-
-            let mut x_k = vec![0.0_f64; n];
-            let mut x_trial = vec![0.0_f64; n];
-            let mut x_plus = vec![0.0_f64; n];
-            let mut x_minus = vec![0.0_f64; n];
-
             let mut step_cfg = config;
             step_cfg.commit_step = false;
+            step_cfg.checkpoint_budget = None;
 
-            for k in (0..steps).rev() {
-                cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
-                let dt_k = step_dts_s[k];
-                let sp = step_partials.get(k);
-
-                // (a) Exact matrix-free IFT adjoint for port objective at step k.
-                self.restore(&checkpoints[k])?;
-                let obj_k = match sp {
-                    Some(p) => StepObjective {
-                        dj_du: p.dj_du.clone(),
-                        dj_dy: p.dj_dy.clone(),
-                        dj_db: p.dj_db.clone(),
-                    },
-                    None => StepObjective {
-                        dj_du: Vec::new(),
-                        dj_dy: Vec::new(),
-                        dj_db: Vec::new(),
-                    },
-                };
-                let step_adj = self.step_sensitivity_adjoint(dt_k, &obj_k, step_cfg, cx)?;
-                let mut grad_bk = step_adj.boundary_gradient;
-                step_reports.push(step_adj.report);
-
-                // (b) Pull back terminal/downstream state cotangent `bar_s` through
-                // the boundary transition `B_k = d x_{k+1} / d b_k` at checkpoint k.
-                let bar_s_nonzero = bar_s.iter().any(|&v| v != 0.0);
-                if bar_s_nonzero {
-                    self.restore(&checkpoints[k])?;
-                    self.step(dt_k, cx)?;
-                    let base_b: Vec<f64> = boundary_map
-                        .iter()
-                        .map(|&(b_idx, comp, _)| self.boundary_values[b_idx][comp])
-                        .collect();
-                    for (b_flat, &(b_idx, comp, _)) in boundary_map.iter().enumerate() {
-                        cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
-                        let eps_b = config.state_fd_eps * base_b[b_flat].abs().max(1.0);
-                        let orig = saved_bias[b_idx][comp];
-
-                        self.restore(&checkpoints[k])?;
-                        self.boundary_bias[b_idx][comp] = orig + eps_b;
-                        let rep_p = self.step(dt_k, cx)?;
-                        if (rep_p.dt_s - dt_k).abs() > 1.0e-12 * dt_k {
-                            return Err(AnalysisError::Singular {
-                                analysis: AnalysisKind::AdjointSensitivity,
-                                what: "step size shortened during trajectory boundary sensitivity probe",
+            let mut accum = TrajectoryReverseAccum {
+                bar_s: match observation {
+                    TrajectoryObservation::Terminal(seed) => seed.to_vec(),
+                    TrajectoryObservation::Derived(evaluate) => {
+                        let mut seed = vec![0.0; n];
+                        let value = evaluate(self, &mut seed)?;
+                        if !value.is_finite() || !seed.iter().all(|v| v.is_finite()) {
+                            return Err(AnalysisError::Invalid {
+                                what: "non-finite terminal observation or gradient",
                             });
                         }
-                        state_map.read(self, &mut x_plus)?;
-
-                        self.restore(&checkpoints[k])?;
-                        self.boundary_bias[b_idx][comp] = orig - eps_b;
-                        let rep_m = self.step(dt_k, cx)?;
-                        if (rep_m.dt_s - dt_k).abs() > 1.0e-12 * dt_k {
-                            return Err(AnalysisError::Singular {
-                                analysis: AnalysisKind::AdjointSensitivity,
-                                what: "step size shortened during trajectory boundary sensitivity probe",
-                            });
-                        }
-                        state_map.read(self, &mut x_minus)?;
-                        self.boundary_bias[b_idx][comp] = orig;
-
-                        let inv_2eps = 0.5 / eps_b;
-                        let mut acc = 0.0_f64;
-                        for i in 0..n {
-                            acc += bar_s[i] * (x_plus[i] - x_minus[i]) * inv_2eps;
-                        }
-                        grad_bk[b_flat] += acc;
+                        observed_value = Some(value);
+                        seed
                     }
+                    TrajectoryObservation::FirstOrder { .. } => vec![0.0; n],
+                },
+                bar_sensor: 1.0,
+                grad_boundary_per_step: vec![vec![0.0_f64; n_b]; steps],
+                grad_boundary_total: vec![0.0_f64; n_b],
+                step_reports: Vec::with_capacity(steps),
+                x_k: vec![0.0_f64; n],
+                x_trial: vec![0.0_f64; n],
+                x_plus: vec![0.0_f64; n],
+                x_minus: vec![0.0_f64; n],
+                u_plus: Vec::new(),
+                u_minus: Vec::new(),
+                y_plus: Vec::new(),
+                y_minus: Vec::new(),
+                peak_checkpoints: if use_revolve { 1 } else { steps },
+                forward_recomputations: 0,
+            };
+
+            let rev_params = TrajectoryReverseParams {
+                observation,
+                n,
+                n_in,
+                n_out,
+                n_b,
+                dt_s,
+                end_s,
+                step_dts_s: &step_dts_s,
+                step_partials,
+                saved_bias: &saved_bias,
+                boundary_map: &boundary_map,
+                step_cfg,
+            };
+
+            if let Some(budget) = config.checkpoint_budget
+                && use_revolve
+            {
+                self.revolve_binomial_sweep(
+                    state_map,
+                    &initial_cp,
+                    budget.max_snapshots,
+                    &rev_params,
+                    &mut accum,
+                    cx,
+                )?;
+            } else {
+                for k in (0..steps).rev() {
+                    let cp_k = if k == 0 {
+                        &initial_cp
+                    } else {
+                        &tail_checkpoints[k - 1]
+                    };
+                    self.reverse_trajectory_step(state_map, k, cp_k, &rev_params, &mut accum, cx)?;
                 }
-
-                for b_flat in 0..n_b {
-                    grad_boundary_total[b_flat] += grad_bk[b_flat];
-                }
-                grad_boundary_per_step[k] = grad_bk;
-
-                // (c) Pull back `bar_s` and any step-k port objective through `x_k`.
-                let has_port_obj = sp.is_some_and(|p| {
-                    p.dj_du.iter().any(|&v| v != 0.0) || p.dj_dy.iter().any(|&v| v != 0.0)
-                });
-                let mut bar_s_prev = vec![0.0_f64; n];
-                if let Some(p) = sp
-                    && !p.dj_ds.is_empty()
-                {
-                    bar_s_prev.copy_from_slice(&p.dj_ds);
-                }
-                if bar_s_nonzero || has_port_obj {
-                    self.restore(&checkpoints[k])?;
-                    state_map.read(self, &mut x_k)?;
-                    let mut u_plus = Vec::new();
-                    let mut u_minus = Vec::new();
-                    let mut y_plus = Vec::new();
-                    let mut y_minus = Vec::new();
-
-                    for j in 0..n {
-                        cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
-                        let eps_j = clamp_perturbation(x_k[j], config.state_fd_eps);
-
-                        self.restore(&checkpoints[k])?;
-                        x_trial.copy_from_slice(&x_k);
-                        x_trial[j] = x_k[j] + eps_j;
-                        state_map.write(self, &x_trial)?;
-                        let rep_p = self.step(dt_k, cx)?;
-                        if (rep_p.dt_s - dt_k).abs() > 1.0e-12 * dt_k {
-                            return Err(AnalysisError::Singular {
-                                analysis: AnalysisKind::AdjointSensitivity,
-                                what: "step size shortened during trajectory state sensitivity probe",
-                            });
-                        }
-                        state_map.read(self, &mut x_plus)?;
-                        if has_port_obj {
-                            u_plus.clear();
-                            u_plus.extend_from_slice(&self.accepted_inputs);
-                            y_plus.clear();
-                            y_plus.extend_from_slice(&self.accepted_outputs);
-                        }
-
-                        self.restore(&checkpoints[k])?;
-                        x_trial.copy_from_slice(&x_k);
-                        x_trial[j] = x_k[j] - eps_j;
-                        state_map.write(self, &x_trial)?;
-                        let rep_m = self.step(dt_k, cx)?;
-                        if (rep_m.dt_s - dt_k).abs() > 1.0e-12 * dt_k {
-                            return Err(AnalysisError::Singular {
-                                analysis: AnalysisKind::AdjointSensitivity,
-                                what: "step size shortened during trajectory state sensitivity probe",
-                            });
-                        }
-                        state_map.read(self, &mut x_minus)?;
-                        if has_port_obj {
-                            u_minus.clear();
-                            u_minus.extend_from_slice(&self.accepted_inputs);
-                            y_minus.clear();
-                            y_minus.extend_from_slice(&self.accepted_outputs);
-                        }
-
-                        let inv_2eps = 0.5 / eps_j;
-                        let mut acc = 0.0_f64;
-                        if bar_s_nonzero {
-                            for i in 0..n {
-                                acc += bar_s[i] * (x_plus[i] - x_minus[i]) * inv_2eps;
-                            }
-                        }
-                        if let Some(p) = sp {
-                            if !p.dj_du.is_empty() {
-                                for i in 0..n_in {
-                                    acc += p.dj_du[i] * (u_plus[i] - u_minus[i]) * inv_2eps;
-                                }
-                            }
-                            if !p.dj_dy.is_empty() {
-                                for i in 0..n_out {
-                                    acc += p.dj_dy[i] * (y_plus[i] - y_minus[i]) * inv_2eps;
-                                }
-                            }
-                        }
-                        bar_s_prev[j] += acc;
-                    }
-                }
-                bar_s = bar_s_prev;
             }
-            step_reports.reverse();
+            accum.step_reports.reverse();
+            // The sensor starts at the physical reading, y_0 = x_0[slot].
+            if let TrajectoryObservation::FirstOrder { slot, .. } = observation {
+                accum.bar_s[slot] += accum.bar_sensor;
+            }
 
             Ok(TrajectoryAdjointResult {
                 steps,
                 step_dts_s,
                 final_state,
-                grad_initial_state: bar_s,
-                grad_boundary_per_step,
-                grad_boundary_total,
-                step_reports,
+                observed_value,
+                grad_initial_state: accum.bar_s,
+                grad_boundary_per_step: accum.grad_boundary_per_step,
+                grad_boundary_total: accum.grad_boundary_total,
+                step_reports: accum.step_reports,
+                peak_checkpoints: accum.peak_checkpoints,
+                forward_recomputations: accum.forward_recomputations,
             })
         })();
 
         self.boundary_bias = saved_bias;
-        let _ = self.restore(&initial_cp);
+        self.restore(&initial_cp)?;
         reverse_res
+    }
+
+    fn revolve_binomial_sweep<S: StateMap + ?Sized>(
+        &mut self,
+        state_map: &S,
+        initial: &Checkpoint,
+        max_snapshots: usize,
+        params: &TrajectoryReverseParams<'_>,
+        accum: &mut TrajectoryReverseAccum,
+        cx: &Cx<'_>,
+    ) -> Result<(), AnalysisError> {
+        // Visit the right interval first. Its starting checkpoint lives
+        // until that step is reversed, then the parent resumes at that
+        // index. No call stack grows with the number of steps.
+        let mut saved: Vec<(usize, Checkpoint)> = Vec::new();
+        let mut end = params.step_dts_s.len();
+        while end > 0 {
+            cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
+            let (begin, state) = saved.last().map_or((0, initial), |(i, cp)| (*i, cp));
+            let span = end - begin;
+            if span == 1 {
+                self.reverse_trajectory_step(state_map, begin, state, params, accum, cx)?;
+                saved.pop();
+                end = begin;
+                continue;
+            }
+            let slots = max_snapshots - 1 - saved.len();
+            let split = usize::try_from(revolve_binomial_split(span as u64, slots)).unwrap_or(1);
+            debug_assert!((1..span).contains(&split));
+            let mid = begin + split;
+            self.restore(state)?;
+            for i in begin..mid {
+                cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
+                let rep = match params.end_s {
+                    Some(end_s) => self.step_toward(end_s, params.dt_s, cx)?,
+                    None => self.step(params.dt_s, cx)?,
+                };
+                let expected_dt = params.step_dts_s[i];
+                if (rep.dt_s - expected_dt).abs() > 1.0e-12 * expected_dt {
+                    return Err(AnalysisError::Singular {
+                        analysis: AnalysisKind::AdjointSensitivity,
+                        what: "revolve checkpoint replay step size diverged from primal rollout",
+                    });
+                }
+                accum.forward_recomputations += 1;
+            }
+            saved.push((mid, self.checkpoint()?));
+            accum.peak_checkpoints = accum.peak_checkpoints.max(saved.len() + 1);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn reverse_trajectory_step<S: StateMap + ?Sized>(
+        &mut self,
+        state_map: &S,
+        k: usize,
+        cp_k: &Checkpoint,
+        params: &TrajectoryReverseParams<'_>,
+        accum: &mut TrajectoryReverseAccum,
+        cx: &Cx<'_>,
+    ) -> Result<(), AnalysisError> {
+        cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
+        let n = params.n;
+        let n_in = params.n_in;
+        let n_out = params.n_out;
+        let n_b = params.n_b;
+        let dt_k = params.step_dts_s[k];
+        if let TrajectoryObservation::FirstOrder { slot, tau_s } = params.observation {
+            // Replay the compensated clock increment, including rounding
+            // of both timestamps, exactly as in the forward sampler.
+            let mut next = cp_k.time;
+            next.add(dt_k);
+            let gain = 1.0 - (-(next.value() - cp_k.time_s()) / tau_s).exp();
+            // y_{k+1} = (1-gain) y_k + gain x_{k+1}[slot].
+            accum.bar_s[slot] += gain * accum.bar_sensor;
+            accum.bar_sensor *= 1.0 - gain;
+        }
+        let sp = params.step_partials.get(k);
+        let state_fd_eps = params.step_cfg.state_fd_eps;
+
+        // (a) Exact matrix-free IFT adjoint for port objective at step k.
+        self.restore(cp_k)?;
+        let obj_k = match sp {
+            Some(p) => StepObjective {
+                dj_du: p.dj_du.clone(),
+                dj_dy: p.dj_dy.clone(),
+                dj_db: p.dj_db.clone(),
+            },
+            None => StepObjective {
+                dj_du: Vec::new(),
+                dj_dy: Vec::new(),
+                dj_db: Vec::new(),
+            },
+        };
+        let step_adj = self.step_sensitivity_adjoint(dt_k, &obj_k, params.step_cfg, cx)?;
+        let mut grad_bk = step_adj.boundary_gradient;
+        accum.step_reports.push(step_adj.report);
+
+        // (b) Pull back terminal/downstream state cotangent `bar_s` through
+        // the boundary transition `B_k = d x_{k+1} / d b_k` at checkpoint k.
+        let bar_s_nonzero = accum.bar_s.iter().any(|&v| v != 0.0);
+        if bar_s_nonzero {
+            self.restore(cp_k)?;
+            self.step(dt_k, cx)?;
+            let base_b: Vec<f64> = params
+                .boundary_map
+                .iter()
+                .map(|&(b_idx, comp, _)| self.boundary_values[b_idx][comp])
+                .collect();
+            for (b_flat, &(b_idx, comp, _)) in params.boundary_map.iter().enumerate() {
+                cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
+                let eps_b = state_fd_eps * base_b[b_flat].abs().max(1.0);
+                let orig = params.saved_bias[b_idx][comp];
+
+                self.restore(cp_k)?;
+                self.boundary_bias[b_idx][comp] = orig + eps_b;
+                let rep_p = self.step(dt_k, cx)?;
+                if (rep_p.dt_s - dt_k).abs() > 1.0e-12 * dt_k {
+                    return Err(AnalysisError::Singular {
+                        analysis: AnalysisKind::AdjointSensitivity,
+                        what: "step size shortened during trajectory boundary sensitivity probe",
+                    });
+                }
+                state_map.read(self, &mut accum.x_plus)?;
+
+                self.restore(cp_k)?;
+                self.boundary_bias[b_idx][comp] = orig - eps_b;
+                let rep_m = self.step(dt_k, cx)?;
+                if (rep_m.dt_s - dt_k).abs() > 1.0e-12 * dt_k {
+                    return Err(AnalysisError::Singular {
+                        analysis: AnalysisKind::AdjointSensitivity,
+                        what: "step size shortened during trajectory boundary sensitivity probe",
+                    });
+                }
+                state_map.read(self, &mut accum.x_minus)?;
+                self.boundary_bias[b_idx][comp] = orig;
+
+                let inv_2eps = 0.5 / eps_b;
+                let mut acc = 0.0_f64;
+                for i in 0..n {
+                    acc += accum.bar_s[i] * (accum.x_plus[i] - accum.x_minus[i]) * inv_2eps;
+                }
+                grad_bk[b_flat] += acc;
+            }
+        }
+
+        for b_flat in 0..n_b {
+            accum.grad_boundary_total[b_flat] += grad_bk[b_flat];
+        }
+        accum.grad_boundary_per_step[k] = grad_bk;
+
+        // (c) Pull back `bar_s` and any step-k port objective through `x_k`.
+        let has_port_obj = sp.is_some_and(|p| {
+            p.dj_du.iter().any(|&v| v != 0.0) || p.dj_dy.iter().any(|&v| v != 0.0)
+        });
+        let mut bar_s_prev = vec![0.0_f64; n];
+        if let Some(p) = sp
+            && !p.dj_ds.is_empty()
+        {
+            bar_s_prev.copy_from_slice(&p.dj_ds);
+        }
+        if bar_s_nonzero || has_port_obj {
+            self.restore(cp_k)?;
+            state_map.read(self, &mut accum.x_k)?;
+
+            for j in 0..n {
+                cx.checkpoint().map_err(|_| AnalysisError::Cancelled)?;
+                let eps_j = clamp_perturbation(accum.x_k[j], state_fd_eps);
+
+                self.restore(cp_k)?;
+                accum.x_trial.copy_from_slice(&accum.x_k);
+                accum.x_trial[j] = accum.x_k[j] + eps_j;
+                state_map.write(self, &accum.x_trial)?;
+                let rep_p = self.step(dt_k, cx)?;
+                if (rep_p.dt_s - dt_k).abs() > 1.0e-12 * dt_k {
+                    return Err(AnalysisError::Singular {
+                        analysis: AnalysisKind::AdjointSensitivity,
+                        what: "step size shortened during trajectory state sensitivity probe",
+                    });
+                }
+                state_map.read(self, &mut accum.x_plus)?;
+                if has_port_obj {
+                    accum.u_plus.clear();
+                    accum.u_plus.extend_from_slice(&self.accepted_inputs);
+                    accum.y_plus.clear();
+                    accum.y_plus.extend_from_slice(&self.accepted_outputs);
+                }
+
+                self.restore(cp_k)?;
+                accum.x_trial.copy_from_slice(&accum.x_k);
+                accum.x_trial[j] = accum.x_k[j] - eps_j;
+                state_map.write(self, &accum.x_trial)?;
+                let rep_m = self.step(dt_k, cx)?;
+                if (rep_m.dt_s - dt_k).abs() > 1.0e-12 * dt_k {
+                    return Err(AnalysisError::Singular {
+                        analysis: AnalysisKind::AdjointSensitivity,
+                        what: "step size shortened during trajectory state sensitivity probe",
+                    });
+                }
+                state_map.read(self, &mut accum.x_minus)?;
+                if has_port_obj {
+                    accum.u_minus.clear();
+                    accum.u_minus.extend_from_slice(&self.accepted_inputs);
+                    accum.y_minus.clear();
+                    accum.y_minus.extend_from_slice(&self.accepted_outputs);
+                }
+
+                let inv_2eps = 0.5 / eps_j;
+                let mut acc = 0.0_f64;
+                if bar_s_nonzero {
+                    for i in 0..n {
+                        acc += accum.bar_s[i] * (accum.x_plus[i] - accum.x_minus[i]) * inv_2eps;
+                    }
+                }
+                if let Some(p) = sp {
+                    if !p.dj_du.is_empty() {
+                        for i in 0..n_in {
+                            acc += p.dj_du[i] * (accum.u_plus[i] - accum.u_minus[i]) * inv_2eps;
+                        }
+                    }
+                    if !p.dj_dy.is_empty() {
+                        for i in 0..n_out {
+                            acc += p.dj_dy[i] * (accum.y_plus[i] - accum.y_minus[i]) * inv_2eps;
+                        }
+                    }
+                }
+                bar_s_prev[j] += acc;
+            }
+        }
+        accum.bar_s = bar_s_prev;
+        Ok(())
+    }
+}
+
+struct TrajectoryReverseParams<'a> {
+    observation: TrajectoryObservation<'a>,
+    n: usize,
+    n_in: usize,
+    n_out: usize,
+    n_b: usize,
+    dt_s: f64,
+    end_s: Option<f64>,
+    step_dts_s: &'a [f64],
+    step_partials: &'a [TrajectoryStepPartials],
+    saved_bias: &'a [Vec<f64>],
+    boundary_map: &'a [(usize, usize, usize)],
+    step_cfg: SensitivityConfig,
+}
+
+struct TrajectoryReverseAccum {
+    bar_sensor: f64,
+    bar_s: Vec<f64>,
+    grad_boundary_per_step: Vec<Vec<f64>>,
+    grad_boundary_total: Vec<f64>,
+    step_reports: Vec<AdjointReport>,
+    x_k: Vec<f64>,
+    x_trial: Vec<f64>,
+    x_plus: Vec<f64>,
+    x_minus: Vec<f64>,
+    u_plus: Vec<f64>,
+    u_minus: Vec<f64>,
+    y_plus: Vec<f64>,
+    y_minus: Vec<f64>,
+    peak_checkpoints: usize,
+    forward_recomputations: u64,
+}
+
+/// Binomial capacity `beta(s, r) = C(s + r, s)` matching `fs_ad::revolve::beta`
+/// (saturating on `u64` overflow).
+fn revolve_beta(s: usize, r: usize) -> u64 {
+    let k = s.min(r) as u64;
+    let n = (s + r) as u64;
+    let mut acc = 1_u128;
+    for i in 1..=k {
+        acc = acc.saturating_mul(u128::from(n - k + i)) / u128::from(i);
+        if acc > u128::from(u64::MAX) {
+            return u64::MAX;
+        }
+    }
+    u64::try_from(acc).unwrap_or(u64::MAX)
+}
+
+/// Minimal repetition count `r` with `beta(s, r) >= l`.
+fn revolve_reps(l: u64, s: usize) -> usize {
+    debug_assert!(s >= 1);
+    let mut r = 0_usize;
+    while revolve_beta(s, r) < l {
+        r += 1;
+    }
+    r
+}
+
+/// Proven minimum forward re-evaluations `r * l - beta(s + 1, r - 1)`
+/// matching `fs_ad::revolve::binomial_reevals` (Griewank & Walther, Algorithm 799).
+fn revolve_t_opt(l: u64, s: usize) -> u64 {
+    if l <= 1 {
+        return 0;
+    }
+    if s == 0 {
+        return u64::MAX / 4;
+    }
+    if s == 1 {
+        return u64::try_from(u128::from(l) * u128::from(l - 1) / 2).unwrap_or(u64::MAX);
+    }
+    let r = revolve_reps(l, s);
+    (r as u64) * l - revolve_beta(s + 1, r - 1)
+}
+
+/// Exact optimal binomial split point minimizing `lhat + t_opt(lhat, s) + t_opt(l - lhat, s - 1)`,
+/// identical to `fs_ad::revolve`'s piecewise-linear breakpoint scan.
+fn revolve_binomial_split(l: u64, s: usize) -> u64 {
+    // With one free slot the right interval cannot hold another
+    // checkpoint, so it must be a single step. With room for every
+    // remaining start, a one-step prefix attains the l - 1 lower bound.
+    if s == 1 {
+        return l - 1;
+    }
+    if s as u64 >= l - 1 {
+        return 1;
+    }
+    let r = revolve_reps(l, s);
+    let mut best_cost = u64::MAX;
+    let mut best = 1_u64;
+    let consider = |lhat: u64, best_cost: &mut u64, best: &mut u64| {
+        if lhat >= 1 && lhat < l {
+            let cost = lhat
+                .saturating_add(revolve_t_opt(lhat, s))
+                .saturating_add(revolve_t_opt(l - lhat, s - 1));
+            if cost < *best_cost || (cost == *best_cost && lhat < *best) {
+                *best_cost = cost;
+                *best = lhat;
+            }
+        }
+    };
+    for rho in 0..=r {
+        consider(revolve_beta(s, rho).min(l - 1), &mut best_cost, &mut best);
+        consider(
+            l.saturating_sub(revolve_beta(s - 1, rho)).max(1),
+            &mut best_cost,
+            &mut best,
+        );
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_perturbation;
+
+    #[test]
+    fn clamp_perturbation_treats_zero_noise_symmetrically_and_guards_small_positive() {
+        let eps = 1.0e-6;
+        assert_eq!(clamp_perturbation(-1.6e-15, eps), eps);
+        assert_eq!(clamp_perturbation(1.6e-15, eps), eps);
+        assert_eq!(clamp_perturbation(2.0e-6, eps), 0.25 * 2.0e-6);
     }
 }

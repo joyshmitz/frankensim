@@ -1,0 +1,44 @@
+[package]
+name = "fs-wind-live"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Streaming wind acoustics on the cylinder, cone and tone-hole geometry of a FrankenSim performance"
+
+[package.metadata.frankensim]
+layer = "L3"
+
+# A small independent browser build, following the other standalone wasm crates.
+[workspace]
+
+[features]
+fine-grid = ["dep:fs-control"]
+# Alternative 240 kHz clock for an interactive solver. Keep all
+# 304 cells and the same eight wall histories per storage element.
+five-substeps = ["fine-grid"]
+direct-contact = ["fine-grid"]
+
+[[example]]
+name = "room_audition"
+required-features = ["fine-grid"]
+
+[[example]]
+name = "duduk"
+required-features = ["fine-grid"]
+
+[dependencies]
+fs-biomech = { path = "../fs-biomech" }
+fs-control = { path = "../fs-control", optional = true }
+fs-math = { path = "../fs-math" }
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.dev]
+opt-level = 3
+debug = false
+incremental = false
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "deny"

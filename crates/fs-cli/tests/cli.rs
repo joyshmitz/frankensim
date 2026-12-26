@@ -22,9 +22,20 @@ fn args(values: &[&str]) -> Vec<String> {
 /// real `stat` is not a ceiling — so this is the one place the membrane tests
 /// touch disk.
 fn scratch(tag: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("fs-cli-cards-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch directory");
-    dir
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let dir = std::env::temp_dir().join(format!(
+            "fs-cli-cards-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("scratch directory: {error}"),
+        }
+    }
 }
 
 /// Write the admissible fixture project so a solve invocation gets past the
@@ -165,6 +176,7 @@ fn valid_project() -> ProjectSpec {
             kind: "scalar".to_string(),
             region: None,
         }]),
+        scenario_assembly: None,
     }
 }
 
@@ -637,7 +649,7 @@ fn g0_the_worked_example_fixtures_stay_fresh_through_the_real_cli_verb() {
     // real verb while retaining the original fixture bytes.
     assert!(
         output.stdout.contains(
-            "\"project_hash\":\"969f03eb6b6d498344bb4bc49e2f8ad618a2adc4e79e76837d426f33b86ff605\""
+            "\"project_hash\":\"78f29b237dc7ae5db7c73515e19f2673f8c30a0a669f9d7a71014b4cabac1ff8\""
         ),
         "heated-plate.fsim drifted from its frozen canonical hash"
     );
@@ -647,7 +659,7 @@ fn g0_the_worked_example_fixtures_stay_fresh_through_the_real_cli_verb() {
     assert_eq!(ref_out.exit_code, exit::SUCCESS);
     assert!(
         ref_out.stdout.contains(
-            "\"project_hash\":\"5757c3d113b8081506501f50fee9f58e685b26bdc8ee8c90ef4848e729157e69\""
+            "\"project_hash\":\"d0599881f5ddf8c703e078575f643b1d49af8cdb835212a6039d0f1c6923e10b\""
         ),
         "cooling-reference.fsim drifted from its frozen canonical hash"
     );
@@ -1480,10 +1492,12 @@ fn g1_a_passive_heatsink_also_radiates_and_runs_cooler() {
         std::fs::read_to_string(root.join("examples/heatsink-fan/heatsink-natural.fsim")).unwrap();
     let law_end = ":correlation \"convection.churchill-chu-vertical-plate\"))";
     assert_eq!(natural.matches(law_end).count(), 1);
-    let radiating = natural.replace(
-        law_end,
-        ":correlation \"convection.churchill-chu-vertical-plate\")) :radiation (radiation :surfaces (surfaces (surface :name \"gray-metal\" :target \"metal\" :card \"63485429663ba24d53d67a7d3b03ab0611f17f1e3e445e6a1ef4f636093a6e4f\" :query-temperature 300.0K :reservoir-temperature 293.15K)) :max-iterations 128 :temperature-tolerance 1e-8K :heat-tolerance 1e-7kg·m^2·s^-3 :relaxation 0.5)",
-    );
+    let radiating = natural
+        .replace(":solve-time 60.0s", ":solve-time 180.0s")
+        .replace(
+            law_end,
+            ":correlation \"convection.churchill-chu-vertical-plate\")) :radiation (radiation :surfaces (surfaces (surface :name \"gray-metal\" :target \"metal\" :card \"63485429663ba24d53d67a7d3b03ab0611f17f1e3e445e6a1ef4f636093a6e4f\" :query-temperature 300.0K :reservoir-temperature 293.15K)) :max-iterations 128 :temperature-tolerance 1e-8K :heat-tolerance 1e-7kg·m^2·s^-3 :relaxation 0.5)",
+        );
     let dir = scratch("heatsink-natural-radiating");
     let fsim = dir.join("heatsink-natural-radiating.fsim");
     std::fs::write(&fsim, &radiating).unwrap();
@@ -2200,16 +2214,19 @@ fn json_field<'a>(record: &'a str, key: &str) -> Option<&'a str> {
 fn g1_frankenscript_program_reproduces_the_heatsink_run_of_the_fsim_verbs() {
     // FrankenScript executor v0 (bead rc-root-q61wp.38): the tracked study
     // program admits, binds its cooling.* verbs to the CLI's own stage
-    // drivers, and reproduces the `.fsim` command sequence exactly — same
-    // run id, report content hash and package Merkle root.
+    // drivers, and reproduces the `.fsim` run and package exactly. Durable
+    // program claims shift the ledger-local geometry import op id, so the
+    // import-verify receipt and its report references differ. Validate that
+    // provenance, then compare every remaining receipt/report byte exactly.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let program = root.join("examples/heatsink-fan/heatsink-fan.fs");
     let fsim = root.join("examples/heatsink-fan/heatsink-fan.fsim");
     let stl = root.join("examples/heatsink-fan/heatsink.stl");
     let pack = root.join("data/reference-project/aa6061.fsmcdpk");
-    let dir = scratch("frankenscript-parity");
-    let program_ledger = dir.join("program.db");
-    let verbs_ledger = dir.join("verbs.db");
+    // Report/package exports resolve relative to the ledger's parent. Keep
+    // the independent routes separate so neither observes the other's files.
+    let program_ledger = scratch("frankenscript-parity-program").join("ledger.db");
+    let verbs_ledger = scratch("frankenscript-parity-verbs").join("ledger.db");
 
     let executed = run(args(&[
         "--json",
@@ -2263,11 +2280,148 @@ fn g1_frankenscript_program_reproduces_the_heatsink_run_of_the_fsim_verbs() {
         pack.to_string_lossy().as_ref(),
     ]));
     assert_eq!(verbs.exit_code, exit::SUCCESS, "{}", verbs.stderr);
-    for key in ["run", "report_content_hash", "package_root", "verdict"] {
+    for key in ["run", "package_root", "verdict"] {
         let left = json_field(&executed.stdout, key);
         assert!(left.is_some(), "program output lacks {key}");
         assert_eq!(left, json_field(&verbs.stdout, key), "{key} differs");
     }
+    let retained = [
+        (&program_ledger, &executed.stdout, &executed.stdout),
+        (&verbs_ledger, &imported.stdout, &verbs.stdout),
+    ]
+    .map(|(path, import_output, run_output)| {
+        let ledger = fs_ledger::Ledger::open(path.to_str().expect("ledger path"))
+            .expect("retained ledger");
+        let hashes = stage_receipt_hashes(
+            &ledger,
+            json_field(run_output, "run").expect("completed run id"),
+        );
+        assert_eq!(hashes.len(), 7, "all numerical stages retain receipts");
+        let mut receipts: Vec<_> = hashes
+            .iter()
+            .map(|hash| {
+                let text = receipt_text(&ledger, hash);
+                assert_eq!(fs_ledger::hash_bytes(text.as_bytes()).to_hex(), *hash);
+                text
+            })
+            .collect();
+        let verify = &receipts[0];
+        assert_eq!(
+            json_field(verify, "schema"),
+            Some("frankensim.cli.solve-import-verify-receipt.v1")
+        );
+        let import_op = verify
+            .split_once("\"import_op\":")
+            .and_then(|(_, tail)| tail.split_once(',').map(|(id, _)| id))
+            .and_then(|id| id.parse::<i64>().ok())
+            .expect("verified import op id");
+        assert!(import_output.contains(&format!(
+            "\"op_id\":{import_op},\"summary_artifact\":"
+        )));
+        let op = ledger.op(import_op).expect("import op").expect("retained op");
+        assert_eq!(
+            json_field(&op.ir, "schema"),
+            Some("frankensim.cli.geometry-import.v1")
+        );
+        assert_eq!(op.outcome.as_deref(), Some("ok"));
+        assert!(op.t_end.is_some());
+        let summary = fs_ledger::ContentHash::from_hex(
+            json_field(import_output, "summary_artifact").expect("import summary"),
+        )
+        .expect("summary hash");
+        assert_eq!(
+            ledger
+                .artifact_info(&summary)
+                .expect("summary info")
+                .expect("summary")
+                .kind,
+            "geometry-import-run-receipt"
+        );
+        assert!(
+            ledger
+                .edge_exists(import_op, &summary, fs_ledger::EdgeRole::Out)
+                .expect("import summary output edge")
+        );
+        let verify_hash = fs_ledger::ContentHash::from_hex(&hashes[0]).expect("verify hash");
+        let producers = ledger
+            .artifact_producer_ops_bounded(&verify_hash, 1)
+            .expect("verify receipt producer");
+        assert!(!producers.truncated);
+        assert_eq!(producers.op_ids.len(), 1);
+        assert!(
+            ledger
+                .edge_exists(producers.op_ids[0], &summary, fs_ledger::EdgeRole::In)
+                .expect("verify consumes this import summary")
+        );
+        let op_field = format!("\"import_op\":{import_op},");
+        assert_eq!(verify.matches(&op_field).count(), 1);
+        receipts[0] = verify.replacen(&op_field, "\"import_op\":0,", 1);
+
+        let mut report_receipt = receipts[6].clone();
+        let mut reports = Vec::new();
+        for (key, kind) in [
+            ("report_json", "solve-report-json"),
+            ("report_html", "solve-report-html"),
+        ] {
+            let hash_hex = json_field(&receipts[6], key).expect("report artifact hash");
+            let hash = fs_ledger::ContentHash::from_hex(hash_hex).expect("report hash");
+            assert_eq!(
+                ledger
+                    .artifact_info(&hash)
+                    .expect("report info")
+                    .expect("report")
+                    .kind,
+                kind
+            );
+            let report = receipt_text(&ledger, hash_hex);
+            assert_eq!(fs_ledger::hash_bytes(report.as_bytes()), hash);
+            assert_eq!(report.matches(&hashes[0]).count(), 1);
+            reports.push(report.replacen(&hashes[0], &"0".repeat(64), 1));
+            let field = format!("\"{key}\":\"{hash_hex}\"");
+            assert_eq!(report_receipt.matches(&field).count(), 1);
+            report_receipt =
+                report_receipt.replacen(&field, &format!("\"{key}\":\"validated-report\""), 1);
+            if key == "report_html" {
+                let content_hash = fs_blake3::hash_domain(
+                    "org.frankensim.report.engineering.v1",
+                    report.as_bytes(),
+                )
+                .to_hex();
+                assert_eq!(
+                    json_field(&receipts[6], "report_content_hash"),
+                    Some(content_hash.as_str())
+                );
+                assert_eq!(
+                    json_field(run_output, "report_content_hash"),
+                    Some(content_hash.as_str())
+                );
+                let field = format!("\"report_content_hash\":\"{content_hash}\"");
+                assert_eq!(report_receipt.matches(&field).count(), 1);
+                report_receipt = report_receipt.replacen(
+                    &field,
+                    "\"report_content_hash\":\"validated-report\"",
+                    1,
+                );
+            }
+        }
+        let package_hash = json_field(&receipts[6], "package").expect("package hash");
+        let package = receipt_text(&ledger, package_hash);
+        assert_eq!(
+            fs_ledger::hash_bytes(package.as_bytes()).to_hex(),
+            package_hash
+        );
+        receipts[6] = report_receipt;
+        (receipts, reports, package)
+    });
+    assert_eq!(
+        retained[0].0, retained[1].0,
+        "stage receipts differ beyond the validated import op and derived report hashes"
+    );
+    assert_eq!(
+        retained[0].1, retained[1].1,
+        "report JSON/HTML differ beyond the validated import receipt hash"
+    );
+    assert_eq!(retained[0].2, retained[1].2, "evidence package bytes differ");
 }
 
 #[test]
@@ -2290,6 +2444,17 @@ fn frankenscript_refuses_before_any_stage_runs() {
             &format!("\"{}\"", examples.join("heatsink.stl").display()),
         );
     let dir = scratch("frankenscript-refusals");
+    let pin = tracked
+        .split_once(":hash \"")
+        .and_then(|(_, tail)| tail.split_once('"').map(|(pin, _)| pin))
+        .expect("tracked program declares a project hash");
+    assert!(
+        fs_blake3::ContentHash::from_hex(pin).is_some(),
+        "project pin is a full content hash"
+    );
+    let pinned_clause = format!(":hash \"{pin}\"");
+    let changed_first = if pin.starts_with('0') { '1' } else { '0' };
+    let changed_clause = format!(":hash \"{changed_first}{}\"", &pin[1..]);
     let cases = [
         ("(wall 60s)", "(wall 60m)", "admission-budget"),
         (
@@ -2298,7 +2463,11 @@ fn frankenscript_refuses_before_any_stage_runs() {
             "frankenscript-not-executable",
         ),
         ("(seed 0x7)", "(seed 0x8)", "frankenscript-explicit-seed"),
-        (":hash \"063b", ":hash \"163b", "frankenscript-project-hash"),
+        (
+            pinned_clause.as_str(),
+            changed_clause.as_str(),
+            "frankenscript-project-hash",
+        ),
         (
             ":ops (cooling.*)",
             ":ops (thermal.*)",
@@ -2373,41 +2542,19 @@ fn frankenscript_json_twin_is_the_same_program() {
         sexpr_out.stderr
     );
     assert!(
-        sexpr_out.stderr.contains("cli-input-read"),
+        sexpr_out.stderr.contains("frankenscript-input"),
         "{}",
         sexpr_out.stderr
     );
-}
-
-/// Remove the values of `keys` (string or number) from a JSON line so two
-/// receipts can be compared modulo their volatile fields.
-fn without_volatile(record: &str, keys: &[&str]) -> String {
-    let mut out = record.trim().to_string();
-    for key in keys {
-        let needle = format!("\"{key}\":");
-        while let Some(start) = out.find(&needle) {
-            let value = start + needle.len();
-            let end = if out[value..].starts_with('"') {
-                value + 1 + out[value + 1..].find('"').expect("closed string") + 1
-            } else {
-                value
-                    + out[value..]
-                        .find([',', '}'])
-                        .expect("number is followed by a delimiter")
-            };
-            out.replace_range(start..end, &format!("\"{key}#\":0"));
-        }
-    }
-    out
 }
 
 #[test]
 fn g1_frankenscript_study_program_matches_the_study_verb() {
     // Journey B through a program: `study.run` binds the canonical study
     // driver. On the reduced marquee fixture (as in study_checkpoint_cli) the
-    // program's step result equals `frankensim study` on the same file in
-    // every receipt field except wall seconds, the ledger predecessor and the
-    // run id that chains through them.
+    // program's step result equals `frankensim study` on the same file
+    // bit-for-bit across two separate ledgers (including `predecessor`, `run`,
+    // and `run_id`, with `consumed_wall_s` moved into atomic ledger metrics).
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixture = std::fs::read_to_string(root.join("examples/marquee/bracket-2d.fsim"))
         .expect("tracked marquee study is readable");
@@ -2452,13 +2599,201 @@ fn g1_frankenscript_study_program_matches_the_study_verb() {
     ]));
     assert_eq!(executed.exit_code, direct.exit_code, "{}", executed.stderr);
     assert!(executed.stdout.contains("\"verb\":\"study.run\""));
-    let volatile = ["consumed_wall_s", "predecessor", "run", "run_id"];
-    let step = without_volatile(&direct.stdout, &volatile);
+    let step = direct.stdout.trim();
     assert!(step.contains("\"study_id\":"), "{step}");
+    assert!(!step.contains("\"consumed_wall_s\""), "{step}");
     assert!(
-        without_volatile(&executed.stdout, &volatile).contains(&step),
+        executed.stdout.contains(step),
         "program step differs from the study verb:\n{}\n{}",
         executed.stdout,
         direct.stdout
     );
+}
+
+#[test]
+fn g1_vented_enclosure_corpus_body_matches_exact_cavity_energy_balance() {
+    // q61wp.53 C3 corpus body: 60 x 40 x 30 mm thin-walled aluminium shell
+    // (t = 5 mm) with a 12 x 20 mm slot vent into its 50 x 30 x 20 mm interior
+    // cavity. All 5 W leave by uniform h = 10 W/(m^2*K) convection to 293.15 K
+    // across outer, interior cavity, and vent walls (A = 1.684e-2 m^2), fixing
+    // the exact area-weighted skin mean at 293.15 + 5 / (10 * 1.684e-2) =
+    // 322.84121140 K. Losing the interior cavity shifts the mean by +16.6 K.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fsim = root.join("examples/vented-enclosure/vented-enclosure.fsim");
+    let stl = root.join("examples/vented-enclosure/vented-enclosure.stl");
+    let pack = root.join("data/reference-project/aa6061.fsmcdpk");
+    let dir = scratch("vented-enclosure");
+    let ledger = dir.join("vent.db");
+
+    // Falsifier: altering the STL without updating the pinned source-hash must refuse import.
+    let mutated = dir.join("mutated.stl");
+    let mut bytes = std::fs::read(&stl).expect("vented-enclosure.stl readable");
+    bytes.push(b'\n');
+    std::fs::write(&mutated, &bytes).expect("write mutated stl");
+    let bad = run(args(&[
+        "--json",
+        "import",
+        fsim.to_string_lossy().as_ref(),
+        mutated.to_string_lossy().as_ref(),
+        dir.join("bad.db").to_string_lossy().as_ref(),
+        "--unit",
+        "m",
+        "--max-hole-edges",
+        "0",
+    ]));
+    assert_eq!(bad.exit_code, exit::REFUSED, "stdout: {}", bad.stdout);
+    assert!(
+        bad.stderr.contains("cli-import-source-hash-mismatch"),
+        "{}",
+        bad.stderr
+    );
+
+    let imported = run(args(&[
+        "--json",
+        "import",
+        fsim.to_string_lossy().as_ref(),
+        stl.to_string_lossy().as_ref(),
+        ledger.to_string_lossy().as_ref(),
+        "--unit",
+        "m",
+        "--max-hole-edges",
+        "0",
+    ]));
+    assert_eq!(
+        imported.exit_code,
+        exit::SUCCESS,
+        "stderr: {}",
+        imported.stderr
+    );
+    let solved = run(args(&[
+        "--json",
+        "solve",
+        fsim.to_string_lossy().as_ref(),
+        ledger.to_string_lossy().as_ref(),
+        "--materials",
+        pack.to_string_lossy().as_ref(),
+    ]));
+    assert_eq!(solved.exit_code, exit::SUCCESS, "stderr: {}", solved.stderr);
+    assert!(
+        solved.stdout.contains("\"stages_completed\":7"),
+        "{}",
+        solved.stdout
+    );
+    let run_id = solved
+        .stdout
+        .split("\"run\":\"")
+        .nth(1)
+        .and_then(|rest| rest.get(..64))
+        .expect("run id");
+    let ledger = fs_ledger::Ledger::open(ledger.to_str().unwrap()).expect("ledger");
+    let receipts = stage_receipt_hashes(&ledger, run_id);
+    let qoi = receipt_text(&ledger, &receipts[5]);
+    let row = qoi
+        .split("\"name\":\"surface-mean-temperature\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no surface-mean row in {qoi}"));
+    assert!(row.contains("\"region\":\"skin\""), "{row}");
+    let mean = number_after(row, "\"value\":");
+    let exact = 293.15 + 5.0 / (10.0 * 1.684e-2);
+    assert!(
+        (mean - exact).abs() < 1e-4,
+        "vented-enclosure skin mean {mean} K disagrees with exact energy balance {exact} K"
+    );
+}
+
+#[test]
+fn g1_pcb_slab_corpus_body_conducts_exact_heat_and_jump_across_declared_joint() {
+    // q61wp.53 C3 corpus body: two-region 40 x 30 mm PCB stack (3.2 mm substrate
+    // + 1.6 mm spreader) meeting on a matching 1.2e-3 m^2 contact plane at
+    // z = 3.2 mm with R'' = 0.1 m^2 K/W. All 0.12 W generated in the adiabatic
+    // spreader cross the joint into the 293.15 K substrate, fixing exact
+    // heat_rate_a_to_b_w = -0.12 W and mean_jump_k = -10.0 K.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let pcb_dir = root.join("examples/pcb-slab");
+    let fsim = pcb_dir.join("pcb-slab.fsim");
+    let sub = pcb_dir.join("pcb-substrate.stl");
+    let spr = pcb_dir.join("pcb-spreader.stl");
+    let pack = root.join("data/reference-project/aa6061.fsmcdpk");
+    let iface = root.join("examples/contact-pair/cold-hot.fsintpk");
+    let dir = scratch("pcb-slab");
+
+    // Falsifier: swapped sources fail the pinned source hashes.
+    let swapped = run(args(&[
+        "--json",
+        "import",
+        fsim.to_string_lossy().as_ref(),
+        spr.to_string_lossy().as_ref(),
+        sub.to_string_lossy().as_ref(),
+        dir.join("swapped.db").to_string_lossy().as_ref(),
+        "--unit",
+        "m",
+        "--max-hole-edges",
+        "0",
+    ]));
+    assert_eq!(swapped.exit_code, exit::REFUSED, "stdout: {}", swapped.stdout);
+    assert!(
+        swapped.stderr.contains("cli-import-source-hash-mismatch"),
+        "{}",
+        swapped.stderr
+    );
+
+    let ledger_path = dir.join("pcb.db");
+    let imported = run(args(&[
+        "--json",
+        "import",
+        fsim.to_string_lossy().as_ref(),
+        sub.to_string_lossy().as_ref(),
+        spr.to_string_lossy().as_ref(),
+        ledger_path.to_string_lossy().as_ref(),
+        "--unit",
+        "m",
+        "--max-hole-edges",
+        "0",
+    ]));
+    assert_eq!(
+        imported.exit_code,
+        exit::SUCCESS,
+        "stderr: {}",
+        imported.stderr
+    );
+    assert!(
+        imported.stdout.contains("\"artifact_count\":2"),
+        "{}",
+        imported.stdout
+    );
+
+    let solved = run(args(&[
+        "--json",
+        "solve",
+        fsim.to_string_lossy().as_ref(),
+        ledger_path.to_string_lossy().as_ref(),
+        "--materials",
+        pack.to_string_lossy().as_ref(),
+        "--interfaces",
+        iface.to_string_lossy().as_ref(),
+    ]));
+    assert_eq!(solved.exit_code, exit::SUCCESS, "stderr: {}", solved.stderr);
+    assert!(
+        solved.stdout.contains("\"stages_completed\":7"),
+        "{}",
+        solved.stdout
+    );
+    let run_id = solved
+        .stdout
+        .split("\"run\":\"")
+        .nth(1)
+        .and_then(|rest| rest.get(..64))
+        .expect("run id");
+    let ledger = fs_ledger::Ledger::open(ledger_path.to_str().unwrap()).expect("ledger");
+    let receipts = stage_receipt_hashes(&ledger, run_id);
+    let text = receipt_text(&ledger, &receipts[4]);
+    let field = |key: &str| number_after(&text, &format!("\"{key}\":"));
+    assert!(
+        text.contains("\"interface\":\"substrate-spreader-joint\""),
+        "{text}"
+    );
+    assert!((field("source_w") - 0.12).abs() < 1e-11, "{text}");
+    assert!((field("heat_rate_a_to_b_w") + 0.12).abs() < 2e-5, "{text}");
+    assert!((field("mean_jump_k") + 10.0).abs() < 2e-4, "{text}");
+    assert!(field("relative_closure") < 1e-6, "{text}");
 }

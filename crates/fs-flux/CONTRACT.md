@@ -12,6 +12,23 @@ convection, Picard steady solves, IMEX and fully implicit rheological BDF1
 transients, discrete
 adjoints.
 
+## Frozen unreached modules (`frankensim-rc-1109-root-3gc12.8.4`)
+
+Unreached auxiliary transport/bubble modules with no external production consumers outside
+feature-gated legacy coupling tests (~86,208 lines across `osmosis`, `capillary`, `cavitation`,
+and `miscibility`) are gated behind non-default opt-in features and **frozen** (no new entry
+points; changes limited to compile repairs and migration to `Component` v1; no files deleted):
+
+- `capillary` (with sub-features `surface-surfactant`, `surface-soluble`): `capillary` and its
+  crate-root re-exports (removed from default `continuum`).
+- `osmosis` (implies `continuum`): `osmosis` and its 7 osmotic/Donnan examples.
+- `cavitation` / `caloric-cavitation`: removed from default `continuum`; still explicitly enabled
+  by `fs-couple/cavitation` and `fs-couple/caloric-cavitation`.
+- `experimental-miscibility` / `experimental-miscibility-material`: already non-default; frozen.
+- `frozen-unreached`: umbrella feature enabling all of the above for the nightly feature matrix.
+- **Measured default check reduction (`--jobs 4`, warm single-crate `lcheck --lib`):**
+  `38.54 s` (`--features frozen-unreached`) -> `27.87 s` (default), **-27.7% (-10.67 s)**.
+
 ## Laminar flow through external hydraulic resistances
 
 `PreparedStokesPressureResponse::solve_resistance_ports` couples the resolved
@@ -49,6 +66,18 @@ concrete issue. Native integration compilation and execution remain unverified.
 
 ## Public types and semantics
 
+- `ns::parallel` (`CELL_TILE`, `FACE_TILE`, `assembly_workers`,
+  `with_assembly_workers`, `with_parallel_workers`): tiled parallel BDM1–P0
+  assembly over `fs_exec::TilePool` with lazy row-banded `TripletBand`
+  buffers finalized via `fs_sparse::assemble_banded_tiles`. Cell, face (SIP,
+  Navier slip, traction, weak velocity), and upwind DG convection passes run
+  in one `TilePool` dispatch with fixed `256`-cell / `256`-edge tile sizes
+  independent of worker count; RHS deltas fold in exact serial order and
+  triplets merge in global insertion order, preserving bit-identical `(Csr,
+  Vec<f64>)` and `solve_sparse` FGMRES solutions across worker counts.
+  Default worker count is `1` (zero pool overhead); worker spawn refusal falls
+  back to serial assembly; reaction-extraction and conservative-momentum
+  operators retain the serial path.
 - `TriMesh` (`trimesh`): triangles + a GLOBALLY ORIENTED edge table
   (`Edge { verts a<b, tris, len, normal, mid }`, normal owned by the
   lower-index adjacent triangle; `tri_edges[t][k] = (edge, ±1)` with
@@ -145,6 +174,16 @@ concrete issue. Native integration compilation and execution remain unverified.
   The actually returned pressures are translated back for a final residual
   check, so a gradient lost when adding the datum refuses convergence even
   when the internal translated solve met tolerance. This reuses solver scratch.
+  Natural total-traction assembly splits each edge traction onto `{normal,
+  tangent}` and uses the exact BDM1 normal traces (`1` on the mean normal DOF,
+  `±2√3` on the linear normal DOF, `0` on the other four cell DOFs) so normal
+  pressure loads match `B^T` without Vandermonde leakage. When every translated
+  row lies within its own per-row constant-pressure cancellation floor
+  (`64 * eps * (|rhs_r| + sum_c |(sum_{j in c} A_{rj}) * offset_c|)`), no
+  driving load exists beneath the datum and convergence is judged by the
+  original unshifted equations rather than dividing cancellation roundoff by
+  itself; an unrepresentable nonzero gradient row with zero net constant
+  response remains above that floor and still refuses.
   Dense LU uses the translated load for prescribed-column elimination and the
   same two residual corrections. Zero origins preserve the original load bits,
   dense arithmetic and diagnostics. After factorization, the dense input buffer
@@ -12150,3 +12189,53 @@ formatter. The ten production/test owners outside the three narrow existing
 registration/export parents passed rustfmt --check; those parents retain
 unrelated pre-existing formatting differences. Native FEM/material test
 execution remains unverified in the current restored environment.
+
+## Phase E5 Hydraulic Networks Companion (`frankensim-ext-flux-lbm-moving-4v7w`, `e5.moving_boundary_lbm`)
+
+Under the default `continuum` feature, `fs_flux::hydraulics` provides the
+hydraulic/pneumatic networks companion on the shared stream/storage/dissipation
+contract:
+
+- **`HydraulicFluidCard`**: typed density, bulk modulus, vapor pressure,
+  dynamic viscosity, specific heat, entrained/dissolved gas effective bulk
+  modulus `K_eff(p)`, explicit `(p, T)` validity window, and D6
+  `FluidCardAuthority` (forbidding calibration reuse).
+- **`CompliantPipeSpec` / `simulate_water_hammer_moc`**: Korteweg-Moens
+  compliant-line wave speed and exact Courant=1 1-D Method-of-Characteristics
+  water-hammer solver verified against the Joukowsky rapid-closure oracle
+  `Delta_p = rho * a * u_0`, with `CavitationPolicy::RefuseBelowVaporPressure`.
+- **`HydraulicAccumulator` / `evaluate_hydraulic_valve` /
+  `evaluate_pump_accumulator_cylinder_step`**: polytropic gas-charged
+  accumulators, sharp-edged orifices, spool/check/relief valves, annular
+  clearance leakage, and coupled pump-accumulator-cylinder First-Law hydraulic-
+  to-mechanical-to-thermal power closure.
+- **No-claim boundary**: lumped 1-D MOC pipelines and cavitation inception cards
+  do not model resolved 3-D vapor-cavity collapse or fluid-structure tube
+  buckling.
+
+## Phase E6 Multi-D Reacting Moving-Domain Gate (`frankensim-ext-highfid-multid-reacting-2yy3`, `e6.reacting_moving_domain`)
+
+Under `--no-default-features --features experimental-compressible`, the
+production 3-D reacting moving-domain stack in
+`fs_flux::compressible::spatial::mixture::reactive` (`ReactingEuler3d::step_moving`
+and `ReactingEuler3d::step_moving_with_dissipation`) is wired to canonical
+Phase E6 release gate `tests/reacting_moving_domain_e6.rs`
+(`tests/e2e/new_domains/contributions/2yy3/e6.toml`):
+
+- **3-D GCL free-stream preservation**: rigid `MeshMotion` translation of a
+  periodic 10-species Cantera `H2/O2/N2` box preserves grid spacing, exact
+  origin shift, velocity (`< 1e-10 m/s`), and total mass (`< 1e-14 kg`).
+- **3-D moving-piston reacting compression**: `3x3x3` closed `H2/O2/N2` chamber
+  with a `1350 K` ignition core compressed along `x` at `-25 m/s` closes volume
+  contraction, total mass (`< 1e-13 kg`), elemental `H/O/N/Ar` (`< 1e-13 mol`),
+  inert `N2` fraction (`< 1e-11`), First-Law physical energy with positive
+  moving-piston work (`< 1e-7 J`), finite-rate radical/product formation, and
+  non-negative chemical entropy production.
+- **Moving-domain molecular heat and shear work**: `step_moving_with_dissipation`
+  with Cantera `h2o2` Lennard-Jones transport and isothermal moving no-slip
+  walls closes wall heat + viscous work to `< 1e-9 J`.
+- **Fail-closed no-claim boundary**: simultaneous multi-axis deformation, open
+  transmissive boundaries, invalid CFL/duration, and cooperative cancellation
+  refuse without partial state mutation; coarse cell counts do not claim
+  resolved detonation/flame thickness or experimental validation.
+

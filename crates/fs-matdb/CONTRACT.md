@@ -109,6 +109,76 @@ persistence.
 
 ## Public types and semantics
 
+### Dimensioned equipment performance maps
+
+`performance::CurveCard::quantity_grid` carries absolute equipment outputs,
+including capacity in watts, electrical power and volumetric flow, through the
+existing rectilinear-map evaluator. Its input node vectors keep their declared
+source-coordinate convention; each `CurveAxis` maps them to coherent SI.
+Output samples are authored in coherent SI and carry one explicit `Dims` value.
+They are not silently reinterpreted as dimensionless correction factors.
+
+The existing `grid` constructor and all version-1 performance model cards retain
+their original bytes and behavior. A dimensioned grid uses version 2 of the
+existing `equipment-performance-curve` law, with the output dimensions on every
+`coefficient.N` parameter. The loader requires consistent dimensions and admits
+version 2 only for grids. The existing `NormalizedModelPack` transports these
+ordinary law parameters without a container-schema change; a version-1-only
+law evaluator refuses version 2 rather than guessing its units.
+
+`output_dims()` reports the evaluated result's dimensions. With `AsAuthored`,
+values are absolute SI outputs and derivatives have output/axis dimensions.
+With explicit `AtRating`, the result is a dimensionless ratio and the model
+still retains the original dimensioned samples. Exact source knots, last-axis-
+fastest ordering, finite-domain admission and extrapolation refusal reuse the
+same prepared grid. This adds no equipment balance or separate interpolator.
+Physical multi-affine fixtures and a normalized-pack round trip test watts,
+flow, analytical SI derivatives, mixed-unit refusal and rating normalization.
+The ASHRAE 205 adapters below cover fan and chiller cooling tables. Other layouts
+and the external EnergyPlus oracle remain open (bead `frankensim-ydxss`).
+
+`CurveCard::eval_in_domain_into` uses the same scored polynomial and grid
+evaluator with one caller-owned derivative slot per SI axis. The admitted
+32-axis limit bounds stack storage for intervals and partials. Refusals
+leave the output unchanged, including when a derivative overflows after
+interpolation. This path uses static diagnostics to avoid allocating axis
+names. `eval` retains named diagnostics for exploratory use. G0 tests cover
+normalized values, SI gradients, signed knots and refusal atomicity.
+
+### ASHRAE 205 fan query
+
+`performance::fan::FanMap` admits the SI columns of an RS0003 v2.0.0
+performance map. Standard flow (m³/s) or an exact speed number selects
+the first coordinate. Static pressure (Pa) varies fastest. Continuous
+maps interpolate both coordinates. Discrete maps select a published speed
+and interpolate only along pressure. All samples must be NORMAL. The
+adapter refuses extrapolation, standby mixtures and unmatched controls.
+The private dimensioned cards retain the source values. Their first
+knot is an internal anchor for unnormalized evaluation, with no rating
+claim. G0/G1 tests cover control selection, pressure ordering, units,
+bilinear interpolation, gaps in speed numbers and refusals.
+
+The CLI reads the numerical subset of an RS0003 JSON document. For example,
+`frankensim --json fan-map fan.json --pressure-pa 100 --speed-number 2 --license Apache-2.0`
+queries a discrete map. Use `--flow-m3-s` for continuous operation and
+declare the actual source license. The output gives a table estimate of
+standard flow, impeller rev/s and mechanical shaft power in watts. This
+query does not validate the entire representation, evaluate the stability
+curve, size a motor or predict the installed duct operating point.
+
+### ASHRAE 205 chiller cooling query
+
+`performance::chiller::ChillerMap` reads unscaled, all-NORMAL RS0001 v2.0.0
+cooling tables. Axes run from slowest to fastest in this order — evaporator
+flow (m³/s), leaving temperature (K), condenser flow (m³/s), entering
+temperature (K), then compressor sequence. Only continuous control interpolates
+between sequence numbers. G0/G1 tests check stage selection, interpolation
+and domain refusal. `chiller-map` returns input power, net evaporator and
+condenser capacities, oil cooler heat and auxiliary heat in watts as tabulated.
+It applies no balance correction, extrapolation, standby or cycling model.
+
+### Material claims
+
 - `PropertyKey` — (name, `fs_qty::Dims`) pair. The dims are registered
   on first insertion; reusing a name with different dims is a refusal,
   so one vocabulary name can never quietly alias two physical
@@ -129,7 +199,12 @@ persistence.
   Tensor component keys reuse these same response payloads and evaluator.
 - `UncertaintyModel` — `Unstated` (admitted AND marked; PR-4 never lets
   it launder into a certified band), absolute `HalfWidth`, or
-  `RelativeHalfWidth`, each with confidence strictly in (0, 1).
+  `RelativeHalfWidth`, each with confidence strictly in (0, 1), or `Range`, an
+  absolute or relative half-width whose source gives no confidence level. A
+  range answers with a numerical band and no statistical certificate, cannot
+  anchor a joint band, and never stands for a standard deviation. In a source
+  row it is written `absolute` or `relative` with `not-given`, `-` in the two
+  confidence fields. `half_width_at(value)` and `confidence()` read every form.
 - `InterpolationPolicy` — `LinearInside`, `ConstantWithinValidity`, or
   `TabulatedOnly`. Extrapolation is never implicit.
 - `PropertyClaim` — key + value + `fs_evidence::ValidityDomain` (THE
@@ -227,7 +302,16 @@ persistence.
 - `ClaimSet` — the PR-1 append-only container. `register_observation`
   and `insert_claim` are the ONLY mutations; both are fail-closed and
   idempotent by content identity. `claims_for(name)` returns EVERY
-  claim for a name in insertion order — conflicting observations stay
+  claim for a property in insertion order, whichever accepted spelling the
+  caller or the claim uses. `canonical_property_name` decides that: a hyphen
+  equals an underscore, and other synonyms must be listed in
+  `data/matdb/PROPERTY_NAMES.tsv`, only when both names mean one quantity.
+  `apparent-thermal-conductivity`, `bulk-density` and `latent-heat` therefore
+  never answer for `thermal_conductivity`, `density` or `latent-heat-fusion`.
+  Every query uses this lookup, so solvers name a property once. Claims,
+  hashes and receipts keep the published spelling, and dimensions and kinds
+  are still checked. Two spellings on one card are two claims on one property:
+  a single-claim query refuses them as ambiguous. Conflicting observations stay
   separate `PropertyClaim`s, and fusion is an explicit query-time
   policy (PR-4), never a map overwrite that invents a canonical value.
   Selection is either a named `SelectionPolicy` (`query`) or an exact
@@ -239,6 +323,10 @@ persistence.
   resolves and evaluates identically, while WHO pinned it must be
   cross-checked against the external record (e.g. the project file),
   exactly like the query point.
+- `same_material(a, b)` — whether two `MaterialStateId::chemistry` names state
+  one material: equal text, or one grade in `data/matdb/GRADES.tsv`, where each
+  row quotes the source words that support it. An unlisted name matches only
+  itself. It compares designations, not heat lots, phases or processes.
 - `ClaimSet::{query_envelope, query_envelope_typed}` own conservative-box
   support for discovery and project binding. `ClaimSelection` retains either
   the existing policy or an exact pin. `EnvelopeAnswer` keeps both corner
@@ -1362,7 +1450,8 @@ migration equivalence lives in fs-dcontact's battery.
   and the block's numbers remain pack-admitted data, not a certified
   enclosure.
   `query_joint_typed` distinguishes complete keys: different tensor coefficients
-  or test contexts may share a property name. Repeated complete keys refuse.
+  or test contexts may share a property name. Repeated complete keys refuse, and
+  so do two spellings that select one claim.
   Receipt replay recovers those contexts from selected content-pinned claims;
   swapping same-name coefficients without their receipts/covariance refuses.
   G3 `g3_same_name_tensor_components_retain_joint_covariance_and_replay` checks
@@ -1394,3 +1483,16 @@ migration equivalence lives in fs-dcontact's battery.
   the L1 codec therefore proves every present receipt is linked, not that the
   receipt set exhausts every numeric field. Source-format policy owns that
   completeness check in the offline compiler.
+- Nuclear fuel, point-reactor kinetics/feedback/decay-heat, and pin-to-coolant
+  conductance schema entries in `fs_matdb::nuclear` are data-only coherent-SI
+  property descriptors (`NUCLEAR_PROPERTY_SCHEMA`, `nuclear_property_key`,
+  `validate_nuclear_property_key`); `fs-matdb` executes no kinetics, Doppler,
+  decay-heat, or cross-section evaluator. Point-reactor cards declare an
+  explicit `fission_energy_delayed_source_flag` (`1.0` = decay-heat groups
+  authoritative, `2.0` = ENDF MF1/MT458 delayed beta/gamma authoritative) so
+  consumers never double-count delayed fission-product energy.
+- Airfoil section geometry and polar schema entries in `fs_matdb::airfoil` are
+  data-only coherent-SI descriptors (`AIRFOIL_PROPERTY_SCHEMA`,
+  `airfoil_property_key`, `validate_airfoil_property_key`; angles normalized to
+  radians as `Dims::NONE`); `fs-matdb` performs no thin-airfoil evaluation,
+  stall blending, or separated-flow modeling.

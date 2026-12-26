@@ -53,7 +53,7 @@ from descriptors import (  # noqa: E402
     windows,
 )
 
-GRADER_VERSION = "instrgrade-7"
+GRADER_VERSION = "instrgrade-9"
 SR = 48000
 NOTE = {"C": 0, "Db": 1, "D": 2, "Eb": 3, "E": 4, "F": 5, "Gb": 6, "G": 7, "Ab": 8, "A": 9, "Bb": 10, "B": 11}
 NAMES = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
@@ -83,7 +83,11 @@ def cents(f: float, ref: float) -> float:
 
 # ----------------------------------------------------------------------------- io
 def load(path: Path, channel: int = 0) -> np.ndarray:
-    b = Path(path).read_bytes()
+    return decode_wav(Path(path).read_bytes(), path, channel)[0]
+
+
+def decode_wav(b: bytes, path: Path, channel: int = 0) -> tuple[np.ndarray, int]:
+    """Return resampled samples and original rate from a single snapshot of the file."""
     assert b[:4] == b"RIFF" and b[8:12] == b"WAVE", path
     fmt = data = None
     i = 12
@@ -115,7 +119,7 @@ def load(path: Path, channel: int = 0) -> np.ndarray:
         m = min(len(X), len(Y))
         Y[:m] = X[:m]
         x = np.fft.irfft(Y, n_out) * (n_out / len(x))
-    return x
+    return x, sr
 
 
 def write_wav(path: Path, x: np.ndarray, sr: int = SR):
@@ -151,8 +155,11 @@ def highpass(x, f0_expected=None, declared_family_corner=50.0, *, f0=None, f1=No
                 f_note = 2.0 * float(declared_family_corner)
         f1_use = min(float(declared_family_corner), 0.5 * f_note)
         f0_use = 0.6 * f1_use
-    g = np.clip((f - f0_use) / max(f1_use - f0_use, 1e-6), 0, 1)
-    X *= 0.5 - 0.5 * np.cos(np.pi * g)
+    # Above the raised cosine the gain is exactly one, even for a low note.
+    width = max(f1_use - f0_use, 1e-6)
+    stop = np.searchsorted(f, f0_use + width, side="right")
+    g = np.clip((f[:stop] - f0_use) / width, 0, 1)
+    X[:stop] *= 0.5 - 0.5 * np.cos(np.pi * g)
     return np.fft.irfft(X, n)[: len(x)]
 
 
@@ -171,10 +178,15 @@ def onset(x):
 
 
 # ------------------------------------------------------------- scale segmentation
-def segment_scale(x, min_gap_s=0.18):
-    """Split a UIowa chromatic scale (notes separated by silence) into note spans."""
-    hop = 480
+def segment_scale(x, min_gap_s=0.18, *, sr=SR):
+    """Split a UIowa scale into sample spans on the input clock (native PCM or the 48 kHz library)."""
+    hop = round(0.01 * sr)
+    if hop < 1:
+        raise ValueError("sample rate too low for 10 ms scale frames")
     n = len(x) // hop
+    if n < 3:
+        return []
+    gap_samples = round(min_gap_s * sr)
     rms = np.sqrt(np.mean(x[: n * hop].reshape(n, hop) ** 2, axis=1))
     floor = np.percentile(rms, 10)
     thr = max(1e-5, 0.0125 * rms.max(), 4 * floor)
@@ -192,11 +204,11 @@ def segment_scale(x, min_gap_s=0.18):
             k = j
             while k < n and not act[k]:
                 k += 1
-            if k - j >= int(min_gap_s * SR / hop) or k >= n:
+            if (k - j) * hop >= gap_samples or k >= n:
                 break
             j = k
         if j - i >= 3:
-            spans.append((max(0, i * hop - int(0.02 * SR)), min(len(x), j * hop + int(0.08 * SR))))
+            spans.append((max(0, i * hop - round(0.02 * sr)), min(len(x), j * hop + round(0.08 * sr))))
         i = j + 1
     return spans
 
@@ -770,6 +782,8 @@ def distance(da, db, nharm=20):
 
 # ---------------------------------------------------------------- reference library
 DYN = ("pp", "mf", "ff")
+BAR_INSTRUMENTS = {"xylophone", "marimba", "vibraphone"}
+CONDITION_FIELDS = ("mallet", "pedal", "release")
 
 
 def parse_ref_name(stem: str):
@@ -785,8 +799,98 @@ def parse_ref_name(stem: str):
     art = "pizz" if "pizz" in parts else ("arco" if "arco" in parts else
                                           ("vib" if ("vib" in parts or "Vib" in parts) else ("novib" if any(p.lower() in ("novib", "nonvib") for p in parts) else "")))
     sul = next((p for p in parts if p.startswith("sul")), "")
-    mallet = next((p for p in parts if p in ("rosewood", "hardrubber")), "")
-    return dict(inst=inst, dyn=dyn, range=rng, art=art, sul=sul, mallet=mallet)
+    labels = {p.lower() for p in parts}
+    mallets = labels & {"rosewood", "hardrubber", "cord", "rubber", "yarn"}
+    strokes = labels & {"roll", "deadstroke", "gliss"}
+    if len(mallets) > 1 or len(strokes) > 1:
+        raise ValueError(f"conflicting strike labels in {stem}")
+    pedals = set()
+    if inst in BAR_INSTRUMENTS:
+        if inst == "vibraphone":
+            pedals = labels & {"sustain", "shortsustain", "dampen"}
+            if "bow" in labels:
+                if strokes or mallets:
+                    raise ValueError(f"conflicting strike labels in {stem}")
+                strokes.add("bow")
+        if len(pedals) > 1:
+            raise ValueError(f"conflicting pedal labels in {stem}")
+        if len(labels.intersection(DYN)) > 1:
+            raise ValueError(f"conflicting dynamics in {stem}")
+        # An unrecognised Iowa performance tag must not silently mean a plain hit.
+        if rng:
+            unknown = labels - {inst, rng.lower(), dyn} - mallets - strokes - pedals
+            if unknown:
+                raise ValueError(f"unknown playing condition {sorted(unknown)} in {stem}")
+        art = next(iter(strokes), "")
+    meta = dict(inst=inst, dyn=dyn, range=rng, art=art, sul=sul, mallet=next(iter(mallets), ""))
+    if pedals:
+        meta["pedal"] = next(iter(pedals))
+    return meta
+
+
+def restore_conditions(entry):
+    """Recover labels dropped by legacy Iowa libraries, leaving the cache intact."""
+    if entry.get("inst") == "tin-whistle":
+        clip = re.fullmatch(r"tin-whistle-freesound-cernoel-\d+-(01|02)-[A-G]b?\d", entry.get("clip") or "")
+        if clip:
+            release = "held" if clip[1] == "01" else "short"
+            if entry.get("release", release) != release:
+                raise ValueError(f"conflicting release in {entry['clip']}")
+            entry["release"] = release
+    if entry.get("inst") in BAR_INSTRUMENTS:
+        meta = parse_ref_name(Path(entry["file"]).stem)
+        if meta["inst"] in BAR_INSTRUMENTS and meta["range"]:
+            # Bowed Iowa stems carry no dynamic. Recover the action anyway, and
+            # retain independent metadata for fields the source does not name.
+            declared = {k: meta[k] for k in ("inst", "dyn", "art", "mallet", "pedal")
+                        if meta.get(k) or k == "art"}
+            for field, value in declared.items():
+                if entry.get(field) and value != entry[field]:
+                    raise ValueError(f"conflicting {field} in {entry['file']}")
+            if meta["art"] == "bow" and entry.get("mallet"):
+                raise ValueError(f"conflicting mallet in {entry['file']}")
+            entry.update(declared)
+    return entry
+
+
+def same_condition(a, b):
+    """Dynamic and pitch are varied separately by the ruler."""
+    if a["inst"] != b["inst"] or a["art"] != b["art"]:
+        return False
+    if a["inst"] in BAR_INSTRUMENTS and not a.get("mallet"):
+        return False
+    if a["inst"] == "vibraphone" and not a.get("pedal"):
+        return False
+    if a["inst"] == "tin-whistle" and not a.get("release"):
+        return False
+    return all((a.get(k) or "") == (b.get(k) or "") for k in CONDITION_FIELDS)
+
+
+def matches_condition(entry, *, art=None, sul=None, mallet=None, pedal=None, release=None):
+    # No fallback from a plain hit to tremolo when only roll files exist.
+    if art is None and entry["inst"] in BAR_INSTRUMENTS:
+        art = ""
+    if art is not None and entry["art"] != art:
+        return False
+    if sul and entry.get("sul") != sul:
+        return False
+    return all(value is None or entry.get(k) == value
+               for k, value in (("mallet", mallet), ("pedal", pedal), ("release", release)))
+
+
+def performance_matches(entry, conditions):
+    """Match the commanded task, never select on a render's measured decay."""
+    if conditions.get("sul") and entry.get("sul") != conditions["sul"]:
+        return False
+    required = set()
+    if entry["inst"] in BAR_INSTRUMENTS:
+        required.add("mallet")
+    if entry["inst"] == "vibraphone":
+        required.add("pedal")
+    if entry["inst"] == "tin-whistle":
+        required.add("release")
+    return all(conditions.get(k) and conditions[k] == entry.get(k)
+               for k in required | {k for k in CONDITION_FIELDS if entry.get(k) or conditions.get(k)})
 
 
 def library_entries(p: Path, heavy: bool = True):
@@ -833,7 +937,7 @@ def library_entries(p: Path, heavy: bool = True):
 def build_library(wav_dir: Path, cache: Path, jobs: int = 1, heavy: bool = True):
     """Per-file library of described reference notes; `jobs` > 1 fans the files over processes."""
     if cache.exists():
-        return json.loads(cache.read_text())
+        return [restore_conditions(e) for e in json.loads(cache.read_text())]
     paths = sorted(Path(wav_dir).glob("*.wav"))
     if jobs > 1:
         import multiprocessing
@@ -855,18 +959,14 @@ def ref_audio(entry, wav_dir: Path, dur=None):
     return x[a:b]
 
 
-def find(lib, inst, note, dyn=None, art=None, sul=None, mallet=None, tol=0):
+def find(lib, inst, note, dyn=None, art=None, sul=None, mallet=None, tol=0, pedal=None, release=None):
     out = []
     for e in lib:
         if e["inst"] != inst or abs(e["note"] - note) > tol:
             continue
         if dyn and e["dyn"] != dyn:
             continue
-        if art and e["art"] != art:
-            continue
-        if sul and e["sul"] != sul:
-            continue
-        if mallet and e["mallet"] != mallet:
+        if not matches_condition(e, art=art, sul=sul, mallet=mallet, pedal=pedal, release=release):
             continue
         out.append(e)
     return out
@@ -875,10 +975,10 @@ def find(lib, inst, note, dyn=None, art=None, sul=None, mallet=None, tol=0):
 def rulers(lib, target):
     """Real-vs-real distances around one reference note."""
     inst, note, dyn = target["inst"], target["note"], target["dyn"]
-    same = [e for e in lib if e["inst"] == inst and e["note"] == note and e["art"] == target["art"] and e is not target]
+    same = [e for e in lib if same_condition(e, target) and e["note"] == note and e is not target]
     other_dyn = [distance(target["desc"], e["desc"])["spec_db"] for e in same if e["dyn"] != dyn]
     neigh = [distance(target["desc"], e["desc"])["spec_db"] for e in lib
-             if e["inst"] == inst and e["art"] == target["art"] and e["dyn"] == dyn and abs(e["note"] - note) in (1, 2)]
+             if same_condition(e, target) and e["dyn"] == dyn and abs(e["note"] - note) in (1, 2)]
     others = {}
     for e in lib:
         if e["inst"] != inst and abs(e["note"] - note) <= 1 and e["dyn"] == dyn and e["kind"] == target["kind"]:

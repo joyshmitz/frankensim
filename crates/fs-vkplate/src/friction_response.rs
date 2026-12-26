@@ -13,6 +13,8 @@ use crate::mindlin_contact::{Candidate as MindlinCandidate, MindlinContact};
 #[derive(Clone, Default)]
 pub(crate) struct Workspace {
     core: IslandWorkspace,
+    response: ResponsePlan,
+    normal_defect: Vec<f64>,
     active: Vec<usize>,
     tangents: Vec<Tangential>,
     normal_slot: Vec<usize>,
@@ -23,10 +25,12 @@ pub(crate) struct Workspace {
     nonlocal: Vec<usize>,
     nodes: Vec<(usize, usize)>,
     seen: Vec<bool>,
-    stuck: Vec<bool>,
+    // Final rounded-pose audit, indexed by active slot. Keep these private
+    // until all contacts and retained shear histories have been accepted.
+    reactions: Vec<(f64, bool)>,
     // Signed applied reactions, indexed like Instrument::frictions. These
     // accepted values also warm-start the next solve; trials never change them.
-    applied: Vec<[f64; 2]>,
+    pub(crate) applied: Vec<[f64; 2]>,
     mindlin_candidates: Vec<MindlinCandidate>,
 }
 
@@ -45,6 +49,154 @@ fn touch(work: &mut Workspace, bodies: &[Body], queue: &mut ContactQueue, b: usi
     } else if queue.mark[b][i] != queue.batch {
         queue.mark[b][i] = queue.batch;
         work.nodes.push((b, i));
+    }
+}
+
+/// Repeated Bᵀ A⁻¹ B actions at a fixed pose. Keep one slot per touched
+/// diagonal node and all nodes of each SAV body, including those outside B.
+/// Only use this scratch between the direct warm solve and final replay.
+#[derive(Clone, Default)]
+struct ResponsePlan {
+    offsets: Vec<usize>,
+    // Node count and 4 + gᵀ D⁻¹ g per shell, then [D⁻¹, g, D⁻¹ g] per node.
+    sav: Vec<(usize, f64)>,
+    coefficients: Vec<[f64; 3]>,
+    local: Vec<(usize, usize)>,
+    diagonal: Vec<f64>,
+    lengths: Vec<usize>,
+    terms: Vec<(usize, f64)>,
+    rhs: Vec<f64>,
+}
+
+impl ResponsePlan {
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &mut self,
+        bodies: &[Body],
+        contacts: &[Contact],
+        frictions: &[Friction],
+        mindlin: &[MindlinContact],
+        normal_indices: &[usize],
+        active: &[usize],
+        nonlocal: &[usize],
+        nodes: &[(usize, usize)],
+        k: f64,
+    ) -> bool {
+        // Volume and modal loads have additional columns in the inverse.
+        // Keep those and purely local islands on the direct path.
+        if nonlocal.is_empty()
+            || nonlocal.iter().any(|&b| {
+                let body = &bodies[b];
+                !body.sav
+                    || body.air_mass != 0.0
+                    || body.head_radiation.is_some()
+                    || !(body.h * body.h).is_finite()
+            })
+        {
+            return false;
+        }
+        self.local.clear();
+        self.local.extend_from_slice(nodes);
+        self.local.sort_unstable();
+        self.diagonal.clear();
+        self.diagonal
+            .extend(self.local.iter().map(|&(b, i)| bodies[b].compliance(i, k)));
+        let mut size = nodes.len();
+        self.offsets.resize(bodies.len(), 0);
+        self.sav.clear();
+        self.coefficients.clear();
+        for &b in nonlocal {
+            self.offsets[b] = size;
+            size += bodies[b].tmp.len();
+            let body = &bodies[b];
+            // The SAV-only inverse in solve_body_response has a fixed
+            // denominator and correction column throughout this attempt.
+            let mut gzg = 0.0;
+            for i in 0..body.tmp.len() {
+                let ia = body.cf[i][0];
+                let g = body.g[i];
+                let z = g * ia;
+                gzg += g * z;
+                self.coefficients.push([ia, g, z]);
+            }
+            self.sav.push((body.tmp.len(), 4.0 + gzg));
+        }
+        self.rhs.resize(size, 0.0);
+        self.lengths.clear();
+        self.terms.clear();
+        let mut add = |terms: &[(usize, usize, f64)], sign: f64| {
+            let start = self.terms.len();
+            for &(b, i, w) in terms {
+                if w != 0.0 {
+                    let slot = if bodies[b].nonlocal_response() {
+                        self.offsets[b] + i
+                    } else {
+                        self.local.binary_search(&(b, i)).expect("touched node")
+                    };
+                    self.terms.push((slot, sign * w));
+                }
+            }
+            self.terms.len() - start
+        };
+        for &ci in normal_indices {
+            let c = &contacts[ci];
+            self.lengths.push(add(&c.a, 1.0) + add(&c.b, -1.0));
+        }
+        for &fi in active {
+            self.lengths.push(add(&frictions[fi].sx, 1.0));
+            self.lengths.push(add(&frictions[fi].sy, 1.0));
+        }
+        for contact in mindlin {
+            self.lengths.push(add(contact.footprint(), 1.0));
+        }
+        true
+    }
+
+    fn apply(&mut self, normal_count: usize, force: &[f64], response: &mut [f64]) {
+        self.rhs.fill(0.0);
+        let mut remaining = self.terms.as_slice();
+        for (&length, &q) in self.lengths.iter().zip(force) {
+            let (row, rest) = remaining.split_at(length);
+            for &(i, w) in row {
+                self.rhs[i] += w * q;
+            }
+            remaining = rest;
+        }
+        let (local, shells) = self.rhs.split_at_mut(self.diagonal.len());
+        for (v, &c) in local.iter_mut().zip(&self.diagonal) {
+            *v *= c;
+        }
+        let mut start = 0;
+        for &(len, denominator) in &self.sav {
+            let rhs = &mut shells[start..start + len];
+            let column = &self.coefficients[start..start + len];
+            start += len;
+            let mut gy = 0.0;
+            for (v, &[ia, g, _]) in rhs.iter_mut().zip(column) {
+                *v *= ia;
+                gy += g * *v;
+            }
+            let cg = gy / denominator;
+            if cg != 0.0 {
+                for (v, &[ia, _, z]) in rhs.iter_mut().zip(column) {
+                    // Keep the signed zero from the absent volume column.
+                    *v -= z * cg + 0.0 * ia;
+                }
+            }
+        }
+        // Preserve the original row order, repeated terms, and the two
+        // different zero seeds used by the normal and shear reductions.
+        remaining = &self.terms;
+        for (slot, (&length, out)) in self.lengths.iter().zip(response).enumerate() {
+            let (row, rest) = remaining.split_at(length);
+            let values = row.iter().map(|&(i, w)| w * self.rhs[i]);
+            *out = if slot < normal_count {
+                values.fold(0.0, |a, b| a + b)
+            } else {
+                values.sum()
+            };
+            remaining = rest;
+        }
     }
 }
 
@@ -235,7 +387,7 @@ fn attempt_candidate(
         work.applied.fill([0.0; 2]);
         return Ok((report, SolveReport::default()));
     }
-    contact_response::prepare(bodies, contacts, queue, normal, k)?;
+    contact_response::prepare::<false>(bodies, contacts, queue, normal, k)?;
     let n = normal.indices.len();
     work.active.clear();
     work.tangents.clear();
@@ -340,11 +492,17 @@ fn attempt_candidate(
     if spent.rounded_pose_retries > 0 {
         work.previous_force.copy_from_slice(work.core.forces());
     }
+    if spent.rounded_pose_retries == 0 {
+        work.normal_defect.clear();
+    }
+    let correct_pose = !work.normal_defect.is_empty() && spent.normal_residual > 1.0;
     work.paths.resize(work.predicted.len(), 0.0);
-    work.stuck.resize(work.active.len(), false);
+    work.reactions.resize(work.active.len(), (0.0, false));
     work.mindlin_candidates.clear();
     let Workspace {
         core,
+        response: plan,
+        normal_defect,
         active,
         tangents,
         predicted,
@@ -353,11 +511,16 @@ fn attempt_candidate(
         paths,
         nonlocal,
         nodes,
-        stuck,
+        reactions,
         applied,
         mindlin_candidates,
         ..
     } = work;
+    // The first application may be the entire warm solve. Use body scratch
+    // directly then, and compile the fixed footprints only on reuse. Never
+    // carry the mapping across a new pose, active set or rounded retry.
+    let mut applications = 0_usize;
+    let mut prepared = false;
     let mut report = core
         .solve(
             predicted,
@@ -372,6 +535,23 @@ fn attempt_candidate(
             },
             acceptance,
             |force, response| {
+                applications += 1;
+                if applications == 2 {
+                    prepared = plan.prepare(
+                        bodies,
+                        contacts,
+                        frictions,
+                        mindlin,
+                        &normal.indices,
+                        active,
+                        nonlocal,
+                        nodes,
+                        k,
+                    );
+                }
+                if prepared {
+                    return plan.apply(n, force, response);
+                }
                 apply_response(
                     bodies,
                     contacts,
@@ -391,7 +571,11 @@ fn attempt_candidate(
                     &contacts[normal.indices[slot]],
                     normal.previous[slot],
                     normal.crush[slot].as_ref(),
-                    d,
+                    if correct_pose {
+                        d + normal_defect[slot]
+                    } else {
+                        d
+                    },
                     k,
                 )
             },
@@ -424,27 +608,30 @@ fn attempt_candidate(
                 }
             })
         })?;
+    let forces = core.forces();
+    // A nonzero warm start that passed immediately has just left its
+    // aggregate response in body.tmp. A zero start skips the callback,
+    // and Krylov may leave a direction there. Replay in both cases.
+    if report.newton_iterations != 0 || report.compliance_applications != 1 {
+        apply_response(
+            bodies,
+            contacts,
+            frictions,
+            mindlin,
+            &normal.indices,
+            active,
+            nonlocal,
+            nodes,
+            k,
+            forces,
+            paths,
+        );
+        report.compliance_applications += 1;
+    }
     report.newton_iterations += spent.newton_iterations;
     report.linear_iterations += spent.linear_iterations;
     report.compliance_applications += spent.compliance_applications;
     report.rounded_pose_retries = spent.rounded_pose_retries;
-    let forces = core.forces();
-    // The last Krylov action is not the accepted force. Apply the entire
-    // accepted aggregate once, including zero forces, before publication.
-    apply_response(
-        bodies,
-        contacts,
-        frictions,
-        mindlin,
-        &normal.indices,
-        active,
-        nonlocal,
-        nodes,
-        k,
-        forces,
-        paths,
-    );
-    report.compliance_applications += 1;
     for &b in nonlocal.iter() {
         if bodies[b]
             .wn
@@ -461,15 +648,31 @@ fn attempt_candidate(
         }
     }
     let mut displacement_residual = 0.0_f64;
+    let retry = spent.rounded_pose_retries;
+    let had_defect = !normal_defect.is_empty();
     for (slot, &ci) in normal.indices.iter().enumerate() {
         let c = &contacts[ci];
         let mut d = -c.gap;
+        let mut tail = 0.0;
         for (terms, sign) in [(&c.a, 1.0), (&c.b, -1.0)] {
             for &(b, i, w) in terms {
                 if w != 0.0 {
-                    d += sign * w * (bodies[b].wn[i] - bodies[b].tmp[i]);
+                    let term = sign * w * (bodies[b].wn[i] - bodies[b].tmp[i]);
+                    if retry == 0 {
+                        d += term;
+                    } else {
+                        // The gap and the displacements can be millimetres
+                        // while the penetration is only nanometres. Recover
+                        // the low bits lost before the cancelling term.
+                        let (sum, error) = fs_math::eft::two_sum(d, term);
+                        d = sum;
+                        tail += error;
+                    }
                 }
             }
+        }
+        if retry != 0 {
+            d += tail;
         }
         paths[slot] = d;
         let (expected, slope) =
@@ -489,7 +692,22 @@ fn attempt_candidate(
         if !scale.is_finite() {
             return Err(fail(SolveError::InvalidResponse));
         }
-        report.normal_residual = report.normal_residual.max((force - expected).abs() / scale);
+        let residual = (force - expected).abs() / scale;
+        report.normal_residual = report.normal_residual.max(residual);
+        // Freeze the difference between rounding the individual nodes
+        // and applying the aggregate response only for rows that missed.
+        // If the correction crossed a rounding boundary, split the two
+        // measured defects on the last retry. Neither the displacement
+        // audit nor the actual normal law above uses this offset.
+        if residual > 1.0 && retry > 0 && retry < ROUNDED_POSE_RETRIES {
+            normal_defect.resize(n, 0.0);
+            let defect = d - core.paths()[slot];
+            normal_defect[slot] = if had_defect {
+                0.5 * (normal_defect[slot] + defect)
+            } else {
+                defect
+            };
+        }
     }
     report.friction_work_j = 0.0;
     report.dissipated_j = 0.0;
@@ -513,9 +731,6 @@ fn attempt_candidate(
             paths[at + axis] = s[axis];
         }
         let normal_force = forces[tangents[slot].normal];
-        let slip = s[0].hypot(s[1]);
-        let slip_scale = controls.displacement_tolerance
-            + controls.relative_tolerance * slip.max(predicted[at].hypot(predicted[at + 1]));
         let check = check_friction(
             normal_force,
             q,
@@ -537,7 +752,7 @@ fn attempt_candidate(
         // roundoff tolerance; it is never silently relabelled as heat.
         report.friction_work_j += check.friction_work_j;
         report.dissipated_j += (-check.friction_work_j).max(0.0);
-        stuck[slot] = normal_force > 0.0 && slip <= slip_scale;
+        reactions[slot] = (check.magnitude_n, check.stuck);
     }
     let retained_start = n + 2 * active.len();
     for (slot, contact) in mindlin.iter().enumerate() {
@@ -624,8 +839,7 @@ fn attempt_candidate(
     for (slot, &fi) in active.iter().enumerate() {
         let at = n + 2 * slot;
         applied[fi] = [-forces[at], -forces[at + 1]];
-        frictions[fi].force = forces[at].hypot(forces[at + 1]);
-        frictions[fi].stuck = stuck[slot];
+        (frictions[fi].force, frictions[fi].stuck) = reactions[slot];
     }
     for (contact, candidate) in mindlin.iter_mut().zip(mindlin_candidates.drain(..)) {
         contact.publish(candidate);
@@ -641,4 +855,134 @@ fn attempt_candidate(
         },
         report,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contact_island_tests::loaded_body;
+    use crate::friction_contact_tests::turning_oscillator;
+
+    #[test]
+    fn repeated_actions_match_direct_footprints_bit_for_bit() {
+        let k = 0.001;
+        let (mut bodies, mut contacts, mut friction) = turning_oscillator(k);
+        bodies[1] = loaded_body(k);
+        bodies.push(loaded_body(k));
+        bodies[3].head_radiation = None;
+        bodies[3].air_mass = 0.0;
+        bodies[3].g[1] = 700.0;
+        contacts[0].a = vec![(1, 3, 1.0), (0, 0, -0.25), (1, 3, 0.125)];
+        contacts[0].b = vec![(3, 1, 0.7), (1, 3, 1.0), (2, 0, 0.0)];
+        friction[0].sx = vec![(1, 3, 0.4), (2, 0, 0.1), (1, 2, -0.75), (0, 0, 1.0)];
+        friction[0].sy.clear();
+        let mut plan = ResponsePlan::default();
+        let nodes = [(2, 0), (0, 0)];
+        let prepare =
+            |plan: &mut ResponsePlan, bodies: &[Body], contacts: &[Contact], fr: &[Friction]| {
+                plan.prepare(bodies, contacts, fr, &[], &[0], &[0], &[3, 1], &nodes, k)
+            };
+        // Either additional load column requires the full inverse.
+        bodies[1].air_mass = 0.0;
+        assert!(!prepare(&mut plan, &bodies, &contacts, &friction));
+        bodies[1].head_radiation = None;
+        bodies[1].air_mass = 0.12;
+        assert!(!prepare(&mut plan, &bodies, &contacts, &friction));
+        bodies[1].air_mass = 0.0;
+        // Rebuild with the same lengths but a different pose and topology.
+        for pass in 0..2 {
+            if pass == 1 {
+                bodies[1].g[3] = -80.0;
+                contacts[0].a.reverse();
+                friction[0].sx[2].1 = 0;
+            }
+            assert!(prepare(&mut plan, &bodies, &contacts, &friction));
+            let mut reference = bodies.clone();
+            for force in [
+                [1.0, -3.75, 4.5],
+                [-0.0, 0.0, -0.0],
+                [f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 1.0],
+                [-1e100, 1e-100, -1.0],
+            ] {
+                let mut expected = [f64::NAN; 3];
+                let mut actual = [f64::NAN; 3];
+                apply_response(
+                    &mut reference,
+                    &contacts,
+                    &friction,
+                    &[],
+                    &[0],
+                    &[0],
+                    &[3, 1],
+                    &nodes,
+                    k,
+                    &force,
+                    &mut expected,
+                );
+                plan.apply(1, &force, &mut actual);
+                assert!(actual.iter().all(|v| v.is_finite()));
+                assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn replay_reuses_only_the_current_nonzero_warm_response() {
+        let k = 0.001;
+        let (mut bodies, mut contacts, mut friction) = turning_oscillator(k);
+        let mut work = Workspace::default();
+        let mut normal = contact_response::Workspace::default();
+        let mut queue = ContactQueue::default();
+        let mut solve =
+            |bodies: &mut [Body], contacts: &mut [Contact], friction: &mut [Friction]| {
+                solve_contacts_with_friction_checked(
+                    bodies,
+                    contacts,
+                    friction,
+                    &mut [],
+                    &mut queue,
+                    &mut normal,
+                    &mut work,
+                    k,
+                    NormalControls::default(),
+                    Controls::default(),
+                )
+                .unwrap()
+                .1
+            };
+        let initial = solve(&mut bodies, &mut contacts, &mut friction);
+        assert!(initial.newton_iterations > 0);
+        assert!(contacts[0].force > 0.0 && friction[0].force > 0.0);
+        let (mut repeated, _, _) = turning_oscillator(k);
+        for b in &mut repeated {
+            b.tmp.fill(f64::NAN);
+        }
+        let warm = solve(&mut repeated, &mut contacts, &mut friction);
+        assert_eq!(warm.newton_iterations, 0);
+        assert_eq!(warm.compliance_applications, 1);
+        assert_eq!(
+            warm.friction_work_j.to_bits(),
+            initial.friction_work_j.to_bits()
+        );
+        for (a, b) in bodies.iter().zip(&repeated) {
+            assert_eq!(a.wn, b.wn);
+        }
+
+        // Remove the tangent for one solve, clearing its warm reaction.
+        // A zero aggregate on reactivation must clear stale body scratch.
+        let (mut free, mut open, mut rim) = turning_oscillator(k);
+        open[0].gap = 1.0;
+        solve(&mut free, &mut open, &mut []);
+        let expected: Vec<_> = free.iter().map(|b| b.wn.clone()).collect();
+        for b in &mut free {
+            b.tmp.fill(f64::NAN);
+        }
+        let unloaded = solve(&mut free, &mut open, &mut rim);
+        assert_eq!(unloaded.newton_iterations, 0);
+        assert_eq!(unloaded.compliance_applications, 1);
+        assert_eq!(unloaded.friction_work_j, 0.0);
+        for (b, prediction) in free.iter().zip(expected) {
+            assert_eq!(b.wn, prediction);
+        }
+    }
 }

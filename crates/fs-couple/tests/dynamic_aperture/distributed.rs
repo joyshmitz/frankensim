@@ -1,5 +1,6 @@
 //! Independent manufactured momentum/work checks for spatially distinct contacts.
 use super::*;
+use fs_couple::{ModuleWindowAudit, PortedModule};
 fn distributed() -> Obstacle {
     Obstacle::new(vec![-0.4,-1.0,-1.7,0.3],4,1,
         vec![-2e-5,2e-5,1e-5,-1e-5],vec![0.1,0.2,0.3,0.4],1e8,2.0,
@@ -37,7 +38,8 @@ fn multiple_lay_points_solve_actual_momentum_pressure_and_contact_work_together(
     let (m,k,rest) = (s.mass_kg,s.stiffness_n_m,s.aperture.rest_opening_m);
     let area = k*rest/s.aperture.closing_pressure_pa;
     let damping = 2.0*s.damping_ratio*(m*k).sqrt();
-    for (y,next_y,v) in [(-1e-4,-9e-5,0.2),(2e-5,-1e-5,-0.1),(-1e-5,2e-5,0.1)] {
+    // The closing case engages the affine contact at 50 µm on the free branch.
+    for (y,next_y,v) in [(-1e-4,-9e-5,0.2),(6e-5,3e-5,-0.1),(-1e-5,2e-5,0.1)] {
         let vm = (next_y-y)/dt;
         let (force, contact_loss) = reaction(&law,y,next_y,vm);
         // The total force the propagator held, its end velocity and viscous loss.
@@ -72,6 +74,10 @@ fn multiple_lay_points_solve_actual_momentum_pressure_and_contact_work_together(
         assert!((f.dissipated_energy_j-expected_loss).abs() < 1e-9*expected_loss.max(1e-20),"{propagator:?}");
         let scale = f.stored_energy_j+f.storage_change_j.abs()+f.dissipated_energy_j+f.pressure_work_j.abs();
         assert!(f.balance_residual_j().abs() <= 1e-10*scale,"{propagator:?}");
+        let ModuleWindowAudit::Available(report) = valve.audit_last_window().unwrap() else {
+            panic!("accepted {propagator:?} step has no port audit");
+        };
+        assert!(report.violations().is_empty(), "{propagator:?}: {:?}", report.violations());
     }
     }
 }

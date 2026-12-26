@@ -11,21 +11,24 @@ description = "Rational B-spline charts: i128-bounded exact refinement, certifie
 layer = "L2"
 
 [dependencies]
+fs-alloc = { path = "../fs-alloc" }
 fs-evidence = { path = "../fs-evidence" }
 fs-exec = { path = "../fs-exec" }
 fs-geom = { path = "../fs-geom" }
 fs-ivl = { path = "../fs-ivl" }
 fs-math = { path = "../fs-math" }
+fs-rep-mesh = { path = "../fs-rep-mesh" }
 
 [dev-dependencies]
-asupersync = { path = "../../../asupersync" }
+asupersync = { version = "0.7.0", path = "../../../asupersync" }
 fs-ad = { path = "../fs-ad" }
-fs-alloc = { path = "../fs-alloc" }
 
 [features]
+# Outward distance and segment clearance can be used without the SDF adapter.
+nurbs-distance = []
 # [F]-gated per the Ambition-Tag rule: the NURBS->SDF converter ships
 # disabled until its Gauntlet tier is green.
-nurbs-sdf = []
+nurbs-sdf = ["nurbs-distance"]
 # [F]-gated: the SDF->NURBS refit ships disabled until its Gauntlet tier
 # is green. Depends on nurbs-sdf (the CSG acceptance closes the loop
 # through the forward converter + sampled sheaf evidence).
@@ -48,12 +51,12 @@ required-features = ["nurbs-sdf"]
 
 [[test]]
 name = "distance"
-required-features = ["nurbs-sdf"]
+required-features = ["nurbs-distance"]
 
 [[test]]
 name = "trimmed_distance"
-required-features = ["nurbs-sdf"]
+required-features = ["nurbs-distance"]
 
 [[test]]
 name = "segment_distance"
-required-features = ["nurbs-sdf"]
+required-features = ["nurbs-distance"]

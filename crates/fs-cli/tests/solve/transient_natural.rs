@@ -225,7 +225,7 @@ fn checked_uniform(initial: f64, watts: f64) -> ThermalRun {
         n(last, "stored_energy_change_j") / n(last, "dt_s"),
         2e-9,
     );
-    let endpoint = solved.receipt.get("natural").unwrap().get("laws").unwrap()
+    let endpoint = solved.receipt.get("natural_convection").unwrap().get("laws").unwrap()
         .as_array().unwrap();
     close(n(&endpoint[0], "mean_wall_k"), final_k, 2e-8);
     solved
@@ -621,6 +621,7 @@ fn g3_native_capacity_natural_adjoint_differentiates_hot_cold_and_radiative_hist
             if radiative {
                 radiation_product::declare(&mut spec, &card, "air", ADJOINT_RADIATION_RESERVOIR_K);
             }
+            cover_declared_ambients(&mut spec);
             let plain = run(&spec, &cards, &bytes);
             let mut requested = spec.clone();
             request_natural_adjoint(&mut requested, "temperature-final-adjoint");

@@ -1,14 +1,13 @@
 //! Simultaneous prescribed- or contact-loaded friction on ONE mechanical network.
 //!
-//! Every plain or contact-loaded port solves its branch on its END slip speed,
+//! Plain, contact-loaded and material-layer ports can use the end slip speed,
 //! e_i = u_i - b_i^T v_end = e_free_i - sum_j Y_ij F_j, with Y_ij = b_i^T v(b_j)
 //! the end mobility (MagentaBadger 8060). The line belongs to the bank: a series
-//! drive, a material shear layer, a Mindlin contact or a bound bow residual on
-//! any port keeps every port on the displacement line d_i = u_i dt - b_i^T delta_q = d_free_i - sum_j
-//! S_ij F_j, so no joint solve mixes the two, and a dry port in such a bank keeps
-//! that line's period-2 traction alternation. Both maps include all body, spring
-//! and dashpot reactions, and every port's work is F_i d_i on its actual
-//! displacement.
+//! drive, Mindlin contact or bound bow residual keeps every port on the
+//! displacement line d_i = u_i dt - b_i^T delta_q = d_free_i - sum_j S_ij F_j.
+//! Both maps include the coupled reactions. Port work uses F_i d_i, with
+//! the endpoint film's difference F_i (d_i - dt e_i) declared separately
+//! from constitutive dissipation.
 //! An endpoint port's interior stuck step targets end slip -D_i, the actual
 //! slip its stuck run has accumulated since the entry step, as the single port
 //! does (MagentaBadger 8297).
@@ -83,15 +82,15 @@ pub struct FrictionPortFrame {
     pub traction_n: f64,
     /// Actual surface-minus-attachment displacement over the step [m].
     pub slip_distance_m: f64,
-    /// Actual end slip speed u - b^T v_end [m/s] on an endpoint port; `None`
-    /// on a series-drive or shear-layer port, which keeps the displacement line.
+    /// Actual end slip speed u - b^T v_end [m/s] when the bank uses the
+    /// endpoint line. Displacement-line banks report `None`.
     pub end_slip_speed_m_s: Option<f64>,
     /// Work supplied by this prescribed moving surface, F*u*dt [J].
     pub drive_work_j: f64,
     /// Nonnegative dissipation [J]: dry sliding work or physical layer plastic loss.
     pub dissipation_j: f64,
-    /// F*d not certified as kinetic loss, as in the single owner's frame.
-    /// Signed: positive absorbs, negative injects [J]. Zero on a layer port.
+    /// Signed work outside the constitutive balance [J]. An endpoint layer
+    /// reports F*(d - dt*e); positive absorbs, negative injects.
     pub declared_slip_work_j: f64,
     /// Physical loss in this port's series-drive dashpot [J], separately from
     /// interface loss. Already included in `friction_dissipation_j`.
@@ -694,7 +693,6 @@ impl MultiFrictionModalSystem {
         if let Some(state) = &mut self.core.nonlinear { state.discard_staged_history_heat(); }
         poll(gate)?;
         self.endpoint_line = self.series_drives.iter().all(Option::is_none)
-            && self.shear_layers.iter().all(Option::is_none)
             && self.mindlin_contacts.iter().all(Option::is_none) && self.friction_residual.is_none();
         if self.friction_residual.is_some() { self.admit_friction_residual()?; }
         if let Some(offsets) = obstacle_offsets {
@@ -894,10 +892,13 @@ impl MultiFrictionModalSystem {
             })
             .collect();
         // In the reaction iteration's held pass, the partition the previous
-        // trial resolved goes first, while it still holds a consistent state.
+        // trial resolved goes first while it still holds a consistent state,
+        // provided a nonzero active-set budget was granted.
         let held = match &self.held_partition {
-            Some(held) => active_set::held_partition(&a, &f, &normal, &lawrefs, dt, held)?,
-            None => None,
+            Some(held) if self.active_set_budget > 0 => {
+                active_set::held_partition(&a, &f, &normal, &lawrefs, dt, held)?
+            }
+            _ => None,
         };
         let resolution = match held {
             Some((tractions, regimes)) => active_set::Resolution::Solved(tractions, regimes),
@@ -952,7 +953,19 @@ impl MultiFrictionModalSystem {
         let stops = self.obstacles.as_ref().ok_or_else(|| invalid("coupled stop rescue lost its stops"))?;
         let line = CoupledStopLine { stops, a, f, normal, loads: &self.contact_loads,
             endpoint: self.endpoint_line, dt, max_sweeps: self.config.max_sweeps };
-        let resolution = active_set::solve_active_set_condensed(&line, p, laws, dt, self.active_set_budget)?;
+        // Mirror active_set_rescue: inside the reaction iteration's held pass,
+        // try the partition the previous trial resolved first while it holds a
+        // consistent state, provided a nonzero active-set budget was granted.
+        let held = match &self.held_partition {
+            Some(held) if self.active_set_budget > 0 => {
+                active_set::held_partition_condensed(&line, p, laws, dt, held)?
+            }
+            _ => None,
+        };
+        let resolution = match held {
+            Some((tractions, regimes)) => active_set::Resolution::Solved(tractions, regimes),
+            None => active_set::solve_active_set_condensed(&line, p, laws, dt, self.active_set_budget)?,
+        };
         let (tractions, regimes) = match resolution {
             active_set::Resolution::Solved(tractions, regimes) => (tractions, regimes),
             active_set::Resolution::Exhausted { pivots, last_set, worst } => {
@@ -1178,6 +1191,10 @@ impl MultiFrictionModalSystem {
         }
         self.core.forces.copy_from_slice(external);
         for (point, &traction) in self.points.iter().zip(&self.tractions) {
+            // The continuation and active-set solvers select roots on the
+            // physical line. Check the final joint solution, not provisional
+            // sweep iterates, against each port's own force ceiling.
+            limit("friction traction", finite(traction)?.abs(), point.config.maximum_force_n)?;
             if traction != 0.0 {
                 for (force, &b) in self.core.forces.iter_mut().zip(&point.column) { *force = finite(*force+b*traction)?; }
             }
@@ -1220,10 +1237,25 @@ impl MultiFrictionModalSystem {
             let creep = self.creep(i);
             let line_slip = match end_slip { Some(e) => finite(e+creep)?, None => slip };
             let (dissipation, port_declared, residual, shear_layer, mindlin) = if let Some(layer) = &mut self.shear_layers[i] {
-                let (frame, residual) = layer.stage(slip, self.tractions[i], drive.normal_force_n, dt,
-                    self.points[i].config, self.iterations[i])?;
+                // The held reaction can stay positive while the contact opens
+                // during the interval. A retained film cannot cross that event.
+                if let Some(stop) = self.contact_loads[i] {
+                    if !self.obstacles.as_ref().is_some_and(|stops| stops.has_staged_compression(stop)) {
+                        return Err(invalid("material shear layer requires compression at both step endpoints").into());
+                    }
+                }
+                let config = self.points[i].config;
+                let declared = if end_slip.is_some() {
+                    limit("material-layer slip speed", finite(slip / dt)?.abs(),
+                        config.maximum_slip_speed_m_s)?;
+                    finite(self.tractions[i] * finite(slip - line_slip)?)?
+                } else {
+                    0.0
+                };
+                let (frame, residual) = layer.stage(line_slip, self.tractions[i], drive.normal_force_n, dt,
+                    config, self.iterations[i])?;
                 self.regimes[i] = ModalFrictionRegime::Shearing { plastic_flow: frame.plastic_flow };
-                (frame.dissipated_j, 0.0, residual, Some(frame), None)
+                (frame.dissipated_j, declared, residual, Some(frame), None)
             } else if let Some(contact) = &mut self.mindlin_contacts[i] {
                 let (frame, residual) = contact.stage(slip, self.tractions[i], drive.normal_force_n, dt,
                     self.points[i].config, self.iterations[i])?;
@@ -1365,6 +1397,12 @@ fn port_maps(network: &CoupledModalSystem, columns: &[&[f64]], gate: &CancelGate
 fn book_stick_work(work: &mut [StickConstraintWork], runs: &mut [usize], accepted: &[FrictionPortFrame]) {
     for ((work, run), port) in work.iter_mut().zip(runs).zip(accepted) {
         work.drive_j += port.drive_work_j;
+        if port.shear_layer.is_some() {
+            // Film work belongs to the frame balance. A film has no dry
+            // stick or sliding branch to classify in this diagnostic.
+            *run = 0;
+            continue;
+        }
         let declared = port.declared_slip_work_j;
         if port.regime != ModalFrictionRegime::Sticking {
             *run = 0;

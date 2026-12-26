@@ -37,6 +37,8 @@ use fs_exec::Cx;
 use surface::{SurfaceAreaDensity, SurfaceAreaError, SurfaceAreaSample};
 
 mod convert;
+/// Authentic certified oriented-intersection and interval-winding cross-examiner.
+pub mod cross_examine;
 #[cfg(feature = "derived-geometry")]
 pub mod derived;
 #[cfg(feature = "derived-geometry")]
@@ -46,6 +48,8 @@ pub mod diff;
 #[cfg(feature = "derived-geometry")]
 pub mod exit_path;
 pub mod fixtures;
+/// Validated 3D heightfield terrain chart with min/max pyramid and edge-cone clamping.
+pub mod heightfield;
 pub mod ident;
 /// The mechanical state a geometry describes (shared declaration).
 pub mod reference_state;
@@ -58,7 +62,28 @@ pub mod sheaf_merge;
 pub mod sheaf_repair;
 pub mod surface;
 
-pub use convert::{Convert, ConvertDiag, ErrBudget, SagittaEnclosure, SampledSdf};
+pub use convert::{
+    CANONICAL_GEOMETRY_UNITS_FRAME_V1, Convert, ConvertDiag, ErrBudget,
+    SAMPLED_SDF_ARTIFACT_SCHEMA_V1, SAMPLED_SDF_CONVERSION_SCHEMA_V2, SagittaEnclosure, SampledSdf,
+    SampledSdfDecodeError,
+};
+pub use cross_examine::{
+    AmbiguityReason, AmbiguityWitness, CROSS_EXAMINER_DEFAULT_MAX_CHART_EVALS,
+    CROSS_EXAMINER_DEFAULT_MAX_DEPTH, CROSS_EXAMINER_DEFAULT_MAX_PREDICATE_CALLS,
+    CROSS_EXAMINER_DEFAULT_MAX_SOLID_ANGLE_TERMS, CROSS_EXAMINER_DEFAULT_MAX_SUBDIVISIONS,
+    CROSS_EXAMINER_DEFAULT_MAX_WITNESSES, CROSS_EXAMINER_MAX_COORDINATE,
+    CROSS_EXAMINER_VERIFIER_ID, CROSS_EXAMINER_VERIFIER_VERSION, CrossExaminationBudget,
+    CrossExaminationConfig, CrossExaminationReport, CrossExaminationTheorem, CrossExaminationWork,
+    CrossExamineError, CrossExaminerVerdict, CrossingOrientation, DefectKind, DefectWitness,
+    IndependenceAuditRecord, IntervalWindingSample, LocalToGlobalTheoremStatus, MaterialId,
+    MaterialSides, MeshTopologyAudit, MultiplicityBound, OracleAlgorithm, OrientedBoundaryMesh,
+    OrientedCrossing, OrientedSurfacePatch, OrientedTriangle, PatchBoxEnclosure, RaySegment,
+    RepresentationKind, SourcePresentationId, TrimBoxStatus, TrimmedPlanarPatch,
+    TrimmedSphericalPatch, WindingClassification, WindingExpectation, WindingProbe,
+    audit_mesh_topology, compute_interval_winding, cross_examine_chart_rays,
+    cross_examine_mesh_rays, cross_examine_mesh_winding, cross_examine_sheaf_certificate,
+    cross_examine_trimmed_patches,
+};
 pub use ident::{EntityId, IdTransform, IdentityMap};
 pub use reference_state::ReferenceState;
 pub use region::{
@@ -75,11 +100,13 @@ pub use sheaf::{
 };
 
 pub use router::{
-    Binding, ChainOutcome, ConverterSpec, CostOracle, CostOracleError, EdgeEvidenceClass,
+    Binding, CONVERSION_WITNESS_NODE_DOMAIN_V1, CONVERSION_WITNESS_ROOT_DOMAIN_V1, ChainOutcome,
+    ChartArtifact, ConversionWitnessDag, ConversionWitnessNode, ConverterSpec, CostOracle,
+    CostOracleError, DEFAULT_MAX_LINEAGE_BYTES, DEFAULT_MAX_LINEAGE_NODES, EdgeEvidenceClass,
     EdgeOutcome, EdgeOutcomeError, EdgeRunner, ErrorModel, ExecuteError, ExecuteErrorKind,
-    MAX_MEMORY_ORACLE_EDGES, MAX_ROUTER_ID_BYTES, MemoryCostOracle, RouteCandidate,
-    RouteExplanation, RoutePlan, RoutePlanError, RouteRefusal, RouteRequest, Router, RouterError,
-    ValidatedEdgeObservation,
+    LineageBudget, MAX_MEMORY_ORACLE_EDGES, MAX_ROUTER_ID_BYTES, MemoryCostOracle, RouteCandidate,
+    RouteExplanation, RoutePlan, RoutePlanError, RouteRefusal, RouteRequest, RoutedChartValue,
+    Router, RouterError, TransportEdgeRunner, ValidatedEdgeObservation,
 };
 
 /// Crate version, re-exported for provenance stamping.

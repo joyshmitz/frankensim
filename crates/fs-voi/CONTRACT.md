@@ -128,3 +128,88 @@ lower-cost/action-id tie law.
   the unknown. Missing comparable models remain `Unpriced`.
 - `reduction` is the fractional uncertainty cut an action achieves; calibrating
   it from real action outcomes is later work.
+
+
+## KM7.2 Commercial-Kitchen Decision-Directed Active Sensing Planner (`kitchen_sensing`)
+
+Module `fs_voi::kitchen_sensing` combines full multi-alternative
+`expected_opportunity_loss` EVPI over per-family `unknowns.tsv` uncertainty bounds
+with `fs-tropical` critical-path schedule slack to schedule weekly T-1 station
+crew measurements:
+
+- **Hard Crew-Burden Ceiling (`V-L9`):** Never emits more than
+  `MAX_WEEKLY_PROMPTS = 3` prompts per week (`InvalidConfig` if caller requests
+  `> 3`).
+- **Global `STOP` Gate:** Uses full-menu `expected_opportunity_loss` (never the
+  top-two surrogate) to emit `SensingPlanDecision::Stop` (`0` prompts) whenever
+  total weekly `EOL < $25/wk` (configurable threshold).
+- **Schedule-Slack Gating & Positive-Net-Value Ranking:** Defers candidates whose
+  station lacks sufficient tropical schedule slack (`schedule_slack_minutes <
+  required_measurement_minutes`) or whose EVPI reduction does not exceed crew
+  measurement labor cost, ranking remaining candidates deterministically by
+  slack-weighted EVPI per dollar.
+- **No-Claim Boundaries:** All outputs carry `Color::Estimated`,
+  `PreOperationalDesignScreen / NoRegulatoryCertification`, and Law V-L16 OEM
+  brand screening.
+## Discrete model selection and measurement value
+
+`finite::value_now` maximizes the supplied expected utility over all actions.
+`finite::evsi` enumerates all possible outcomes of one declared measurement.
+For each outcome it returns its marginal probability and the action to take
+after observing it. Ties select the lowest action index. An impossible outcome
+has probability zero and no posterior action. Utilities may be negative.
+Measurement cost is supplied in utility units and is subtracted once to form
+the net value. EVSI and EVPI are gross gains.
+
+Finite semantics v1 accepts 1–256 hypotheses, actions and outcomes per axis.
+Every prior and conditional likelihood row must have finite entries in [0,1]
+and total mass within 1e-12 of one. Admitted rows are normalized. A missing
+row, nonfinite utility, negative or nonfinite cost, or numerical range
+failure returns a typed refusal. This synchronous evaluator uses bounded
+scratch space linear in the number of hypotheses and outcomes.
+
+The calculation compares actions by their weighted utility differences.
+Summing gains over the current action avoids subtracting large common utility
+levels. An unchanged decision gains exactly zero. A policy that achieves the
+best payoff in every possible underlying state receives the perfect-information
+value. The finite sum uses floating-point arithmetic; the returned gross gain
+is bounded by EVPI. This version has its own semantics number and leaves the
+Gaussian estimators and their stopping policy intact.
+
+## Decision-priced sensor placement and experiment-design optimization (`sensor_design`)
+
+Module `fs_voi::sensor_design` (bead `frankensim-extreal-program-f85xj.12.7`,
+semantics v1) prices candidate sensor placements, material characterizations,
+mesh refinements, and bench tests directly by expected decision value (EVSI)
+minus installation and operating cost:
+
+- **Correlated twin assimilation:** Exact Gaussian Kalman Schur updates over
+  linearized observation operators `H_c` and SPD noise covariances `R_c`,
+  supporting optional cross-candidate correlations `R_SS` so redundant or
+  correlated sensors cannot be double-counted (non-SPD combinations refuse).
+- **Exact decision value:** Routes every rank-1 update or two-alternative
+  decision through exact Frazier–Powell–Dayanik Knowledge Gradient
+  (`crate::knowledge_gradient`) and compresses higher-rank `M >= 3` menus onto
+  their active orthonormal difference subspace using deterministic antithetic
+  normal integration built exclusively on `fs_math::det` (zero `libm`).
+- **Constraints, honest STOP, & governance:** Enforces accessibility,
+  total/wiring/power budgets, mutually exclusive mounting slots, evaluation
+  caps, cooperative cancellation (retaining evaluated incumbents), and bounded
+  inline JSONL logs with untruncated domain-separated BLAKE3 trace/receipt
+  digests. Reports indistinguishable runner-up designs within
+  `indistinguishability_tol` and emits honest `Stop` verdicts when the decision
+  is already robust, no feasible candidates exist, or cost dominates EVSI.
+- **Calibration hook:** `evaluate_calibration_outcome` compares realized
+  boundary-uncertainty reduction and standardized innovation z-scores against
+  planner predictions (`WellCalibrated` / `Overconfident` / `Conservative`).
+- **No-claim boundaries:** Every receipt carries `Color::Estimated`; a selected
+  design is a budgeted recommendation under linearized Gaussian assumptions,
+  NOT a certified global optimum or guaranteed physical observability.
+- **Conformance tests:** `tests/sensor_design_oed.rs` (8 cases covering
+  thermocouple A-vs-B estimator-vs-decision separation, unified menus, null
+  STOP gates, correlated double-counting refusal, non-SPD 3-way refusal,
+  slot/wiring/power constraints, indistinguishable ties, zero-cost handling,
+  exhaustive-vs-greedy multi-rank comparison, permutation/unit-scaling/dominated
+  metamorphic checks, budget/cancellation/log-pressure incumbent retention, and
+  realized-vs-predicted calibration + hostile refusals).
+

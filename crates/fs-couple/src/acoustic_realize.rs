@@ -6,8 +6,10 @@
 //! instrument crate.
 
 /// Finite source-backed gas storage coupled to the live material string.
+#[cfg(feature = "resolved-spatial")]
 pub mod finite_gas;
 /// Source-backed fixed-support expansion and elastic storage during vibration.
+#[cfg(feature = "resolved-spatial")]
 pub mod thermoelastic;
 /// Layer-resolved heat and continuing vibration on the same material sources.
 pub mod concentric;
@@ -15,6 +17,7 @@ pub mod concentric;
 pub mod duct_observer;
 /// Native bell and tone-hole harmonics through the original Rayleigh receiver.
 pub mod duct_harmonic;
+#[cfg(feature = "resolved-spatial")]
 mod thermal_step;
 mod dirac_body;
 mod reed_ode;
@@ -1466,7 +1469,8 @@ pub(crate) fn map_drive(err: crate::driving_point::DrivingPointError) -> Acousti
         crate::driving_point::DrivingPointError::LadderUnconverged {
             max_taps, tail_energy, tail_tol, peak_shift_cents, peak_tol_cents,
         } => AcousticRealizeError::ReedLadder { max_taps, tail_energy, tail_tol, peak_shift_cents, peak_tol_cents },
-        e @ crate::driving_point::DrivingPointError::TransferLadderUnconverged { .. } => {
+        e @ (crate::driving_point::DrivingPointError::TransferLadderUnconverged { .. }
+        | crate::driving_point::DrivingPointError::NonPassiveRealization { .. }) => {
             AcousticRealizeError::Nonlinear(e.to_string())
         }
         crate::driving_point::DrivingPointError::Duct(d) => AcousticRealizeError::Duct(d),
@@ -3588,6 +3592,7 @@ impl std::error::Error for ThermalStringError {}
 /// are outside this rung. Ambient gas remains independent of the solid temperature
 /// unless explicitly coupled through the finite-gas transaction.
 #[derive(Clone)]
+#[cfg(feature = "resolved-spatial")]
 pub struct ThermalMaterialStringRuntime {
     mechanical: LinearMaterialStringRuntime,
     card: fs_matdb::MaterialCard,
@@ -3598,6 +3603,8 @@ pub struct ThermalMaterialStringRuntime {
     thermal: EquilibriumPhaseState,
     maximum_temperature_increment_k: f64,
     thermoelastic: Option<thermoelastic::ThermoelasticString>,
+    // Aerodynamic loss still on the string side of the gas interface.
+    pending_drag_heat_j: f64,
 }
 
 /// One accepted thermal/mechanical sample, with a single publication epoch.
@@ -3666,6 +3673,7 @@ pub struct ElectrothermalStringFrame<R = ()> {
     pub conductor_after: fs_material::conductor::ResolvedConductor,
 }
 
+#[cfg(feature = "resolved-spatial")]
 impl ThermalMaterialStringRuntime {
     /// Attach the same immutable card and thermal chart to an accepted string.
     /// Existing material coordinates and selected claims are retained exactly.
@@ -3815,6 +3823,7 @@ impl ThermalMaterialStringRuntime {
             thermal,
             maximum_temperature_increment_k,
             thermoelastic,
+            pending_drag_heat_j: 0.0,
         };
         // Validate the initial law against its original receipt. Pinning an
         // already selected claim changes the query-policy receipt identity;
@@ -6879,7 +6888,9 @@ mod arbitrary_gas_realization_tests {
             0.5 * f64::from(description.sample_rate_hz)).unwrap();
         assert_eq!(classical.observer_absorption.law, GasAbsorptionModel::StokesKirchhoff);
         assert_eq!(classical.observer_absorption.relaxation_omitted, Some(expected));
-        let OmissionBound::StandardAirConvention { db } = expected.bound;
+        let OmissionBound::StandardAirConvention { db } = expected.bound else {
+            panic!("expected StandardAirConvention, got {:?}", expected.bound);
+        };
         assert!(db > 0.0);
         let realized = realize_assembly_with_gas(&description, &supplied).unwrap();
         assert_eq!(realized.observer_absorption.relaxation_omitted, Some(expected));

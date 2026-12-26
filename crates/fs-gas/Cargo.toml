@@ -14,8 +14,10 @@ layer = "L3"
 default = []
 experimental-euler = ["dep:fs-thermal"]
 material = ["dep:fs-material", "dep:fs-matdb"]
-# Closed source-backed gas storage on the shared composition contract.
-component = ["material", "dep:fs-ports", "dep:fs-exec"]
+# Lightweight process unit-operation Components (ReactionVolume, MembraneSeparator) without fs-material.
+process-component = ["dep:fs-ports", "dep:fs-exec"]
+# Closed source-backed gas storage and phase-exchange owners on the shared composition contract.
+component = ["process-component", "material", "dep:fs-thermal"]
 
 [dependencies]
 fs-exec = { path = "../fs-exec", optional = true }
@@ -24,6 +26,7 @@ fs-la = { path = "../fs-la" }
 fs-math = { path = "../fs-math" }
 fs-qty = { path = "../fs-qty" }
 fs-thermochem = { path = "../fs-thermochem" }
+fs-time = { path = "../fs-time" }
 fs-thermal = { path = "../fs-thermal", optional = true }
 fs-material = { path = "../fs-material", optional = true }
 fs-matdb = { path = "../fs-matdb", optional = true }
@@ -37,6 +40,14 @@ fs-evidence = { path = "../fs-evidence" }
 [[test]]
 name = "component"
 required-features = ["component"]
+
+[[test]]
+name = "gas_1d_network_e5"
+required-features = ["experimental-euler"]
+
+[[test]]
+name = "gas_entropy_lane_e5"
+required-features = ["experimental-euler"]
 
 [[example]]
 name = "shock_tube"

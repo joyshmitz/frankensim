@@ -1,5 +1,64 @@
 # CONTRACT: fs-control
 
+## Purpose and layer
+
+`fs-control` owns sampled control policy at L3. Plant dynamics, material
+laws and scheduling remain in their respective owners.
+
+## Public types and semantics
+
+`SynchronousCurrentController` proposes three inverter duties and a new
+integrator state. `SpeedController` proposes signed torque, and
+`ThermalDeratingPolicy` proposes a bounded capability and trip-latch state.
+The caller accepts the proposal with the corresponding plant interval.
+
+## Invariants
+
+The d/q transform is power invariant. Applied duties lie in `[0,1]`.
+The speed and thermal policies preserve authored directional limits.
+
+## Error model
+
+`ControlError` reports invalid authored parameters, invalid samples,
+unrepresentable arithmetic or cancellation. A refused sample leaves the
+accepted controller state available for retry.
+
+## Determinism class
+
+Retry from identical accepted state and inputs is bit-identical on the same
+ISA. Plant scheduling and input histories are caller owned.
+
+## Cancellation behavior
+
+The policy polls before the sample arithmetic and proposal publication.
+The caller publishes a proposal only with a successful plant interval.
+
+## Unsafe boundary
+
+Unsafe Rust is denied. The sampled policies use fixed-size state.
+
+## Feature flags
+
+The optional `component` feature exposes the composition-kernel adapters
+described under "Sampled speed policy on the composition kernel" and "Sample
+history, transport delay and multi-rate sampling"; it is off by default. The
+`history` module itself needs no feature. `synchronous-drive` includes
+`component` and adds the drive described under "Battery-fed synchronous drive
+on the composition kernel"; it brings in fs-phs.
+
+## Conformance tests
+
+`tests/synchronous_current.rs`, `tests/speed.rs` and
+`tests/thermal_derating.rs` exercise the policies. `tests/synchronous_drive.rs`
+and `tests/battery_synchronous_speed.rs` compose them with the native plant.
+`tests/history.rs` and `tests/delayed_signal.rs` cover the sample history.
+
+## No-claim boundaries
+
+The contract covers sampled commands and admitted proposals. Hardware
+protection, gain synthesis, physical transient limits and stability
+certification remain separate obligations.
+
 ## Sampled speed policy on the composition kernel
 
 The optional `component` feature exposes `SampledSpeedController`, an adapter
@@ -131,3 +190,232 @@ or completion of the broader control-runtime/E4 beads. No feature flags apply.
 Pure tests independently cover signed quadrants/common rotation, analytic PI/tracking, exact disabled capabilities, thermal bands, latch/reset/cancellation and the thermal-to-speed composition. The native battery-synchronous fixture connects the original torque allocator and FOC controller, checking load recovery, regenerative chemical recharge, independently reconstructed energy, both shaft impulses and refused/cancelled interval retry.
 
 These are sampled command limits. They do not guarantee transient current, battery power or between-sample thermal bounds. Zero torque demand is not electrical isolation, commanded braking or hardware protection. Allocator anti-windup does not certify voltage feasibility; gain synthesis, automatic MTPA/field weakening, scheduling and closed-loop stability remain separate capabilities.
+
+## Battery-fed synchronous drive on the composition kernel (`synchronous-drive`)
+
+The optional `synchronous-drive` feature adds
+`synchronous_drive::SynchronousBatteryDrive`, one Component around owners that
+exist: fs-phs's `PreparedBatterySynchronousInverter` (battery, lead, averaged
+three-phase inverter, magnetic field, both shafts), `SpeedController` and
+`SynchronousCurrentController`. It adds no integration. Ports: `rotor` and
+`stator` take torques and return absolute speeds; eleven heat ports take
+temperatures and return each loss; `target_speed` is a signal.
+
+At the start of a control period the accepted plant state is sampled, a torque
+is asked for, turned into a current by the machine's own magnetic law and into
+three duties, which hold until the next sample. A step may be a fraction of the
+period; a step that would cross a sample is shortened. The state holds the
+plant, both controllers, the held command, the sample clock, counts of the
+samples a limit cut back, and running totals of each heat and of the work of
+the external shaft torques. It is saved as 35 words, and a restored state is
+refused if its owners would not accept it, if a total is not finite, or if a
+heat total is negative.
+
+Resistances do not depend on the port temperatures. The inverter has no ripple,
+switching heat, dead time or device limit. No gain is certified as stable.
+
+`tests/synchronous_battery_drive.rs` reproduces the hand-written loop of
+`tests/battery_synchronous_speed.rs` bit for bit over 9,000 samples, holds one
+duty over plant substeps, saves and resumes, runs the Component conformance
+check and shows the refusals.
+
+## Sample history, transport delay and multi-rate sampling
+
+`history::HistoryBuffer` keeps the newest `capacity` time-stamped samples of a
+`dim`-wide signal in one flat `Vec<f64>` allocated at construction. It follows
+the MuJoCo 4.1.1 history buffers (`engine_util_misc.c:1769-1989`,
+`engine_forward.c:1359-1423`, `engine_support.c:1003-1110`): a ring indexed from
+its newest slot, circular binary search, same-instant overwrite, monotonic
+append and out-of-order shift. Reads use zero-order hold (a zero-copy slice via
+`held_at`), linear interpolation, or cubic Hermite with Catmull-Rom slopes and
+zero slope at the retained ends; outside the window they return the end sample
+and report `HistoryPosition`. `HistoryChannelSpec` admits `dim >= 1`,
+`capacity >= 1`, finite `delay_s >= 0`, `interval_s >= 0` and `phase_s`, and at
+most `MAX_HISTORY_WORDS` stored words.
+
+Sampling ticks fall at `phase_s + k * interval_s`. `is_due` and `advance_tick`
+advance a double-double phase by whole intervals in continuous time, never to
+the plant clock, so a 30 Hz or 50 Hz channel under 1/480 s steps is taken at
+exactly the first step at or after each tick for 100 000 steps, with phase
+error asserted at or below 1e-13 s. One step spanning several ticks coalesces them into
+one sample. One relative time resolution (`TIME_RESOLUTION_ULPS`) decides
+same-instant overwrite, exact reads and due ticks; an interval below it at the
+query time is refused. Differences from MuJoCo are deliberate and documented in
+the module: a single authored start sample instead of synthetic zeros, refusal
+of a sample older than a full buffer (MuJoCo drops a newer one), coalesced
+ticks (MuJoCo lets the phase lag), and the compensated phase.
+
+Insert, every read, `is_due`, `advance_tick`, readout weights and
+`clone_from` between equal channels allocate nothing. A refused insert
+(non-finite time or value, wrong width, stale sample) changes nothing.
+`encode_words`/`decode_words` give an exact word image (phase, newest slot,
+retained count, then every time and value bit); decoding refuses a wrong count,
+an unnormalized phase, unordered or non-finite samples and nonzero unused
+slots. `HistoryChannelSpec::identity_words` binds every authored parameter.
+`weights_at` and `appended_weight` give each readout as exact weights on its
+samples, which are its derivatives.
+
+With `component`, `DelayedSignalComponent` places one channel on the kernel.
+It takes the start-of-step input, inserts it when a tick is due and outputs
+the readout at `start - delay_s`, held across the step. Steps are not shortened
+to land on ticks. A delayed read older than a full history is refused, never
+clamped; the caller authors the pre-history in `initial_state`. The class is
+`Smooth` (affine in the input, with slopes set by the sample times); the tangent
+is the exact readout weight of the inserted sample. The state codec carries the
+compensated clock and every in-flight sample, and warm proposals and tangents
+allocate nothing.
+
+`tests/history.rs` checks exact zero-order-hold delays of step signals,
+machine-precision affine reproduction (linear and interior cubic), quadratic
+reproduction and measured third-order cubic convergence on sinusoids, the
+100 000-step phase oracle with a `time_prev = time` control that loses 417 of
+10 417 50 Hz ticks, clamping, capacity one, overwrite, reorder, refusal,
+wraparound over ten capacities, weights, the codec and zero warm allocations.
+`tests/delayed_signal.rs` adds Component and tangent conformance, the kernel
+zero-allocation gate, a 3 ms bus delay on a real inertia against an independent
+delayed recurrence with bit-exact checkpoint replay, sampled sensor holds,
+capacity refusal and state-codec continuation.
+
+No claim: the history neither models quantization, jitter, packet loss or
+clock drift between devices, nor chooses a capacity for a delay. Interpolated
+reads assume a continuous signal; zero-order hold is the sample-and-hold law.
+
+## Electromechanical robotic drivetrains and gearboxes (`drivetrain`)
+
+`drivetrain` provides `#![forbid(unsafe_code)]`, zero-FMA, zero-allocation
+two-inertia electromechanical actuator models (`DrivetrainSpec`, `DrivetrainState`,
+`DrivetrainCommand`, `DrivetrainStepReceipt`) integrated by an unconditionally
+A-stable Gonzalez discrete-gradient implicit-midpoint scheme with exact nonlinear
+Moreau stick-slip complementarity and zero-crossing event splitting (closing
+per-step first-law electromechanical energy to `< 1e-11` across full realistic
+presets including friction, Dahl hysteresis, KTE, backlash, and conservative
+cogging potential `cogging_potential_j`), covering five real-world robotics
+transmission architectures:
+
+- `TransmissionKind::HarmonicDrive` (strain-wave gear): 3-stage catalog piecewise
+  or cubic flexspline compliance, virtual-work-consistent Fourier kinematic
+  transmission error (`g(theta_m) = 1/N + d(KTE)/d(theta_m)`), coupled
+  exact-exponential Dahl structural hysteresis (closing first-law energy to
+  `< 1e-11` with saturation-aware tangent), asymmetric forward/backdriving
+  efficiency, Stribeck + temperature-dependent grease drag, and ratcheting
+  overload clipping.
+- `TransmissionKind::PlanetaryQdd`: low-ratio quasi-direct-drive planetary stage
+  with backlash deadzone, singularity-free discrete-product-rule mesh-stiffness
+  ripple (`r_bar * dU0/ddelta` + `-U0_bar * dr/dtheta_m`), and high bidirectional
+  backdrivability.
+- `TransmissionKind::RollerOrBallScrew`: first-principles screw-thread forward
+  and signed backdriving efficiencies (`screw_thread_efficiencies`, exact Shigley
+  self-locking and lowering threshold when `tan(alpha) <= mu`), nut preload drag,
+  axial compliance, and direct or exact triangle-law crank-slider linkage
+  kinematics (`LinkageKinematics::TriangleCrank`).
+- `TransmissionKind::CycloidalDrive`: Hertzian cubic pin-roller compliance,
+  eccentric-cam ripple, tight backlash, and shock-torque clipping.
+- `TransmissionKind::SeriesElasticTendon`: pre-stage reduction, drum pulley,
+  series compliance, optional unilateral pull-only cable slack, exact Capstan
+  wrap attenuation `exp(-mu * theta_wrap)`, and `LinkageKinematics::Pulley`
+  supporting antagonistic flexor/extensor dual-tendon pairs on revolute joints.
+
+Each stage pairs with an exact `dq`-axis voltage-ellipse PMSM/IPM model
+(`PmsmMotorParams`) featuring optional soft magnetic core saturation, interior
+permanent-magnet saliency (`d_inductance_h`, `L_d != L_q`, power-invariant
+reluctance torque `p (L_d - L_q) i_d i_q`, exact closed-form/polished MTPA peak
+inversion, and exact tilted `dq` voltage-ellipse `torque_bounds`), reversible
+permanent-magnet thermal flux derating (`magnet_alpha_per_k`, `NDFEB_MAGNET_ALPHA_PER_K`,
+`magnet_flux_scale`, `torque_constant_at`, `back_emf_at`, `em_torque_from_dq_at`),
+dynamic voltage-limited FOC `q`-axis RL current dynamics (`motor_current_a`,
+inductor magnetic energy), optional closed-form `d`-axis FOC field weakening
+(`max_field_weakening_current_a`, `with_field_weakening_current_a`,
+`field_weakening_current_a`, exact voltage/current disk/ellipse intersection,
+and exact `(i_d² + i_q²) R(T)` copper heat), BMS motoring throttling with
+cancellation-free zero-vector/body-diode dead-battery freewheeling
+(`step_with_bus_sink_and_throttle`), overspeed body-diode regenerative braking,
+power-off spring-applied mechanical holding brakes (`holding_brake_torque_nm`,
+`DrivetrainCommand::BrakeHold`), active dual-encoder joint torque-feedback
+impedance control (`DrivetrainCommand::TorqueFeedbackPd`), cogging harmonics,
+iron/eddy core losses, cancellation-free lumped winding self-heating, and finite
+motor/output encoder quantization (`with_encoder_bits`) with dual-encoder
+virtual joint torque estimation (`dual_encoder_estimated_torque_nm`), and `C¹`
+energy-conserving overload/ratcheting plateaus (`ComplianceLaw::eval_capped`,
+fiber-frozen Dahl hysteresis during flexspline tooth slip, and realized damping
+clamping on unilateral tendon unloading). Fifteen
+public-literature humanoid and cobot presets (`harmonic_drive_csf_20_100`,
+`kuka_iiwa_harmonic_j1_class`, `optimus_rotary_shoulder_class`,
+`optimus_linear_knee_roller_screw_class`,
+`optimus_linear_ankle_roller_screw_class`, `unitree_g1_7520_22_class` (G1 knee
+and hip roll), `unitree_g1_7520_14_class` (hip pitch, hip yaw, waist yaw),
+`unitree_g1_5020_class` (shoulders, elbows, wrist roll, waist roll/pitch, ankles),
+and `unitree_g1_4010_class` (wrist pitch/yaw) at
+Unitree's published ratios, armatures, efforts and speeds (plus
+`for_unitree_g1_joint`), the generic
+120 N·m `unitree_g1_qdd_knee_class`,
+`unitree_go2_qdd_hip_class`, `unitree_h1_m107_ipm_knee_class`,
+`cycloidal_hip_class`, `optimus_hand_tendon_class`,
+`optimus_hand_tendon_extensor_class`, plus `from_preset_name`) plus canonical
+friction/stiffness/saliency/brake/magnet builders (`with_scaled_friction`,
+`with_scaled_stiffness`, `with_d_inductance_h`, `with_holding_brake_torque_nm`,
+`with_magnet_temp_coeff`), each preset's continuous current holding a stalled
+joint at or below its derating start in still air (`steady_winding_temp_k`), and a
+shared DC battery pack / regenerative power bus
+(`SharedDcBusSpec`, `SharedDcBusState`, `SharedDcBusReceipt`, presets
+`optimus_52v_pack` / `unitree_g1_48v_pack`, exact Citardauq Thevenin sag, BMS
+current ceilings, brake-chopper overvoltage clamp, and exact first-law pack
+energy closure) are provided under honest `Estimate` authority. Coupled 2-DoF
+parallel/differential actuator pairs (`DifferentialKinematics::LinearCoupling`
+and exact 3D universal-joint `DifferentialKinematics::UniversalPushrodPair`
+with Gonzalez discrete-gradient secant Jacobian `J_dg * dq == dx`,
+`DifferentialDrivetrainPair`, `DifferentialDrivetrainCommand`,
+`DifferentialDrivetrainState`, `DifferentialDrivetrainReceipt`, presets
+`optimus_linear_ankle_pair`, `optimus_linear_wrist_pair`,
+`unitree_g1_parallel_ankle_pair`, `unitree_g1_parallel_waist_pair`) compose two
+direct `DrivetrainSpec`s to model real diamond torque envelopes, off-diagonal
+configuration-dependent reflected inertia `J^T diag(J_ref) J`, and asymmetric
+single-motor faults with exact First-Law energy closure. Under
+`feature = "component"`, `DrivetrainComponent` (`electrical`, `shaft` —
+`MechanicalForceVelocity` for direct linear roller/ball screws and
+`RotationalTorqueAngularVelocity` for rotary/linkage actuators —
+`heat`, `command`, with one-sided boundary `PortTangent` safety),
+`DifferentialDrivetrainComponent` (`electrical`, `joint_a`, `joint_b`, `heat`,
+`command`), and `SharedDcBusComponent` (`electrical` `FlowIn`, `heat`,
+including depleted-pack one-sided `PortTangent` safety)
+implement frozen `Component` v1 and `PortTangent` for direct single- and
+multi-joint `fs-system` bond-graph composition (including live cross-joint
+regenerative power sharing). Verified by `tests/drivetrain.rs`.
+
+## Sampled-data control runtime, convention battery, observers, and PO-23 stability honesty (`frankensim-ext-control-runtime-0a1k`, `e4.control_runtime`)
+
+`fs_control::runtime` (`#![deny(unsafe_code)]`) adds the sampled-data runtime
+control layer behind `e4.control_runtime`:
+
+- **Typed Clarke/Park convention battery (`ClarkeParkConvention`, `AbcSignal`,
+  `AlphaBetaSignal`, `DqSignal`, `TaggedAngle`):** every signal explicitly
+  declares `TransformNormalization` (`PowerInvariant` vs `AmplitudeInvariant`),
+  `PhaseOrder` (`AbcPositive` vs `AcbNegative`), `AngleDomain`
+  (`MechanicalRad { pole_pairs }` vs `ElectricalRad`), and `QuadratureSign`
+  (`QLeadsD` vs `QLagsD`). `clarke_forward`/`clarke_inverse`,
+  `park_forward`/`park_inverse`, and `three_phase_dq_power_w` preserve exact
+  3-phase invertibility and instantaneous electrical power across all 16
+  convention combinations and strictly refuse any normalization, phase-order,
+  quadrature-sign, or angle-domain mismatch (`ConventionMismatch` /
+  `AngleDomainMismatch`).
+- **Superdense multirate scheduling, quantization, and fixed-point replay:**
+  `MultirateClock` executes deterministic `(time_ns, micro_step)` ordering over
+  concurrent periodic tasks; `UniformQuantizer` enforces ties-to-even rail
+  quantization; `FixedPointPiQ16` executes bit-exact Q16.16 integer PI control
+  with back-calculation anti-windup for embedded-target replay parity.
+- **MTPA + field-weakening allocation (`IpmsmParameters`,
+  `allocate_mtpa_field_weakening`):** cancellation-free exact interior/surface
+  PM MTPA curve coupled with voltage-ellipse field weakening inside the current
+  circle `||i|| <= I_max` and stator voltage limit `||v_ss|| <= V_max`.
+- **Observers & fault isolation:** `verify_observability_rank` refuses
+  unobservable discrete pairs (`UnobservableSystem`); `AnglePllObserver` and
+  Joseph-form `KalmanObserver2` emit structured `FaultIsolationReceipt` on
+  persistent phase-slip or Mahalanobis chi-squared innovation breaches without
+  poisoning the state estimate.
+- **PO-23 stability honesty (`StabilityClaimScope`, `analyze_lti_discrete_2x2`,
+  `audit_saturated_closed_loop`, `certify_saturated_closed_loop`,
+  `audit_poincare_floquet_2d`):** local LTI Schur margins explicitly stamp
+  `certifies_saturated_loop = false` and never certify saturated, delayed,
+  quantized, or periodic/hybrid loops; `certify_saturated_closed_loop` refuses
+  any operating box where local LTI margins pass yet nonlinear trajectories
+  escape (`StabilityRefused`). Verified by `tests/control_runtime_e4.rs` and
+  `tests/e2e/new_domains/contributions/0a1k/e4.toml`.

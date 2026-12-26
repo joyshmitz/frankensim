@@ -1,3 +1,80 @@
+## Moving boundary of a shallow plenum
+
+`panel_load::PanelLoad` connects normal motion on a square lattice to
+pressure in coarse finite volumes. Each site supplies its own field index
+and open fraction. Positive motion expands the plenum. Call `couple` once
+before the solid step to add pressure forces in newtons and move the vent.
+Call `advance` once afterwards with the new velocities in m/s. The caller
+owns finite field values and the stability of the coupled structure.
+The constructor bounds the free cavity step from the pressure flux operator
+and explicit viscous drag. G1 checks a sealed compression, transmission
+through a shared face and baffled piston work. G3 varies the open fraction
+and checks the force balance between solid and gas.
+
+One short plug represents the total open area. The plug uses an equivalent
+circular radius and the specified wall thickness. Apertures do not have
+independent dynamics. Optional baffled loading uses nested mean projections
+and passive single-pole approximations. Its work includes reactive storage.
+There is no claim of a resolved exterior field, depth modes, or exact wave
+speeds at partially filled tile edges.
+
+## Viscous loading of circular cylinders
+
+`cylinder_flow` takes SI radius, angular frequency, density and dynamic
+viscosity for a long cylinder in an unbounded Newtonian fluid. The axial
+and transverse harmonic laws return resistance per unit length (N s/m²).
+The transverse solution also reports the added-mass coefficient.
+`thin_layer` takes **diameter** and gives only the leading transverse
+resistance at high Stokes number. It is the approximation used by the
+moving wire models. None of these laws resolve ends, confinement, large
+amplitudes or broadband fluid memory. G1 checks a submerged cylinder
+against the flat-layer limit and the axial/transverse resistance ratio.
+
+## Streaming compact-source reflections
+
+`room::compact` shares the rectangular image lattice with `room`. Given
+propagated direct pressures at N receivers, it estimates monopole strength
+from their mean distance-weighted pressure and adds nearest-sample echoes
+at the excess path delays. The caller supplies wall reflection coefficients
+by hit count, the image order and delay and block budgets. A face containing
+the source is already a baffle in the direct field. G1 checks a tank pulse
+against the first reflected arrival, including sign and spreading. Strong
+directivity, large arrival-time differences and feedback into the source
+fall outside this approximation.
+
+## Sampled pressure from a compact volume source
+
+`room::aperture::VolumeReceiver` maps prescribed volume acceleration
+(m³/s²) to pressure (Pa) at a fixed offset in a homogeneous fluid.
+It interpolates the delayed input before applying ρ/(Ωr), with Ω = 4π
+in free space or 2π on a rigid baffle. The history holds floor(r fₛ/c) + 1
+samples independent of recording length. A refused step leaves it intact.
+G1/G3 cover a submerged pulse, signed samples and fractional arrivals.
+The caller establishes compactness, bandwidth and the receiver half-space.
+There is no source feedback, finite-aperture directivity or room treatment.
+
+## Radiation from a distributed aperture
+
+`room::aperture::BaffledArray` advances a Rayleigh sum of normal
+accelerations on a planar surface. Each quadrature patch has an area and
+an index in the mechanical field. The same source can feed any fixed
+array of point receivers and outgoing plane waves. A finite inclined
+screen can block a ray or add a specular image. The second output isolates
+that reflection. The two sample weights preserve impulse strength and
+arrival-time centroid. They attenuate short wavelengths. The caller
+bounds acceleration and supplies enough history for every path.
+
+`room::sector::Enclosure` observes the five first images of a receiver
+above a baffled floor through that same aperture. Higher orders through
+16 use the nearest outgoing sector and the additional travel time and
+spreading from the receiver's projection on the floor. This approximation
+can lose beam detail and refuses negative extra flight times. Neither
+observer models diffraction, screen motion or load on the source.
+
+G1 checks an inclined reflector, a piston under a canopy and signed echoes
+in a tank. G3 checks that opposed sources cancel broadside while remaining
+separable along their axis.
+
 ## Joint recorded volume/force sources from resolved flow
 
 `curle3d::array::recorded` binds original source positions, ordering, physical

@@ -89,12 +89,18 @@ for QMC Gaussian germs instead of duplicating the polynomial.
   amplitudes are rescaled before their variance can underflow. This numerical
   refinement is not a covariance enclosure or forward-error certificate.
   `anytime` —
-  `estimate_probability_anytime`: a sub-Gaussian (σ = 1/2) mixture
+  `estimate_probability_anytime` and resumable/interruptible
+  `AnytimeProbabilityState` (`advance_interruptible`, `from_observations`,
+  `AnytimeAdvanceStatus`, `AnytimeAdvanceOutcome`, `AnytimeStepError`):
+  a sub-Gaussian (σ = 1/2) mixture
   confidence sequence stops the moment its RADIUS meets the decision's
   half-width — valid AT the stopping time by construction (fs-eproc's
   `interval()` returns (center, radius); mis-reading it as (lo, hi)
   produced 58% miss rates in development — the semantics are
-  load-bearing). `cvar` and `empirical_cvar` are direct re-exports of
+  load-bearing). `AnytimeProbabilityState` polls cancellation before every
+  draw, refuses invalid observations without mutating state, never synthesizes
+  `0.0` observations on cancellation or callback failure, and returns `None`
+  from `estimate()` when zero observations have completed. `cvar` and `empirical_cvar` are direct re-exports of
   `fs-robust`, the canonical ASCENT risk algebra; the report includes CVaR,
   lower empirical VaR/Rockafellar–Uryasev minimizer, boundary rank, and
   fractional boundary weight. `adaptive` — `adaptive_mlmc`: levels added while
@@ -109,6 +115,78 @@ for QMC Gaussian germs instead of duplicating the polynomial.
   adaptive selection may return only a candidate whose simultaneous CS lower
   bound is feasible. If none is admitted, the API returns
   `NoFeasibleChanceCandidate` rather than a penalized but uncertified design.
+
+## Gaussian-copula propagation
+
+`GaussianCopulaExecution` uses Philox Monte Carlo with 1 to 256 physical
+parameters. `GaussianCopulaQmcExecution` uses independently Owen-scrambled
+Sobol replicates with 1 to 10 parameters and an explicit `QmcConfig`. Both
+require an `Independent` marginal plan, distinct parameter names, physical
+units, and a separately declared correlation matrix in parameter order.
+The matrix specifies dependence between **latent standard normals**. Both
+executors validate it with the existing numerical PSD factorization, which
+admits consistent singular matrices. Neither estimates dependence from
+observations. The ordinary product executor continues to refuse a generic
+`Correlated` matrix as a joint law.
+
+Each coordinate first maps a correlated normal `z` to
+`u = 0.5 * erfc(-z / sqrt(2))`. A bounded uniform marginal uses its existing
+endpoint interpolation. An `AleatoryEmpirical` marginal returns the sample's
+order statistic at one-based rank `max(1, ceil(n * u))`. Thus an exact `k/n`
+selects observation `k`, and a probability just above it selects the next
+observation. Zero and one select the observed endpoints. Repeated values
+retain their multiplicity, and a one-observation distribution is constant.
+The empirical law puts all its mass on the observed values. It supplies no
+interpolation or tail estimates beyond the observed range.
+
+For example, a lead-time sample of 2, 2, 4 and 11 days assigns probability
+one half to 2 days. It can share a copula with a uniform quantity.
+
+```rust
+use fs_uq::{CorrelationModel, EmpiricalMarginal, GaussianCopulaExecution,
+    INVERSE_ECDF_RULE_ID, ParameterUncertainty, PropagationMethod, UqPlan};
+
+let lead_times = EmpiricalMarginal::new(vec![2.0, 2.0, 4.0, 11.0], INVERSE_ECDF_RULE_ID)?;
+let plan = UqPlan::new("delay", PropagationMethod::MonteCarlo, 4096)
+    .with_parameter(ParameterUncertainty::empirical("lead_time", lead_times, "days"))
+    .with_parameter(ParameterUncertainty::uniform("demand", 4.0, 10.0, "units/day"))
+    .with_correlation(CorrelationModel::Independent);
+let run = GaussianCopulaExecution::new(&plan, &[vec![1.0, 0.6], vec![0.6, 1.0]])?;
+let (_, history) = run.empirical_marginals().next().unwrap();
+assert_eq!(history.sample_count(), 4);
+assert_eq!(history.observed_support(), [2.0, 11.0]);
+```
+
+`EmpiricalMarginal::new` requires 1 through `MAX_EMPIRICAL_SAMPLES`
+(1,048,576) finite binary64 observations in ascending total order, including
+negative zero before positive zero. V1 admits only `inverse-ecdf-step-v1`.
+The sample identity hashes the concatenated little-endian observation bytes
+under `org.frankensim.uq.empirical-sample.v1`. Both executors expose empirical
+declarations through `empirical_marginals()`. For each marginal,
+`sample_count()` reports the number of source observations, while
+`observed_support()` reports the observed minimum and maximum. These describe
+the input data independently of the number or range of simulated outputs.
+Physical rank dependence can differ from latent correlation. For continuous
+marginals the Gaussian copula gives Spearman correlation
+`(6/π) asin(ρ/2)`. Ties induced by empirical steps can attenuate it.
+
+Plans containing empirical coordinates assign latent coordinates in parameter
+name order, permuting both matrix axes together. The evaluator receives
+physical coordinates in declaration order. Reordering parameters and the
+corresponding matrix rows and columns therefore permutes the same-seed draws.
+The `org.frankensim.uq.empirical-gaussian-copula.v1` checkpoint binding
+covers the declaration order, units, law for each
+coordinate, and each sample's rule ID, length and content hash, in addition
+to the latent plan, sampler configuration and caller's model identity.
+Reordering declarations requires a new checkpoint even when their joint law
+is equivalent. All-uniform plans retain their established coordinate order,
+transform and `org.frankensim.uq.uniform-gaussian-copula.v1` checkpoint
+binding.
+
+Both executors retain accepted observations across cancellation and replay an
+interrupted draw with the same physical parameters. QMC estimates and
+descriptive errors use complete independent replicates. The physical
+mean-control API refuses plans containing empirical marginals.
 
 ## Exact linear seismic response
 
@@ -582,3 +660,95 @@ The recorded-motion tests cover a whole-period interval whose endpoints
 hide the true peak, period ordering, SI-unit equivalence, subdivision of
 the same forcing interpolant, explicit tail duration, total work limits,
 admission and cancellation without changing the record.
+
+### Phase E7 UQ & Reliability Gate (`e7.uq_reliability`, `frankensim-ext-uq-reliability-upgrades-pwui`)
+
+`crates/fs-uq/tests/uq_reliability_e7.rs` and
+`tests/e2e/new_domains/contributions/pwui/e7.toml` register the
+`e7.uq_reliability` release gate over the landed `fs-uq` owners:
+- 5-sigma rare-event `ImportanceExecution` (1-D and correlated 2-D joint
+  Gaussian, `< 15%` vs exact `2.8665e-7`, `ESS > 500`, `Color::Estimated`);
+- `GaussianCopulaExecution` + `EmpiricalMarginal` separating correlated
+  (`rho = 0.85`, `var_ratio > 1.65`) from naive independence (`rho = 0`);
+- anytime-valid `assess_bernoulli_compliance` matching
+  `fs_eproc::bernoulli::BernoulliMixtureCs`, zero-failure nonzero lower
+  uncertainty, bit-exact checkpoint/restore, and `RefusedExecution` on NaN;
+- `SobolExecution` additive (`[0.2, 0.8, 0.0]`) and pure-interaction
+  (`[0, 0]` / `[1, 1]`) global variance shares (`< 0.05`);
+- audited `MlmcExecution` backward-Euler cooling ladder telescoping;
+- bitwise BLAKE3 replay and 5/5 hostile typed refusals.
+
+
+
+### Certified Submodular OED (`submodular_oed`)
+
+- `select_experiments_certified` accelerates block D-optimal design
+  `f(S) = log det(I + sum_{g in S} J_g^T J_g / ridge)` via Minoux (1978) Lazy
+  Greedy (`CELF`) + Matrix Determinant Lemma rank-`r` Cholesky marginal gains
+  (`O(r n^2 + r^3)`, scalar `ln(1 + ||v||^2)` when `r == 1`, automatic dense
+  fallback when `r >= n`).
+- Preserves exact selection-order isomorphism with legacy
+  `experimental_design::select_experiments`, including lower-index tie-breaking
+  inside `gain_screen`, and enforces a fail-closed ULP monotonicity guard that
+  triggers deterministic full-round Gram refreshes on any numerical violation.
+- Emits `SubmodularOptimalityCertificate` carrying both the Nemhauser–Wolsey–Fisher
+  `(1 - 1/e)` floor and the sound data-dependent online modular upper bound
+  `OPT <= min_t (f(S_t) + sum of top-K unselected upper bounds)`.
+- `select_experiments_budgeted` adds Leskovec–Krause two-pass knapsack lazy
+  greedy (`0.5 * (1 - 1/e)` floor + fractional-knapsack online OPT bound).
+
+
+### Tail-Risk, 1-Wasserstein DRO Dual, Sinkhorn OT, POT-GPD & `fs-opt` Stochastic Bridge (`tail_risk`, `opt_stochastic`)
+
+- `tail_risk::weighted_cvar_with_adjoints` extends canonical Rockafellar–Uryasev
+  CVaR to arbitrary normalized weights and emits exact Clarke adjoint weights
+  `w_i` (`sum w_i == 1`, `sum w_i * z_i == CVaR`), cross-checked to `< 1e-13`
+  against `fs_robust::empirical_cvar` on uniform weights.
+- `tail_risk::wasserstein_dro_cvar` implements the Mohajerin Esfahani–Kuhn
+  1-Wasserstein DRO dual `CVaR_alpha(P_hat) + (eps * L_Z) / (1 - alpha)` with
+  `fs_robust::weakest_color` headline authority propagation (refusing uncolored
+  inputs).
+- `tail_risk::wasserstein_1d_exact` and `tail_risk::sinkhorn_entropic_ot`
+  compute exact 1D `W_1`/`W_2` and log-domain stabilized Sinkhorn–Knopp plans
+  under explicit `SinkhornBudget` caps without `exp(-C/eps)` underflow.
+- `tail_risk::gpd_tail_certificate` fits Peaks-Over-Threshold GPD via PWM,
+  always tagged `Color::Estimated`, failing closed to
+  `EmpiricalMaxPlusWasserstein` whenever `N_u < 20` or `xi >= 0.5`.
+- `opt_stochastic::StochasticOptRunner` executes `fs-opt` `Expr::Expectation`,
+  `Expr::Cvar`, and `Expr::Quantile` nodes via `ReverseProgram` while keeping
+  `fs-opt`'s deterministic IR evaluator untouched, aggregating exact adjoint
+  gradients on `Expectation`/`Cvar`/`DroCvar` and honestly refusing smooth
+  gradients on `Quantile`. `StochasticOptRunner::minimize` drives projected
+  Armijo backtracking descent over explicit `design_vars` (disjoint from
+  `uncertain_vars`) with optional box bounds, `Cx` cancellation, and
+  `StochasticOptError::GradientUnavailable` refusal on `Quantile`. At
+  nonsmooth `Cvar`/`DroCvar` tail-switching kinks where backtracking stalls
+  within `1e-6 * (1 + ||x||_2)`, deterministic Away-Step Frank-Wolfe projection
+  over the local Clarke subgradient bundle computes the minimum-norm tangent
+  direction to slide along multi-dimensional creases or certify box-constrained
+  Clarke KKT stationarity (`Converged`); smooth `Expectation` stays pure
+  projected Armijo.
+
+
+### Rare-Event Structural Reliability, Failure Attribution & RUL Maintenance Policy (`reliability`)
+
+- `reliability::ReliabilitySpace` binds named physical random variables
+  (`Normal`, `Lognormal`, `Uniform`, `GumbelMax`, `WeibullMin`), optional
+  Cholesky-validated Gaussian-copula/Nataf correlation matrices (`fs-la`), and
+  an explicit PO-24 [`PopulationEvidence`] record (`MeasuredPopulation` with
+  `sample_count >= 20` vs `AssumedPrior`, refusing silent population claims).
+- `reliability::run_form` (Zhang–Der Kiureghian iHLRF with Armijo merit search)
+  and `reliability::run_sorm` (Householder tangent Hessian + `fs-la::eigen::jacobi_eigh`
+  Breitung 1984 and Hohenbichler–Rackwitz 1988 curvature corrections) provide
+  explicitly `Color::Estimated` single-MPP baselines, refusing curvature
+  breakdown (`1 + factor * kappa <= 0`).
+- `reliability::run_subset_simulation` implements Au & Beck (2001) adaptive
+  subset simulation with component-wise Modified Metropolis–Hastings in
+  standard-normal space, reporting exact lag-autocorrelation variance-inflation
+  factors `gamma_k`, uncorrelated/upper CoV envelopes, `Series`/`Parallel`
+  multi-mode [`FailureModeAttribution`], and BLAKE3 content-addressed receipts.
+- `reliability::evaluate_rul_and_maintenance_policy` outputs the complete
+  empirical RUL quantile distribution (`min/p05/p10/p25/p50/p75/p90/max`),
+  Wilson 95% horizon failure bounds, and a risk-constrained sequential
+  `Continue / Inspect / Repair / Retire` [`DecisionErrorReceipt`] with explicit
+  false-alarm cost, missed-failure risk, value of inspection, and PO-24 flag.

@@ -6,6 +6,7 @@
 //! retained receipt would be a fabricated change.
 
 use fs_cli::{CardPackKind, CardPackSet, RawCardPack, exit, run};
+use fs_scenario::kitchen::{JsonValue, parse_canonical_json};
 
 /// The aluminium card the tracked reference project binds its region to.
 const REFERENCE_CARD: &str = "2117f2e3d70c07676e8776654aee88a45d4a36cc42852f17bdbb20672609b48e";
@@ -168,16 +169,45 @@ fn compare_json(left: &str, right: &str, ledger: &std::path::Path) -> fs_cli::Co
     ]))
 }
 
-fn json_field<'a>(text: &'a str, key: &str) -> &'a str {
-    let marker = format!("\"{key}\":");
-    let rest = text
-        .split(&marker)
-        .nth(1)
-        .unwrap_or_else(|| panic!("field `{key}` in {text}"));
-    let rest = rest.strip_prefix('"').unwrap_or(rest);
-    rest.split(['"', ',', '}', ']'])
-        .next()
-        .expect("field value")
+type Fields = std::collections::BTreeMap<String, JsonValue>;
+
+// The report, materials and individual rows each carry independent flags.
+fn comparison(out: &str, changed: bool) -> Result<Fields, &'static str> {
+    let JsonValue::Object(report) = parse_canonical_json(out).expect("comparison JSON") else {
+        return Err("expected comparison object");
+    };
+    assert_eq!(report["changed"], JsonValue::Bool(changed));
+    Ok(report)
+}
+
+fn only_row<'a>(section: &'a Fields, key: &'static str) -> Result<&'a Fields, &'static str> {
+    let Some(JsonValue::Array(rows)) = section.get(key) else {
+        return Err(key);
+    };
+    let [JsonValue::Object(row)] = rows.as_slice() else {
+        return Err(key);
+    };
+    Ok(row)
+}
+
+fn number(row: &Fields, key: &'static str) -> Result<f64, &'static str> {
+    match row.get(key) {
+        Some(JsonValue::Number(n)) => Ok(*n),
+        _ => Err(key),
+    }
+}
+
+fn check_material_cards(report: &Fields, left: &str, right: &str) -> Result<(), &'static str> {
+    let Some(JsonValue::Object(materials)) = report.get("materials") else {
+        return Err("expected materials object");
+    };
+    assert_eq!(materials["changed"], JsonValue::Bool(left != right));
+    let pack = only_row(materials, "packs")?;
+    assert_eq!(pack["kind"], JsonValue::String("material".into()));
+    assert_eq!(pack["changed"], JsonValue::Bool(left != right));
+    assert_eq!(pack["card_left"], JsonValue::String(left.into()));
+    assert_eq!(pack["card_right"], JsonValue::String(right.into()));
+    Ok(())
 }
 
 #[test]
@@ -237,7 +267,7 @@ fn an_unknown_run_refuses_through_the_solve_loader() {
 /// Self-compare is empty: every stage receipt is the same receipt, every QoI
 /// delta is exactly zero, and the summary says so.
 #[test]
-fn comparing_a_run_with_itself_reports_no_change_anywhere() {
+fn comparing_a_run_with_itself_reports_no_change_anywhere() -> Result<(), &'static str> {
     let reference = reference();
     let dir = scratch("self");
     let ledger = dir.join("ledger.db");
@@ -257,12 +287,12 @@ fn comparing_a_run_with_itself_reports_no_change_anywhere() {
         out.contains("\"command\":\"compare\",\"status\":\"ok\""),
         "{out}"
     );
-    assert!(out.contains("\"changed\":false"), "{out}");
+    let report = comparison(out, false)?;
     assert!(
         out.contains("\"summary\":\"identical runs: no differences in any retained receipt\""),
         "{out}"
     );
-    assert_eq!(json_field(out, "qoi_count"), "1");
+    assert_eq!(report["qoi_count"], JsonValue::Number(1.0));
     assert!(out.contains("\"delta\":0,\"rel_delta\":0"), "{out}");
     assert!(out.contains("\"classification\":\"same\""), "{out}");
     assert!(!out.contains("\"classification\":\"changed\""), "{out}");
@@ -294,6 +324,7 @@ fn comparing_a_run_with_itself_reports_no_change_anywhere() {
         "{}",
         text.stdout
     );
+    Ok(())
 }
 
 /// Write a twin of the reference project whose region binding names `card`
@@ -323,7 +354,8 @@ fn rebound_project(dir: &std::path::Path, reference: &Reference, card: &str) -> 
 /// their inputs even though their receipts name different runs, projects,
 /// and import ops.
 #[test]
-fn the_foam_twin_shows_the_material_identity_change_and_its_consequences() {
+fn the_foam_twin_shows_the_material_identity_change_and_its_consequences()
+-> Result<(), &'static str> {
     let reference = reference();
     let dir = scratch("foam");
     let ledger = dir.join("ledger.db");
@@ -363,65 +395,42 @@ fn the_foam_twin_shows_the_material_identity_change_and_its_consequences() {
         output.stderr
     );
     let out = &output.stdout;
-    assert!(out.contains("\"changed\":true"), "{out}");
-    assert!(out.contains("\"same_project\":false"), "{out}");
-    assert_ne!(
-        json_field(out, "project_hash_left"),
-        json_field(out, "project_hash_right")
-    );
+    let report = comparison(out, true)?;
+    assert_eq!(report["same_project"], JsonValue::Bool(false));
+    assert_ne!(report["project_hash_left"], report["project_hash_right"]);
 
     // Material identity: the one material pack differs by card and identity.
-    let materials = out.split("\"materials\":").nth(1).expect("materials block");
-    assert!(materials.contains("\"changed\":true"), "{out}");
-    let pack = materials.split("\"packs\":[").nth(1).expect("packs");
-    assert!(pack.starts_with("{\"kind\":\"material\""), "{out}");
-    let card_left = json_field(pack, "card_left");
-    let card_right = json_field(pack, "card_right");
-    assert_ne!(card_left, card_right, "{out}");
-    assert_eq!(card_left.len(), 64);
-    assert_eq!(card_right.len(), 64);
-    assert!(pack.contains("\"changed\":true"), "{out}");
-    assert_eq!(
-        materials.matches("\"kind\":").count(),
-        1,
-        "one pack kind: {out}"
-    );
+    check_material_cards(&report, REFERENCE_CARD, &foam_card)?;
 
     // QoI: the foam runs hotter, so the delta is strictly positive and the
     // margin shrinks; both sides keep the estimate-only colour.
-    let qoi = out.split("\"qoi_diffs\":[").nth(1).expect("qoi_diffs");
-    assert!(qoi.starts_with("{\"name\":\"temperature-max\""), "{out}");
-    let delta: f64 = json_field(qoi, "delta").parse().expect("delta parses");
+    let qoi = only_row(&report, "qoi_diffs")?;
+    assert_eq!(qoi["name"], JsonValue::String("temperature-max".into()));
+    let delta = number(qoi, "delta")?;
     assert!(delta > 0.0, "the foam must run hotter: {out}");
-    let nominal_left: f64 = json_field(qoi, "nominal_left").parse().expect("left");
-    let nominal_right: f64 = json_field(qoi, "nominal_right").parse().expect("right");
+    let nominal_left = number(qoi, "nominal_left")?;
+    let nominal_right = number(qoi, "nominal_right")?;
     assert!(nominal_right > nominal_left, "{out}");
     assert!(
         ((nominal_right - nominal_left) - delta).abs() <= 1e-9 * nominal_left.abs(),
         "delta is right minus left: {out}"
     );
-    assert!(qoi.contains("\"color_left\":\"estimated\",\"color_right\":\"estimated\",\"color_evolution\":\"same\""), "{out}");
-    assert!(
-        qoi.contains("\"identity_same\":false,\"classification\":\"changed\""),
-        "{out}"
-    );
+    for side in ["color_left", "color_right"] {
+        assert_eq!(qoi[side], JsonValue::String("estimated".into()));
+    }
+    assert_eq!(qoi["color_evolution"], JsonValue::String("same".into()));
+    assert_eq!(qoi["identity_same"], JsonValue::Bool(false));
+    assert_eq!(qoi["classification"], JsonValue::String("changed".into()));
 
     // Requirement: the verdict does not flip (both indeterminate) but the
     // nominal margin moves with the maximum.
-    let requirement = out
-        .split("\"requirements\":[")
-        .nth(1)
-        .expect("requirements");
-    assert!(
-        requirement.contains("\"outcome_left\":\"indeterminate\",\"outcome_right\":\"indeterminate\",\"verdict_changed\":false"),
-        "{out}"
-    );
-    let margin_left: f64 = json_field(requirement, "nominal_margin_left")
-        .parse()
-        .expect("l");
-    let margin_right: f64 = json_field(requirement, "nominal_margin_right")
-        .parse()
-        .expect("r");
+    let requirement = only_row(&report, "requirements")?;
+    for side in ["outcome_left", "outcome_right"] {
+        assert_eq!(requirement[side], JsonValue::String("indeterminate".into()));
+    }
+    assert_eq!(requirement["verdict_changed"], JsonValue::Bool(false));
+    let margin_left = number(requirement, "nominal_margin_left")?;
+    let margin_right = number(requirement, "nominal_margin_right")?;
     assert!(margin_right < margin_left, "the margin shrinks: {out}");
     assert!(
         ((margin_left - margin_right) - delta).abs() <= 1e-9 * margin_left.abs(),
@@ -497,16 +506,9 @@ fn the_foam_twin_shows_the_material_identity_change_and_its_consequences() {
             "{changed} must differ in more than its run binding: {row}"
         );
     }
-    // The summary embeds the requirement's JSON identity (escaped quotes),
-    // so it is matched inside the raw output rather than through
-    // `json_field`, which stops at the first quote.
-    let summary = out
-        .split("\"summary\":\"")
-        .nth(1)
-        .expect("summary")
-        .split("\",\"qoi_count\"")
-        .next()
-        .expect("summary end");
+    let JsonValue::String(summary) = &report["summary"] else {
+        return Err("expected comparison summary");
+    };
     assert!(
         summary.starts_with("4 of 7 stages changed; project hash "),
         "{summary}"
@@ -525,16 +527,10 @@ fn the_foam_twin_shows_the_material_identity_change_and_its_consequences() {
     // the delta and swaps the card columns.
     let reverse = compare_json(&foam_run, &aluminium, &ledger);
     assert_eq!(reverse.exit_code, exit::SUCCESS);
-    let reverse_delta: f64 = json_field(
-        reverse.stdout.split("\"qoi_diffs\":[").nth(1).expect("qoi"),
-        "delta",
-    )
-    .parse()
-    .expect("delta");
+    let reversed = comparison(&reverse.stdout, true)?;
+    let reverse_delta = number(only_row(&reversed, "qoi_diffs")?, "delta")?;
     assert_eq!(reverse_delta, -delta, "{}", reverse.stdout);
-    let reverse_pack = reverse.stdout.split("\"packs\":[").nth(1).expect("packs");
-    assert_eq!(json_field(reverse_pack, "card_left"), card_right);
-    assert_eq!(json_field(reverse_pack, "card_right"), card_left);
+    check_material_cards(&reversed, &foam_card, REFERENCE_CARD)
 }
 
 /// A renamed project with the same geometry, card, and requirement is a
@@ -545,7 +541,7 @@ fn the_foam_twin_shows_the_material_identity_change_and_its_consequences() {
 /// `compare::tests`, because every project the driver can complete today
 /// carries the same single QoI and requirement identity.
 #[test]
-fn a_renamed_project_compares_and_shows_only_the_identity_change() {
+fn a_renamed_project_compares_and_shows_only_the_identity_change() -> Result<(), &'static str> {
     let reference = reference();
     let dir = scratch("renamed");
     let ledger = dir.join("ledger.db");
@@ -570,34 +566,201 @@ fn a_renamed_project_compares_and_shows_only_the_identity_change() {
         output.stderr
     );
     let out = &output.stdout;
-    assert!(out.contains("\"same_project\":false"), "{out}");
-    assert!(out.contains("\"changed\":true"), "{out}");
-    let summary = json_field(out, "summary");
+    let report = comparison(out, true)?;
+    assert_eq!(report["same_project"], JsonValue::Bool(false));
+    let JsonValue::String(summary) = &report["summary"] else {
+        return Err("expected comparison summary");
+    };
     assert!(summary.contains("project hash "), "{summary}");
     assert!(!summary.contains("temperature-max "), "{summary}");
     assert!(!summary.contains("card "), "{summary}");
 
     // Same physics: the value is bit-identical, so the row is `same` even
     // though its identity (which carries the project binding) differs.
-    let qoi = out.split("\"qoi_diffs\":[").nth(1).expect("qoi_diffs");
+    let qoi = only_row(&report, "qoi_diffs")?;
     assert_eq!(
-        json_field(qoi, "nominal_left"),
-        json_field(qoi, "nominal_right")
+        number(qoi, "nominal_left")?.to_bits(),
+        number(qoi, "nominal_right")?.to_bits(),
+        "{qoi:?}"
     );
-    assert!(qoi.contains("\"delta\":0,\"rel_delta\":0"), "{out}");
-    assert!(
-        qoi.contains("\"identity_same\":false,\"classification\":\"same\""),
-        "{out}"
-    );
-    assert!(out.contains("\"verdict_changed\":false"), "{out}");
+    assert_eq!(qoi["delta"], JsonValue::Number(0.0));
+    assert_eq!(qoi["rel_delta"], JsonValue::Number(0.0));
+    assert_eq!(qoi["identity_same"], JsonValue::Bool(false));
+    assert_eq!(qoi["classification"], JsonValue::String("same".into()));
+    let requirement = only_row(&report, "requirements")?;
+    assert_eq!(requirement["verdict_changed"], JsonValue::Bool(false));
 
     // Same card: the material block is unchanged.
-    let materials = out.split("\"materials\":").nth(1).expect("materials block");
-    let pack = materials.split("\"packs\":[").nth(1).expect("packs");
-    assert_eq!(
-        json_field(pack, "card_left"),
-        json_field(pack, "card_right")
+    check_material_cards(&report, REFERENCE_CARD, REFERENCE_CARD)?;
+    assert!(out.contains("\"evidence_regime\":{"), "{out}");
+    assert!(out.contains("\"solver_path\":{"), "{out}");
+    assert!(out.contains("\"warnings_and_no_claims\":{"), "{out}");
+    assert!(out.contains("\"next_actions\":["), "{out}");
+    Ok(())
+}
+
+/// Relocating the ledger archive to a new directory path must produce a
+/// byte-for-byte identical semantic comparison with zero path leakage.
+#[test]
+fn ledger_relocation_preserves_byte_identical_comparison_and_semantic_sections() {
+    let reference = reference();
+    let dir = scratch("relocate");
+    let ledger_a = dir.join("orig-ledger.db");
+    let relocated_dir = dir.join("moved-archive");
+    std::fs::create_dir_all(&relocated_dir).expect("relocated dir");
+    let ledger_b = relocated_dir.join("copied-ledger.db");
+
+    import(&reference.fsim, &reference.stl, &ledger_a);
+    let run_id = complete_run(&reference.fsim, &ledger_a, &reference.aluminium);
+
+    let original = compare_json(&run_id, &run_id, &ledger_a);
+    assert_eq!(original.exit_code, exit::SUCCESS, "{}", original.stderr);
+
+    std::fs::copy(&ledger_a, &ledger_b).expect("copy ledger to relocated path");
+    for suffix in ["-wal", "-shm"] {
+        let src_sidecar = dir.join(format!("orig-ledger.db{suffix}"));
+        if src_sidecar.exists() {
+            let dst_sidecar = relocated_dir.join(format!("copied-ledger.db{suffix}"));
+            std::fs::copy(&src_sidecar, &dst_sidecar).expect("copy sqlite sidecar");
+        }
+    }
+    let relocated = compare_json(&run_id, &run_id, &ledger_b);
+    assert_eq!(relocated.exit_code, exit::SUCCESS, "{}", relocated.stderr);
+    assert_eq!(original.stdout, relocated.stdout);
+
+    // Semantic sections report intact regime, unchanged solver path, and
+    // honest next_actions for the unmeasured NO-DATA budget terms without
+    // inventing a winner.
+    assert!(
+        relocated
+            .stdout
+            .contains("\"evidence_regime\":{\"left\":{\"colors\":[\"estimated\"]"),
+        "{}",
+        relocated.stdout
     );
-    assert_eq!(json_field(pack, "card_left"), REFERENCE_CARD);
-    assert!(pack.contains("\"changed\":false"), "{out}");
+    assert!(
+        relocated
+            .stdout
+            .contains("\"solver_path\":{\"left\":{"),
+        "{}",
+        relocated.stdout
+    );
+    assert!(
+        relocated
+            .stdout
+            .contains("\"category\":\"missing-budget-terms\""),
+        "{}",
+        relocated.stdout
+    );
+    comparison(&relocated.stdout, false).expect("relocated report");
+}
+
+/// An import-only ledger without a completed seven-stage solve must refuse
+/// cleanly without emitting any fabricated diff rows.
+#[test]
+fn incomplete_run_without_completed_stages_refuses_fail_closed() {
+    let reference = reference();
+    let dir = scratch("incomplete");
+    let ledger = dir.join("ledger.db");
+    import(&reference.fsim, &reference.stl, &ledger);
+    let bogus_run = "1".repeat(64);
+    let output = compare_json(&bogus_run, &bogus_run, &ledger);
+    assert_eq!(output.exit_code, exit::REFUSED, "{}", output.stderr);
+    assert!(output.stdout.contains("\"status\":\"refused\""), "{}", output.stdout);
+    assert!(!output.stdout.contains("\"qoi_diffs\":"), "{}", output.stdout);
+    assert!(!output.stdout.contains("\"changed\":"), "{}", output.stdout);
+}
+
+/// Native `(assembly ...)` runs compare cleanly through `frankensim compare`
+/// (self-compare = identical, stiffened variant = exact probe + requirement
+/// margin deltas + 8-term budget diff, unrelated assembly = fail-closed
+/// `cli-compare-project-mismatch`).
+#[test]
+fn assembly_runs_compare_cleanly_for_self_variant_and_incomparable_refusal() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let osc = root.join("examples/assemblies/forced_oscillator.fsim");
+    let bar = root.join("examples/assemblies/steel316_heated_bar.fsim");
+    let wire_pack =
+        root.join("examples/assemblies/packs/steel-music-wire-heptonstall-ligo-p1400229.fsmcdpk");
+    let steel_pack = root.join("examples/system/steel316/stainless-316-nasa.fsmcdpk");
+
+    let dir = scratch("assembly-compare");
+    let ledger = dir.join("asm_compare.db");
+    let stiff_osc = dir.join("forced_oscillator_stiff.fsim");
+    let osc_src = std::fs::read_to_string(&osc).expect("read forced_oscillator.fsim");
+    std::fs::write(
+        &stiff_osc,
+        osc_src.replace(":stiffness 200N/m", ":stiffness 350N/m"),
+    )
+    .expect("write stiff variant");
+
+    let run_asm = |fsim: &std::path::Path, pack: &std::path::Path| -> String {
+        let out = run(args(&[
+            "--json",
+            "run",
+            fsim.to_string_lossy().as_ref(),
+            ledger.to_string_lossy().as_ref(),
+            "--materials",
+            pack.to_string_lossy().as_ref(),
+        ]));
+        assert_eq!(
+            out.exit_code,
+            exit::SUCCESS,
+            "stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
+        let parsed = parse_canonical_json(&out.stdout).expect("parse assembly run json");
+        match parsed {
+            JsonValue::Object(map) => match map.get("run") {
+                Some(JsonValue::String(s)) => s.clone(),
+                other => panic!("missing run field: {other:?}"),
+            },
+            other => panic!("expected object json: {other:?}"),
+        }
+    };
+
+    let run_a = run_asm(&osc, &wire_pack);
+    let run_b = run_asm(&stiff_osc, &wire_pack);
+    let run_bar = run_asm(&bar, &steel_pack);
+
+    // 1. Self-compare: identical with zero diffs.
+    let same = compare_json(&run_a, &run_a, &ledger);
+    assert_eq!(same.exit_code, exit::SUCCESS, "{}", same.stderr);
+    assert!(same.stdout.contains("\"changed\":false"), "{}", same.stdout);
+    assert!(
+        same.stdout.contains("\"mass_pos.final\""),
+        "{}",
+        same.stdout
+    );
+
+    // 2. Nominal vs stiffened spring: non-zero deltas on probe QoIs & requirement margins + text mode.
+    let diff = compare_json(&run_a, &run_b, &ledger);
+    assert_eq!(diff.exit_code, exit::SUCCESS, "{}", diff.stderr);
+    assert!(diff.stdout.contains("\"changed\":true"), "{}", diff.stdout);
+    assert!(diff.stdout.contains("\"mass_pos.peak\""), "{}", diff.stdout);
+    assert!(diff.stdout.contains("\"pos_limit\""), "{}", diff.stdout);
+    assert!(
+        diff.stdout.contains("\"verification\":\"retained-assembly-receipts\""),
+        "{}",
+        diff.stdout
+    );
+
+    let diff_txt = run(args(&[
+        "compare",
+        &run_a,
+        &run_b,
+        ledger.to_string_lossy().as_ref(),
+    ]));
+    assert_eq!(diff_txt.exit_code, exit::SUCCESS, "{}", diff_txt.stderr);
+    assert!(diff_txt.stdout.contains("mass_pos.peak"), "{}", diff_txt.stdout);
+
+    // 3. Unrelated assemblies with zero common probes refuse cleanly.
+    let mismatch = compare_json(&run_a, &run_bar, &ledger);
+    assert_eq!(mismatch.exit_code, exit::REFUSED, "{}", mismatch.stderr);
+    assert!(
+        mismatch.stderr.contains("cli-compare-project-mismatch"),
+        "{}",
+        mismatch.stderr
+    );
 }

@@ -1,5 +1,95 @@
 # CONTRACT: fs-plate
 
+## Clamped plate on a regular grid
+
+`grid::ClampedGrid` takes a row-major mask with a two-cell fixed halo,
+pitch in metres, time step in seconds, axis-aligned orthotropic section
+and two loss factors. It advances small transverse deflections by a
+velocity-first Kirchhoff step. A column thickness profile varies the
+bending moments, damping and base mass. Additional point masses, discrete
+curvatures and polyline strips model mounted loads and stiffeners. A
+`Footprint` interpolates translation and directional slope times a lever
+arm. Its transpose applies the two conjugate forces at the same nodes.
+
+Each step replaces active forces in N by accelerations in m/s². Motion
+and the caller's buffer commit together after a finite step. The optional
+local resistance uses a relaxing velocity reference. The dry stencil
+time-step check excludes added stiffeners, damping and external couplings.
+It gives no general stability or convergence guarantee. The caller sizes
+the grid, limits strip stations and checks cancellation between step
+blocks. The model omits membrane coupling, material-axis rotation, strip
+twist and axial strain.
+
+G1 checks the centre response against an independent plate section and
+cylindrical bending of a tapered cover. G3 checks the work of an inclined
+mount, the mass of a bonded strip and reciprocal forces on a graded hatch.
+G0 checks rigid motion along a straight strip and refusal without partial
+changes.
+
+## Pressure and volume transfer on a flat surface
+
+`PlateMesh::nodal_areas_m2` and `PlateMesh::integrate_p1` share the
+positive one-third facet weights. The first lumps a uniform pressure load
+at nodes. The second integrates a scalar field in face order, including
+the volume displaced by a reduced mode. Their work agrees up to summation
+roundoff. G1 checks the flow and power of an affine piston. Geometric
+overlap and curved patches are outside this planar quadrature rule.
+
+## One-way observation of a baffled surface
+
+`radiation::RayleighReceiver` converts signed patch accelerations into
+pressure in a homogeneous fluid. Each contribution uses its own physical
+area, distance and travel time in the local baffle frame. Linear delay
+interpolation preserves the zeroth and first time moments. The caller
+supplies the acceleration clock, bandwidth and spatial quadrature.
+`DelayedProjection` sums signed products in double-double before rounding
+one coefficient per input and delay. Support is bounded to 32,768 samples,
+128 inputs and 120,000 quadrature points for the Rayleigh receiver.
+
+`first_order_path` projects the radial particle velocity as well as the
+pressure. For a unit front axis pointing toward a source the response is
+α p − (1−α) ρ c (front · u), in equivalent Pa. The travelling contribution
+scales as 1/r and the reactive contribution as 1/r². The assembly and
+bandlimited receivers share these per-patch gains. Each must align its own
+acceleration and velocity histories before summing the delayed contributions.
+
+G1 compares the axial pressure of a submerged piston to the analytic
+integral and checks a cancelling shape. G0 checks invalid dimensions,
+off-plane sources and cancellation. The model omits the reaction on the
+surface, edge diffraction and reflections. It gives no bound on the
+high-frequency error of linear interpolation.
+
+## Flat membrane statics
+
+`shell::plane::PreparedMembrane` factors a counterclockwise `PlateMesh`
+in metres, with one `fs_material::sheet::SheetMatrix` (N/m) per triangle
+in global engineering-strain coordinates and independent zero-displacement
+supports on each axis. It uses the shell's constant-strain triangle and
+equilibrated sparse static solve. Each load in N returns nodal motion in m,
+the unsmoothed (xx, yy, xy) force resultants in N/m, and internal minus
+applied forces in N. These give reactions at supports and residuals on
+free axes. Loads on fixed axes contribute directly to reaction.
+
+The factor is immutable across solves and refusals. The relative residual
+limit on the original free system is 1e-8. Cancellation is checked between
+assembly and recovery tiles and between sparse calls. G1 covers an affine
+patch with rigid rotation and an orthotropic tension coupon. This small-strain
+model excludes bending, buckling, inertia and out-of-plane loads.
+
+## Tiled parallel shell assembly (`parallel`)
+
+`parallel::{SHELL_TILE, assembly_workers, with_assembly_workers}` enables
+tiled parallel assembly over `fs_exec::TilePool` for flat-facet CST/DKT
+shells (`shell`) and shear-deformable curved MITC shells (`shell::mitc`).
+Facets partition into fixed `256`-facet tiles independent of worker count,
+emit directly into lazy per-band `fs_sparse::TripletBand` buffers finalized
+via `fs_sparse::assemble_banded_tiles`, and fold lumped mass, body
+acceleration, and nodal drilling fans in exact ascending facet order.
+Stiffness, mass, fixed drilling stiffness, body-acceleration matrices, and
+earliest-facet refusals are bit-identical across all worker counts. Default
+worker count is `1` (exact serial path, zero pool overhead); worker spawn
+refusal falls back to serial assembly.
+
 ## Prescribed harmonic motion of original MITC supports
 
 `HarmonicMitcShell::prepare_supported_harmonic_response` and the prepared
@@ -337,6 +427,15 @@ stiffness, offset stiffener beams, and modal analysis through
 Layer: **L3 FLUX** (deps include fs-material L3, fs-modal L1, fs-sparse L1,
 fs-rep-nurbs L2).
 Bead frankensim-fsim-plates-shells-kj3s0 (musical-acoustics program).
+
+`modal_stiffness_shares` evaluates φᵀK_part φ / λ for a specified additive
+stiffness in each positive-frequency mode of the assembled plate. It checks
+the reduced coordinate map, unit modal mass against the **full** inertia
+(absolute tolerance √ε) and the range [0, 1]. Identical stiffness matrices
+give unit participation for positive energy. The caller owns the decomposition
+and the original eigenpairs. These diagonal projections do not establish
+proportional damping. G1 compares the known 1:3 stiffness split of a clamped
+cover whose two contributions have equal mass.
 
 `shell` already owns spatial membrane/bending mechanics (the legacy CST/DKT
 faceted operator), independently specified A/D sections, preload and radiation
@@ -1054,6 +1153,15 @@ axial forces in stiffness only. Shell inertia, existing supports and shell ties
 are unchanged. The returned matrices retain the original inventory; resampling
 temperature-dependent current density on frozen geometry is not mass transfer.
 
+`BeamOnShell::section_class` declares the beam's section material, and every beam
+tie refuses an orthotropic one such as wood. The beam keeps its section rigid in
+its own plane, while a spruce brace's section shears there at the rolling-shear
+modulus, about 0.003 of its stiffness along the grain. On a free braced spruce
+plate that made the beam tie 2 % soft at the first mode and 12 % stiff at a
+torsion-type mode against an all-3-D model. The same brace glued as a solid by
+`junction::tie_solids_to_shells` stayed within 1 % on the first ten modes
+(`crates/fs-couple/tests/shell_solid_ties.rs`).
+
 `tests/beam_reference_density.rs` checks independently integrated full spatial
 mass moments, reversed members, static-polynomial kinetic energy in every
 velocity field, finite shear and Rayleigh limits, positive lumped partitions,
@@ -1402,6 +1510,13 @@ quadrature accuracy; an outside point refuses the patch rather than clipping
 its area. There is no inferred contact law, dynamic support reaction, or path
 derivative. The loading tests cover footprints spanning triangles/supports,
 independent world resultants, work/power, subdivision and late-point rollback.
+
+`loading::uniform_disk` supplies four equal-area sites for a circular load or
+receiver on a conforming planar mesh. It locates the centre and checks clearance
+to each boundary segment, including holes and concave corners. Touching the rim
+within the geometry tolerance refuses the whole footprint. The cardinal sites
+at radius R/√2 integrate cubics on the disk (G1). Interpolation across mesh
+edges and nonuniform pressure still require a quadrature accuracy study.
 
 ## Directional shell viscosity projection
 
@@ -2955,3 +3070,38 @@ original spatial work, consistent inertia and frame expansion; independent
 scalar Maxwell time balance and material heat; and source-domain, budget,
 lossless and cancellation refusals. Pinned Rust parsing passed. Native test
 execution remains pending in the unavailable complete dependency workspace.
+
+## G2 Plate Bending Envelopes (`frankensim-g42o`)
+
+- `crates/fs-plate/tests/nafems_plate_bending_g2.rs` pins MITC3+ Reissner-Mindlin square-plate
+  bending against Timoshenko & Woinowsky-Krieger (1959) Tables 8/35 and the 61-term Reissner-Mindlin
+  Navier series (Reddy 2004, Ch. 5), reading its cited bands from
+  `data/validation/g2_structures_envelopes.json` (plus envelope-file well-formedness and citation lint):
+  thin SSSS `t/a = 0.005` (`1.22%` rel err), thick SSSS `t/a = 0.10` (`0.99%` rel err, `+4.14%`
+  transverse shear flexibility over Kirchhoff), and thin clamped CCCC (`1.98%` rel err).
+- Pointwise G2 coarse-CI bands only; curved shell obstacle course remains tracked separately.
+
+## Finite-Thickness Compliant Adhesive Bond Between Shell and Curved Reinforcement (`frankensim-gok0x`)
+
+`crates/fs-plate/src/shell/bonded_stiffener.rs` (`#![deny(unsafe_code)]`) generalizes rigid
+beam-on-shell elimination (`shell::junction::tie_beams_to_shells`) to finite-thickness compliant
+adhesive joints for panel stringers, bonded composite repairs, and laminated curved stiffeners:
+
+- **Explicit adhesive material card (`AdhesiveBondCard`):** Declares finite bond thickness $t_g > 0$,
+  width $w_g > 0$, longitudinal/transverse shear moduli $G_g, G_{g,2} > 0$, peel modulus $E_g > 0$,
+  optional Kelvin--Voigt viscosities $\eta \ge 0$, and an explicit non-empty `source_citation`.
+  Glue parameters are never inferred or fitted from a target acoustic or modal response.
+- **Exact finite-thickness face kinematics & zero rigid-rotation work:** Reuses `shell::junction`'s
+  Puso-consistent 1-D dual-mortar trace (`assemble_polyline_dual_mortar`), shell nodal normals, and
+  `shell::stiffened::timoshenko`'s consistent Timoshenko beam chains, retaining independent 6-DOF
+  stiffener coordinates. Evaluates relative shear/peel displacement at the adhesive mid-plane
+  $\mathbf{x}_{\text{mid}}$ so common 3-D rigid translations and rotations produce identically zero
+  bond strain, zero energy, zero work, and zero viscous dissipation even on discretely faceted
+  curved shells.
+- **Equal-and-opposite adhesive-face wrenches & nonnegative dissipation:** Assembles symmetric
+  positive-semidefinite $K_{\text{bond}} \succeq 0$ and $C_{\text{bond}} \succeq 0$ via paired
+  transpose $B^T D B$; `bond_kinematics_and_wrenches` reports exact relative shear/peel strains and
+  equal-and-opposite face forces/moments satisfying $\mathbf{F}_{f,b} + \mathbf{F}_{f,s} = \mathbf{0}$
+  and $\mathbf{M}_{f,b} + \mathbf{M}_{f,s} + \mathbf{d}_g \times \mathbf{F}_{f,b} = \mathbf{0}$.
+- **Scope & limits:** Linear small-strain Kelvin--Voigt viscoelastic adhesive layer under moderate
+  rotations; cohesive debonding, nonlinear plasticity, and hygrothermal aging remain outside scope.

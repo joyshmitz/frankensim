@@ -204,7 +204,7 @@ use fs_vfit::discretize::DelayedFilter;
 
 use super::bore_wall::{BELL_MAX_AZIMUTHS, BELL_MIN_AZIMUTHS, BellShellRecord, BoreWallRecord};
 use super::player_tract::TractPressure;
-use super::{BrassBlockDiag, BrassControl, BrassVoice, LipIsland, LipMode2};
+use super::{BrassBlockDiag, BrassControl, BrassVoice, LipIsland, LipMode2, LipMode2TensionPolicy};
 use crate::acoustic_realize::AcousticRealizeError;
 use crate::upstream_airway::{AirwayChain, AirwaySection, WEIBEL_SAAB_2021_TABLE_1_B_MM};
 use crate::brass_sequence::mouth::{MAX_MOUTH_FLOW_TAPS, MouthFlowConfig, modal_flow_lines, plane_flow_line};
@@ -216,7 +216,7 @@ use crate::pcm_wav::baffled::modal::{MAX_MODAL_KERNEL_TERMS, ModalOutletOptions,
 use crate::pcm_wav::baffled::openings::CircularOpening;
 use crate::pcm_wav::observation::PressureRenderer;
 use crate::render::RenderError;
-use crate::turbulence_noise::{ConstrictionNoiseCard, JetNoiseCard};
+use crate::turbulence_noise::{ConstrictionNoiseCard, ConstrictionNoiseMode, JetNoiseCard};
 
 /// First line of every lip performance file.
 pub const LIP_PERFORMANCE_SCHEMA: &str = "frankensim-lip-performance-v1";
@@ -369,7 +369,9 @@ pub struct LipDescription {
     mouth_load: Option<MouthLoadRecord>,
     jet_noise: Option<JetNoiseCard>,
     constriction_noise: Option<ConstrictionNoiseCard>,
+    constriction_noise_mode: ConstrictionNoiseMode,
     lip_mode2: Option<LipMode2>,
+    lip_mode2_tension: LipMode2TensionPolicy,
     lip_area_exponent: Option<f64>,
     lip_rim_stop: Option<super::RimStopKind>,
     /// The optional breathing bore wall (`bore_wall thin-brass`) and the provenance sentence that names whose thickness and quality factor it carries.
@@ -604,6 +606,8 @@ impl LipDescription {
         let mut mouth_load: Option<MouthLoadRecord> = None;
         let mut jet_noise: Option<JetNoiseCard> = None;
         let mut constriction_noise: Option<ConstrictionNoiseCard> = None;
+        let mut constriction_noise_mode_raw: Option<ConstrictionNoiseMode> = None;
+        let mut lip_mode2_tension_raw: Option<LipMode2TensionPolicy> = None;
         let mut ambient_words = None;
         let mut bore_gas_words = None;
         let mut segments: Vec<Segment> = Vec::new();
@@ -686,6 +690,16 @@ impl LipDescription {
                         return f.err("inverse mu must be nonzero (negative for an inward-striking mode)");
                     }
                     once(&mut lip_mode2_raw, (freq, q, inverse_mu), &f)?;
+                    f.finish()?;
+                }
+                "lip_response_mode2_tension" => {
+                    let policy = match f.word()? {
+                        "fixed" => LipMode2TensionPolicy::Fixed,
+                        "matched-ratio" => LipMode2TensionPolicy::MatchedRatio,
+                        "independent" => LipMode2TensionPolicy::Independent,
+                        _ => return f.err("expected fixed, matched-ratio, or independent"),
+                    };
+                    once(&mut lip_mode2_tension_raw, policy, &f)?;
                     f.finish()?;
                 }
                 "lip_area_exponent" => {
@@ -968,6 +982,16 @@ impl LipDescription {
                     once(&mut constriction_noise, card, &f)?;
                     f.finish()?;
                 }
+                "constriction_noise_mode" => {
+                    let mode = match f.word()? {
+                        "steady-oldham" => ConstrictionNoiseMode::SteadyOldham,
+                        "instantaneous-oldham" => ConstrictionNoiseMode::InstantaneousOldham,
+                        "stevens-shadle" => ConstrictionNoiseMode::StevensShadle,
+                        _ => return f.err("expected steady-oldham, instantaneous-oldham, or stevens-shadle"),
+                    };
+                    once(&mut constriction_noise_mode_raw, mode, &f)?;
+                    f.finish()?;
+                }
                 "microphone" => {
                     let position = [f.number()?, f.number()?, f.number()?];
                     let rings = f.count(128)? as usize;
@@ -1068,6 +1092,20 @@ impl LipDescription {
                 LipMode2::from_response(freq, q, inverse_mu, core.face_area_m2)
                     .map_err(|e| format!("lip_response_mode2 refused: {e}"))?,
             ),
+        };
+        let lip_mode2_tension = match lip_mode2_tension_raw {
+            None => LipMode2TensionPolicy::Fixed,
+            Some(_) if lip_mode2.is_none() => {
+                return Err("lip_response_mode2_tension needs a lip_response_mode2 record".into());
+            }
+            Some(policy) => policy,
+        };
+        let constriction_noise_mode = match constriction_noise_mode_raw {
+            None => ConstrictionNoiseMode::SteadyOldham,
+            Some(_) if constriction_noise.is_none() => {
+                return Err("constriction_noise_mode needs a constriction_noise record".into());
+            }
+            Some(mode) => mode,
         };
         let lip_area_exponent = match lip_area_exponent_raw {
             None => None,
@@ -1230,13 +1268,27 @@ impl LipDescription {
             mouth_load,
             jet_noise,
             constriction_noise,
+            constriction_noise_mode,
             lip_mode2,
+            lip_mode2_tension,
             lip_area_exponent,
             lip_rim_stop,
             bore_wall,
             bell_shell,
             player_tract,
         })
+    }
+
+    /// Opt-in pre-stress scaling policy for `lip_response_mode2` (`Fixed` when omitted).
+    #[must_use]
+    pub const fn lip_mode2_tension(&self) -> LipMode2TensionPolicy {
+        self.lip_mode2_tension
+    }
+
+    /// Opt-in evaluation mode for `constriction_noise` (`SteadyOldham` when omitted).
+    #[must_use]
+    pub const fn constriction_noise_mode(&self) -> ConstrictionNoiseMode {
+        self.constriction_noise_mode
     }
 
     /// Where the opt-in player tract's card pressure acts, if the file declared one ([`super::BrassVoice::with_player_tract`]).
@@ -1428,6 +1480,54 @@ impl LipDescription {
         })
     }
 
+    fn modal_receiver(
+        &self,
+        radius: f64,
+        options: ModalOutletOptions,
+    ) -> Result<(BaffledPressure, ModalOutletReport, Option<GasPropagationReport>), String> {
+        let modes = fs_duct::modal::ModeCount(self.modes);
+        let rate = self.rate_hz;
+        let gas = self.ambient_gas();
+        if let Some(propagation) = &self.observer_gas {
+            let (receiver, report, gas_report) =
+                BaffledPressure::circular_modal_outlet_multirate_gas_differentiating(
+                    radius, modes, rate, rate, self.microphone, gas, options, propagation, || false,
+                ).map_err(|error| format!("observer_gas refused: {error}"))?;
+            Ok((receiver, report, Some(gas_report)))
+        } else {
+            let (receiver, report) = BaffledPressure::circular_modal_outlet_multirate_differentiating(
+                radius, modes, rate, rate, self.microphone, gas, options, || false,
+            )?;
+            Ok((receiver, report, None))
+        }
+    }
+
+    /// Make a one-way probe of this performance's signed modal volume flows.
+    /// Only the alternate duct's last discrete radius is borrowed. The source
+    /// keeps its own load, gas, propagation law, microphone and quadrature.
+    /// Holding U_n [m³/s] fixed changes velocity per area when the radius
+    /// changes. This is neither a second reaction nor a 3D scattering model.
+    ///
+    /// # Errors
+    /// Requires matched linear modal views and an admitted alternate receiver.
+    pub fn bell_projection(&self, aperture: &Self) -> Result<(BaffledPressure, f64, ContentHash), String> {
+        let Some(options) = self.modal_baffle else {
+            return Err("bell projection requires a modal_baffle source".into());
+        };
+        if aperture.modal_baffle.is_none() || self.modes != aperture.modes
+            || self.rate_hz != aperture.rate_hz || self.microphone != aperture.microphone
+            || self.ambient_gas() != aperture.ambient_gas()
+        {
+            return Err("bell projection requires matched modal basis, rate, microphone and room".into());
+        }
+        let geometry = fs_duct::modal::PreparedModalDuct::new(
+            &aperture.duct, aperture.modes, aperture.extra_slices,
+        ).map_err(|e| e.to_string())?;
+        let radius = geometry.mouth_radius_m();
+        let (receiver, _, _) = self.modal_receiver(radius, options)?;
+        Ok((receiver, radius, aperture.input_hash))
+    }
+
     /// Realize the bore (the lines, or the nonlinear gas bore when the file
     /// declares one) and the microphone.
     ///
@@ -1458,19 +1558,7 @@ impl LipDescription {
             let geometry = fs_duct::modal::PreparedModalDuct::new(&self.duct,
                 self.modes, self.extra_slices).map_err(|e| e.to_string())?;
             let radius = geometry.mouth_radius_m();
-            let (receiver, report, propagation) = if let Some(propagation) = &self.observer_gas {
-                let (receiver, report, gas_report) =
-                    BaffledPressure::circular_modal_outlet_multirate_gas_differentiating(
-                        radius, fs_duct::modal::ModeCount(self.modes), self.rate_hz,
-                        self.rate_hz, self.microphone, gas, options, propagation, || false,
-                    ).map_err(|error| format!("observer_gas refused: {error}"))?;
-                (receiver, report, Some(gas_report))
-            } else {
-                let (receiver, report) = BaffledPressure::circular_modal_outlet_multirate_differentiating(
-                    radius, fs_duct::modal::ModeCount(self.modes), self.rate_hz,
-                    self.rate_hz, self.microphone, gas, options, || false)?;
-                (receiver, report, None)
-            };
+            let (receiver, report, propagation) = self.modal_receiver(radius, options)?;
             Some((radius, receiver, report, propagation))
         } else { None };
         // What the bore, cup and lip hold; `gas` stays the exterior (the room) for the radiation load and the receiver.
@@ -1493,9 +1581,17 @@ impl LipDescription {
             None => voice,
         };
         let voice = match self.lip_mode2 {
-            Some(mode) => voice
-                .with_lip_mode2(mode)
-                .map_err(|e| format!("lip_response_mode2 refused: {e}"))?,
+            Some(mode) => {
+                let mut voice = voice
+                    .with_lip_mode2(mode)
+                    .map_err(|e| format!("lip_response_mode2 refused: {e}"))?;
+                if self.lip_mode2_tension != LipMode2TensionPolicy::Fixed {
+                    voice
+                        .set_lip2_tension_policy(self.lip_mode2_tension)
+                        .map_err(|e| format!("lip_response_mode2_tension refused: {e}"))?;
+                }
+                voice
+            }
             None => voice,
         };
         let voice = match self.lip_area_exponent {
@@ -1511,9 +1607,15 @@ impl LipDescription {
             None => voice,
         };
         let voice = match self.constriction_noise {
-            Some(card) => voice
-                .with_constriction_noise(card)
-                .map_err(|e| format!("constriction_noise refused: {e}"))?,
+            Some(card) => {
+                let mut voice = voice
+                    .with_constriction_noise(card)
+                    .map_err(|e| format!("constriction_noise refused: {e}"))?;
+                if self.constriction_noise_mode != ConstrictionNoiseMode::SteadyOldham {
+                    voice.set_constriction_noise_mode(self.constriction_noise_mode);
+                }
+                voice
+            }
             None => voice,
         };
         let voice = match &self.player_tract {
@@ -1687,7 +1789,16 @@ impl LipDescription {
             None => lip,
         };
         let lip = match self.lip_mode2 {
-            Some(mode) => lip.with_lip_mode2(mode).map_err(|e| format!("lip_response_mode2 refused: {e}"))?,
+            Some(mode) => {
+                let mut lip = lip
+                    .with_lip_mode2(mode)
+                    .map_err(|e| format!("lip_response_mode2 refused: {e}"))?;
+                if self.lip_mode2_tension != LipMode2TensionPolicy::Fixed {
+                    lip.set_lip2_tension_policy(self.lip_mode2_tension)
+                        .map_err(|e| format!("lip_response_mode2_tension refused: {e}"))?;
+                }
+                lip
+            }
             None => lip,
         };
         let lip = match self.lip_area_exponent {
@@ -1695,9 +1806,15 @@ impl LipDescription {
             None => lip,
         };
         let lip = match self.constriction_noise {
-            Some(card) => lip
-                .with_constriction_noise(card)
-                .map_err(|e| format!("constriction_noise refused: {e}"))?,
+            Some(card) => {
+                let mut lip = lip
+                    .with_constriction_noise(card)
+                    .map_err(|e| format!("constriction_noise refused: {e}"))?;
+                if self.constriction_noise_mode != ConstrictionNoiseMode::SteadyOldham {
+                    lip.set_constriction_noise_mode(self.constriction_noise_mode);
+                }
+                lip
+            }
             None => lip,
         };
         let lip = match &self.bore_wall {
@@ -2202,6 +2319,31 @@ impl Engine {
             Self::Nonlinear(lip) => lip.jet_noise_coverage(),
         }
     }
+
+    fn set_workers(&mut self, workers: usize) -> Result<(), String> {
+        if !(1..=8).contains(&workers) {
+            return Err("worker count must be in 1..=8".into());
+        }
+        match self {
+            Self::Linear { .. } => {
+                if workers == 1 {
+                    Ok(())
+                } else {
+                    Err("parallel workers (--workers > 1) are only supported on nonlinear bores".into())
+                }
+            }
+            #[cfg(feature = "nonlinear-brass")]
+            Self::Nonlinear(lip) => lip.set_workers(workers),
+        }
+    }
+
+    fn workers(&self) -> usize {
+        match self {
+            Self::Linear { .. } => 1,
+            #[cfg(feature = "nonlinear-brass")]
+            Self::Nonlinear(lip) => lip.workers(),
+        }
+    }
 }
 
 /// A realized performance: the lip, the bore and the microphone, advanced
@@ -2235,6 +2377,23 @@ impl LipPerformance {
     #[must_use]
     pub const fn info(&self) -> &LipInfo {
         &self.info
+    }
+
+    /// Configure the persistent worker team for nonlinear bore steps (`1` serial
+    /// default, `2..=8` bit-identical parallel on nonlinear bores).
+    ///
+    /// # Errors
+    /// If `workers` is outside `1..=8`, if `workers > 1` on a linear bore, or if
+    /// thread creation fails.
+    pub fn set_workers(&mut self, workers: usize) -> Result<(), String> {
+        self.engine.set_workers(workers)
+    }
+
+    /// Configured bore worker count (`1` for linear bores or serial default,
+    /// `2..=8` for a nonlinear bore with a persistent worker team).
+    #[must_use]
+    pub fn workers(&self) -> usize {
+        self.engine.workers()
     }
 
     /// Existing microphone filter latency, in output samples. Physical
@@ -2371,7 +2530,11 @@ impl LipPerformance {
         Ok(())
     }
 
-    fn advance(&mut self, output: &mut [f64]) -> Result<(), String> {
+    fn advance(
+        &mut self,
+        output: &mut [f64],
+        mut observe: impl FnMut(&[f64], f64) -> Result<(), String>,
+    ) -> Result<(), String> {
         let rate = u64::from(self.info.sample_rate_hz);
         let control = u64::from(self.info.control_rate_hz);
         let mut done = 0usize;
@@ -2432,6 +2595,7 @@ impl LipPerformance {
                     Engine::Nonlinear(_) => &self.trace[i * self.ratio..(i + 1) * self.ratio],
                 };
                 output[done + i] = self.receiver.step_trace(frame)?;
+                observe(frame, output[done + i])?;
             }
             done += chunk;
         }
@@ -2474,6 +2638,24 @@ impl PressureRenderer for LipPerformance {
     }
 
     fn block(&mut self, output: &mut [f64]) -> Result<(), RenderError> {
+        self.block_observed(output, |_, _| Ok(()))
+    }
+}
+
+impl LipPerformance {
+    /// Render one block, observing the exact signed outlet flow frame [m³/s]
+    /// consumed by the microphone and its pressure [Pa] before quantization.
+    /// Linear modal frames contain U_0, U_1, ... in basis order. Nonlinear
+    /// frames contain each successive mechanics substep's total flow.
+    ///
+    /// # Errors
+    /// Same admission as a normal block. A failed observer poisons the
+    /// performance just like a receiver failure after the source has advanced.
+    pub fn block_observed(
+        &mut self,
+        output: &mut [f64],
+        observe: impl FnMut(&[f64], f64) -> Result<(), String>,
+    ) -> Result<(), RenderError> {
         if self.poisoned {
             return Err(RenderError::Poisoned);
         }
@@ -2486,7 +2668,7 @@ impl PressureRenderer for LipPerformance {
             });
         }
         self.validate_sample_count(output.len() as u64)?;
-        match self.advance(output) {
+        match self.advance(output, observe) {
             Ok(()) => Ok(()),
             Err(what) => {
                 // A failed physical callback leaves a prefix advanced.
@@ -2585,6 +2767,20 @@ mod tests {
         assert!((mode.damping_n_s_m - mode.mass_kg * omega / 11.0).abs() <= 1e-12 * mode.damping_n_s_m);
         assert_eq!(mode.sign, -1.0);
         assert!(parse("").expect("parses").lip_mode2().is_none());
+        assert_eq!(parse("").expect("parses").lip_mode2_tension(), LipMode2TensionPolicy::Fixed);
+        assert_eq!(parse("").expect("parses").constriction_noise_mode(), ConstrictionNoiseMode::SteadyOldham);
+        let ok_mat = parse("lip_response_mode2 244.5 11.0 -0.073\nlip_response_mode2_tension matched-ratio\n").expect("matched-ratio");
+        assert_eq!(ok_mat.lip_mode2_tension(), LipMode2TensionPolicy::MatchedRatio);
+        let ok_ind = parse("lip_response_mode2 244.5 11.0 -0.073\nlip_response_mode2_tension independent\n").expect("independent");
+        assert_eq!(ok_ind.lip_mode2_tension(), LipMode2TensionPolicy::Independent);
+        assert!(parse("lip_response_mode2_tension matched-ratio\n").unwrap_err().contains("lip_response_mode2"));
+        assert!(parse("lip_response_mode2 244.5 11.0 -0.073\nlip_response_mode2_tension bogus\n").is_err());
+        let ok_ss = parse("constriction_noise 7 0.009\nconstriction_noise_mode stevens-shadle\n").expect("stevens-shadle");
+        assert_eq!(ok_ss.constriction_noise_mode(), ConstrictionNoiseMode::StevensShadle);
+        let ok_io = parse("constriction_noise 7 0.009\nconstriction_noise_mode instantaneous-oldham\n").expect("instantaneous-oldham");
+        assert_eq!(ok_io.constriction_noise_mode(), ConstrictionNoiseMode::InstantaneousOldham);
+        assert!(parse("constriction_noise_mode stevens-shadle\n").unwrap_err().contains("constriction_noise"));
+        assert!(parse("constriction_noise 7 0.009\nconstriction_noise_mode bogus\n").is_err());
         for (extra, needle) in [
             ("lip_response_mode2\n", "missing field"),
             ("lip_response_mode2 244.5 11.0\n", "missing field"),

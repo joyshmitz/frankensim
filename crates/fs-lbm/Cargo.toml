@@ -6,6 +6,7 @@ license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "Lattice Boltzmann core (fs-lbm): a D2Q9 BGK stream-and-collide solver with Guo body forcing and halfway bounce-back walls (verified against analytic Poiseuille flow), plus the lattice-scaling assistant that automates the dx/dt/tau/Mach bookkeeping under stability constraints — the chronic source of human LBM error that agents should never touch raw."
+autotests = false
 
 [package.metadata.frankensim]
 layer = "L3"
@@ -19,6 +20,12 @@ enthalpy-coupling = ["dep:fs-conduction"]
 implicit-enthalpy-coupling = ["enthalpy-coupling", "dep:fs-solver"]
 # Nonlinear conservative free-surface thickness on the original film profiles.
 thin-film-evolution = ["dep:fs-solver", "dep:fs-conduction"]
+# Frontier [F] 3D Boussinesq buoyant hood-capture benchmark (KM4.4).
+hood-lbm = []
+# Executable fs-ports::Component adapter over conjugate::simple_flow + transient::energy_step.
+component = ["dep:fs-ports"]
+# Cross-crate tests observe real steady-flow sweeps and request cancellation.
+flow-test-hooks = []
 
 [dependencies]
 # `fs-conduction` here is an alias for fs-thermal, the shared enthalpy timeline owner:
@@ -37,6 +44,7 @@ fs-matdb = { path = "../fs-matdb" }
 fs-material = { path = "../fs-material" }
 fs-math = { path = "../fs-math" }
 fs-mesh = { path = "../fs-mesh" }
+fs-ports = { path = "../fs-ports", optional = true }
 fs-qty = { path = "../fs-qty" }
 fs-sparse = { path = "../fs-sparse" }
 fs-solver = { path = "../fs-solver", optional = true }
@@ -65,3 +73,66 @@ required-features = ["enthalpy-coupling"]
 [[example]]
 name = "material_buoyant_flow"
 required-features = ["enthalpy-coupling"]
+
+# Consolidated area integration-test binaries (bead frankensim-rc-1109-root-3gc12.10.2).
+[[test]]
+name = "lbm_core_boundaries"
+path = "tests/lbm_core_boundaries/main.rs"
+
+[[test]]
+name = "lbm_d3q_lattice3"
+path = "tests/lbm_d3q_lattice3/main.rs"
+
+[[test]]
+name = "lbm_bodies_kinematics"
+path = "tests/lbm_bodies_kinematics/main.rs"
+
+[[test]]
+name = "lbm_lubrication_films"
+path = "tests/lbm_lubrication_films/main.rs"
+
+[[test]]
+name = "lbm_thermal_tensor"
+path = "tests/lbm_thermal_tensor/main.rs"
+
+[[test]]
+name = "lbm_electric_magnetic"
+path = "tests/lbm_electric_magnetic/main.rs"
+
+[[test]]
+name = "lbm_material_bulk"
+path = "tests/lbm_material_bulk/main.rs"
+
+[[test]]
+name = "lbm_material_freesurface"
+path = "tests/lbm_material_freesurface/main.rs"
+
+[[test]]
+name = "lbm_enthalpy_coupling"
+path = "tests/lbm_enthalpy_coupling/main.rs"
+required-features = ["enthalpy-coupling"]
+
+[[test]]
+name = "hood_capture_3d"
+path = "tests/hood_capture_3d.rs"
+required-features = ["hood-lbm"]
+
+[[test]]
+name = "hood_f1704_cfd"
+path = "tests/hood_f1704_cfd.rs"
+required-features = ["hood-lbm"]
+
+[[test]]
+name = "kitchen_cfd_tables"
+path = "tests/kitchen_cfd_tables.rs"
+required-features = ["hood-lbm"]
+
+[[test]]
+name = "joule_enthalpy_implicit"
+path = "tests/joule_enthalpy_implicit.rs"
+required-features = ["implicit-enthalpy-coupling"]
+
+[[test]]
+name = "boundary_mann_inflow"
+path = "tests/boundary_mann_inflow.rs"
+required-features = ["turbulent-inflow"]

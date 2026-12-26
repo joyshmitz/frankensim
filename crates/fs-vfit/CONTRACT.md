@@ -119,7 +119,11 @@ pole refusal and transactional refusal.
   (honest at antiresonances), log-band — recorded in `FitReport`.
 - `vf::vector_fit_transfer(omega, h, opts)` — the same relaxed relocation,
   normalization, stable conjugate-closed poles and column-equilibrated QR for
-  general signed observations. Its final residue solve allows either sign of
+  general signed observations. If the relaxed sigma direct term has magnitude
+  below 1e-12, signed and multiport fits share a second solve of the sample
+  equations with the normalization row removed and that coefficient fixed at
+  the signed floor. Nonfinite solutions still fail. This coefficient is
+  internal to relocation. The final residue solve allows either sign of
   fitted d/e; disabled direct terms remain exactly zero. Pressure transfer or
   signed modal overlap is not an impedance and receives no positive-realness
   claim. The original `vector_fit`, fixed-pole residue fit and Loewner paths
@@ -148,6 +152,13 @@ pole refusal and transactional refusal.
   estimates is shared.
 - `loewner::cross_check` — pole and response agreement diagnostics
   between the two front ends.
+- `loewner::mimo::fit` — independent block Loewner and shifted Loewner
+  pencils with every input and output coordinate direction. It conjugate
+  augments and projects the samples into a real descriptor, with direct
+  and linear terms retained through the descriptor pencil. Evaluation
+  solves the projected pencil directly. Vector fitting contributes no
+  poles, residues or affine terms. The input bound is 256 conjugate
+  directions per partition.
 - `passivity::check_passivity` and `repair_passivity` retain the
   existing grid/Hamiltonian numerical diagnostic and residue-repair APIs.
   The historical `HamiltonianExact` class name denotes the floating-point
@@ -315,6 +326,35 @@ independent quadrature, input work, driven phase/amplitude, and extremely
 narrow resonances. Source-model truncation and overall FIR passivity remain
 separate obligations.
 
+### Discrete storage for a plain FIR scattering port
+
+`DelayedFilter::last_fir_energy_window` inspects the last accepted incident
+and reflected pressure samples at a positive characteristic impedance (Z_c).
+It uses the accepted delay history, including any initial seed. For taps
+`h`, let `a[k] = sum_j h[j] h[j+k]` and
+`m = 1 - a[0] - 2 sum_(k>0) |a[k]|`. When `m` is positive after a
+coefficient-rounding allowance, it lower-bounds `1 - |H|²` at every
+frequency on the unit circle.
+
+There is a direct realization of the missing power. Its loss channels are
+`sqrt(m) x[n]` and `sqrt(|a[k]|) (x[n] - sign(a[k]) x[n-k])` for each
+nonzero lag. Their squared magnitudes plus the reflected channel's squared
+magnitude sum to one for every frequency. The combined map therefore
+preserves total squared signal norm. Storage at either clock endpoint is
+the sum of future squared outputs of these channels and the reflected
+channel with zero future input. Multiplying by `dt/Z_c` gives joules.
+Advancing one sample gives
+`storage_after - storage_before + loss = dt/Z_c (p_plus² - p_minus²)`.
+Both storage and loss come from squares of the represented wave state.
+The first-law tolerance comes from coefficient rounding and the history norm.
+
+The certificate is lazy and reused until taps change. Direct certification
+and window inspection are quadratic in the tap count, with a 16,384-tap
+limit. The advance path retains its original waveform arithmetic. This
+certificate covers plain FIRs with the stated sufficient margin. IIR,
+dispersion, and explicit compliance or resonance stages require their own
+storage accounts.
+
 ## Invariants
 
 1. Realization parity: partial-fraction evaluation and the state-space
@@ -407,6 +447,22 @@ reflectance swaps (in-flight waves persist; the new taps govern future
 reflections). History longer than the new buffer is truncated at the
 OLD end; shorter history zero-pads the old end. IIR-mode lines return
 an empty history (no lift claim).
+
+## One-way sampled transfer functions
+
+`observation::fit_interleaved` accepts signed scalar measurements in the
+exp(−iωt) convention. It conjugates and Tustin-warps only the even-indexed
+training samples, fits the declared order with uniform weighting and signed
+feedthrough, then restores the original polarity and gain. The relaxed
+least-squares matrix must fit the observation entry budget. A zero training
+peak requires all samples to be zero.
+
+Odd indices measure maximum and RMS complex errors on the frozen discrete
+filter, both relative to the training peak. The caller owns acceptance
+and any further independent audit after order selection. These errors
+cover the sampled frequencies only. G1 checks a differential thermometer
+against its two exact thermal lags. Reversing the wires reverses the reading.
+Changing a withheld sample leaves the entire realization unchanged.
 
 ## One-way observation FIRs (IRP M2.5-W6)
 
@@ -644,6 +700,26 @@ The tests check the following:
 
 fs-bem `mimo_rational_order_ladder` realizes a real aperture matrix.
 
+`certify_delayed_mimo_band_passivity` bounds the continuous restored
+impedance over the declared finite frequency band. It intersects direct
+outward-rounded entry bounds with centered derivative bounds, then encloses
+the Hermitian Schur pivots. Strictly positive pivots certify an interval.
+A proved negative pivot at a frequency reports a violation witness.
+Subdivision or floating-point frequency-resolution exhaustion reports
+`Unresolved`. The caller declares the interval budget. Delay phases use the
+`fs-ivl` trigonometric enclosures. The proof applies to the stored
+continuous coefficients. Sampled holds, coupled energy and frequencies
+outside the band require their own checks.
+
+`fit_delayed_mimo_with_limit` treats `FitOptions::order` as a ceiling.
+It tries ascending exact orders and returns the first stable fit within the
+inclusive matrix-relative sample tolerance. Exhaustion returns a typed
+order-cap refusal with the best finite tested error when one exists.
+`repair_delayed_mimo_with_limits` bounds working-payload bytes, residue
+updates and sampled operator change. The last permitted update is checked
+before the round cap refuses. The perturbation limit is inclusive, and
+every refusal returns without a model.
+
 ## Causality of sampled data (IRP M2.5-W3b)
 
 `causality::check_causality(omega, data, opts)` tests one response sampled on
@@ -674,16 +750,76 @@ time scale, about `1/f_max`. On the 5 kHz test band a 50 us advance passes
 (yto c1, worst ratio 0.17). A delay over-extracted by less than that, such as
 the centre distance instead of the gap for finite pistons, is not caught.
 
+The multiport threshold regression calibrates an over-extracted delay using
+the scalar rational fixture and the same grid. The threshold is about
+94.18 us. Half that advance passes in one mutual entry with ratio 0.170.
+Twice that advance refuses the same entry with ratio 15.68. These values
+apply to that grid, data and declared tail bound.
+
+## Mechanical wave boundaries and flexure
+
+`impedance::TranslatingMount` uses the series load in mechanical units.
+Any number of characteristic lines can act on a common mass, spring and
+viscous restraint. Pass their summed impedance in N s/m and blocked force
+in N. The returned midpoint velocity in m/s is power conjugate to force.
+The elastic state advances in displacement coordinates. G0 checks net
+incident work against stored energy for three unequal cables carrying
+a payload. The boundary also describes a sliding fixture or a pivoted
+bar reflected through its lever arm. It has one translational coordinate.
+For a freely moving attachment the caller can supply its clock in Hz.
+The inertia term then uses mass times rate directly. `scatter_pair`
+returns both reflected velocity waves when the lines have equal
+impedance. G1 checks a carriage pulled by unequal lines against its
+continuous approach to terminal velocity.
+
+`waveguide::flexural` approximates the travelling root of a tensioned
+Euler–Bernoulli member. Suspension cables, conveyor belts and tensioned
+filaments use the same inputs. G1 checks belt phase, G0 checks wave
+storage and refusal of unresolved transit. Low-frequency phase agrees
+through the cubic term. The caller owns the residual propagation delay,
+losses, moving-boundary work and high-frequency convergence.
+
+`waveguide::causal_transit` also represents the dispersive root directly
+on a sampled grid. Its finite impulse includes distributed drag and added
+mass. The short-path projection enforces a causal support and DC value.
+The sampled passivity check provides no continuous-band certificate.
+Its material law gives the tension and the bending term of the wave
+equation a loss factor each. A wave dies at the rate ω/2Q for as long as
+its energy is under way, so the time is that of the group and not of the
+tension-only wave. G1 solves the complex quadratic of a steel-cored
+conveyor belt independently and agrees to 0.1%.
+`waveguide::hysteretic` applies the same attenuation in real time with a
+short symmetric kernel, one table for all lengths between two ends. A
+moving end changes the length of waves already under way. G1 compares it
+with the law on a hoist rope of changing length. G0 checks that a static
+load passes unchanged and that no frequency gains. A loss linear in frequency below
+about 1/N rad per step is not resolved by N pairs.
+`waveguide::loaded_span` keeps the directional wave history and caches
+these transfers for changing distances. G1 checks the steady transmitted
+velocity between two guide rollers with distributed drag. G3 checks
+propagation delay under added fluid mass on a towed line. This is an
+offline path with lazy setup, up to 900 steps of one-way travel and a
+moving station grid of one eighth of a step. Splitting a round trip
+requires a resting line. The caller accounts for work at moving supports.
+The nondispersive limit uses the stated loss per reference cycle.
+`waveguide::guide_span` resolves two force taps by even and odd modes
+when near-field bending is important. G1 uses the pinned beam Green
+function. `waveguide::short_span` is the lossless, long-wave reduction
+between two force ports. It stores the two directions and a first-order
+allpass per direction. G0 balances incident energy, work and storage
+even for travel shorter than a step. The allpass realizes the requested
+group delay at zero frequency only.
+
 ## No-claim boundaries
 
 - MIMO covers vector fitting, realization, passivity and the causality test
-  of its data. MIMO Loewner pencil identification is a follow-up. The
-  closed-loop audit of an in-loop MIMO load is fs-couple
+  of its data. The block Loewner descriptor checks frequency response.
+  The closed-loop audit of an in-loop MIMO load is fs-couple
   `closed_loop_audit_reed_bore_radiation`.
 - Scattering-form fitting (`|S| <= 1` enforcement for waveguide
   reflection filters) is a recorded follow-up; the impedance form is
   the v1 passivity law.
-- The Loewner front end assumes proper-dominant data; the iterated
+- The scalar Loewner front end assumes proper-dominant data; the iterated
   stripping handles polynomial parts d and s*e, but heavier improper
   behavior is out of scope.
 - Passivity certification is exact only through the Hamiltonian arm

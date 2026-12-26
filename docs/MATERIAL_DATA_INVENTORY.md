@@ -135,6 +135,17 @@ Snapshot: **2026-09-10 UTC**, refreshed after the warm NASA 316 thermal table an
 
 Focused consumer evidence now includes actual source compilation, storage, material resolution and steady conduction for NIST 304/316/6061 and IAPWS liquid water. The water check covers 20–25 °C and 60–65 °C at exactly 0.1 MPa, retains liquid-phase receipts and refuses unsupported states. These manufactured temperature/flux and energy-balance checks exercise the declared interpolants; they do not establish experimental accuracy, flowing-water behavior, transient heat or phase changes. The executable cases are in [matdb_pack_cli.rs](../xtask/tests/matdb_pack_cli.rs).
 
+The [IAPWS phase-boundary pack](../data/matdb/seed-v1/water-coexistence-iapws/manifest.tsv)
+keeps the ice reference at 101325 Pa separate from the three IF97 boiling
+points at 0.1, 1 and 10 MPa. The [Ice Ih release, Table 6](https://iapws.org/technical-guidance/release/Ice-2009.download)
+and [IF97 release, Table 36](https://iapws.org/technical-guidance/release/IF97-Rev.download)
+provide numerical checks. The physical models evaluate the original equations.
+Run `cargo run -p fs-material --example water_freeze_thaw -- --steam-heat-j 75000`
+to heat the thawed liquid, inspect vapor mass and expansion work, and condense
+it again. Each transfer requires a common liquid state at unchanged pressure.
+The 100 kPa check compares the two saturation endpoints to
+[NISTIR 5078, Table 2](https://www.nist.gov/document/nistir5078-tab2pdf).
+
 The IAPWS water bundle now also supplies instantaneous isobaric volumetric
 expansion from SR6-08 Eq. (2) and Tables 1–3. All six property outputs use the
 canonical material names, so the original liquid transport resolver consumes
@@ -234,6 +245,39 @@ For the prescribed conductance model, their 100 s temperature rises were
 deterministic replay and unsupported-context checks passed. This verifies the
 frozen reference calculation, not experimental glass behavior.
 
+The [BOROFLOAT 33 optical card](../data/matdb/seed-v1/schott-borofloat33-optics-2021/manifest.tsv)
+uses nine wavelengths from 296.7 to 852.1 nm. Choose
+`model_smooth_uncoated=1` and `heat_treatment_known=0` when resolving the
+spectral dielectric. The absorption estimate removes both face reflections
+and repeated internal reflections from the [SCHOTT transmission
+curves](https://media.schott.com/api/public/content/cda43a92330145c9b34db0373098ec32?v=87d55030%26download%3Dtrue) for 3.3 mm glass. The
+1.1 and 11 mm curves are separate checks. At 296.7 nm the model predicts
+24.6% through 11 mm against 17.4% on the graph. Use the measured thickness
+for ultraviolet work. The optical card leaves temperature and heat treatment
+unspecified and supplies no fracture or thermal data.
+
+The [Hongda open-cell seat foam](../data/matdb/seed-v1/hongda-pu65-deng2025-compression/manifest.tsv)
+has 38 pairs of loading and return readings from [Deng et al., Fig. 2](https://doi.org/10.3390/ma18153526).
+Select the 65 kg/m³ cube and the §2.2 conditioning history. Use
+`ResolvedCompressionReference` with `test-speed` at 0.002 m/s and explicit
+piecewise linear interpolation of `compressive-stress` over `compressive-strain`.
+For the 80 mm cube, loading from 2 to 58 mm takes 28 s and 3.733 J.
+The last supported strain is 0.725. The traces merge before the stated 0.75
+target. The return branch records that cycle after the two-second pause.
+It supplies no unloading law, thermal or acoustic properties, relaxation
+curve or transfer to the separate small-signal Prony fit.
+
+The [float-glass bending card](../data/matdb/seed-v1/glass-float-flexure-veer2008/manifest.tsv)
+holds 163 ordered failures from [Veer et al., ECF17](https://www.gruppofrattura.it/ocs/index.php/esis/ECF17/paper/download/6527/3146).
+At 1 mm/min, 1000 × 100 × 10 mm ground and polished beams were tested flat
+or standing. Use `thermal_treatment` 0, 1 or 2 for annealed, heat strengthened
+or fully tempered material and `beam_standing` 0 or 1. At 80 MPa the standing
+samples give 30 of 30, 21–24 of 29 and 3–4 of 32 failures respectively.
+The ranges reflect plot reading alone. The fully tempered flat series averages
+157.24 MPa in Fig. 6 against 154.4 MPa in Table 1. The card retains the
+plotted values. Duration, prior flaws and individual prestress remain unknown.
+These observations carry no design strength or crack-propagation parameters.
+
 The dry-air source now resolves through the real compiler and reopened store
 into the existing gas model and cylinder acoustic-loss calculation. Four
 temperature/pressure states match independent source-equation/property and
@@ -267,6 +311,18 @@ cross-source engineering approximation with pressure and product form unknown;
 this evidence does not establish a controlled same-temperature substitution,
 measured acoustic accuracy, or a finite heating trajectory. The eight-case
 `scripts/e2e/material_sources.sh --run` remote run passed on 2026-09-09 UTC.
+
+For optical observation the two grades have separate surface specimens.
+The [clear-anodized 2024-T3](../data/matdb/seed-v1/aluminum-2024-t3-anodized-elowitz2022/manifest.tsv)
+uses [Elowitz's blue curve in Fig. 8](https://arxiv.org/abs/2211.02120v1),
+380–2450 nm. The measurement angles are unspecified.
+The [oxidized AISI 316](../data/matdb/seed-v1/stainless-316-oxidized-nasa-tn-d3234/manifest.tsv)
+uses [NASA TN D-3234, Table III](https://ntrs.nasa.gov/citations/19660006502)
+at 2–15 µm with near-normal viewing. After one hour of oxidation at 1400 °F
+the 325 and 80 grit surfaces have integrated reflectance of 6.485 and
+5.015 µm over that band. `SpectralReflectance::from_material_state` uses the
+selected curve directly. Coupon temperatures remain unknown. These data
+provide no angular scattering law or common-condition optical comparison.
 
 The copper and EC-H19 aluminum resistivity curves also pass compilation,
 persistent storage/reopen, discovery and the source-resolved uniform conductor
@@ -310,6 +366,18 @@ passed remotely. These are numerical checks of typical engineering inputs and
 frozen coefficients. The supplier's inconsistent printed Prandtl row remains
 unresolved; this does not establish source-wide thermophysical consistency,
 experimental accuracy, hydraulic-grade qualification or aged-oil behavior.
+
+Three fitted relaxation references use `material_viscoelastic_reference`.
+The [S5 Permair laminate](../data/matdb/seed-v1/leather-permair-s5-milasiene2003/manifest.tsv)
+uses an explicit six-second tensile ramp before the hold. The
+[Smooth-Sil 950](../data/matdb/seed-v1/smooth-sil-950-malatsi2025/manifest.tsv)
+and [solid filled EPDM](../data/matdb/seed-v1/epdm-keltan2450-buchen2021/manifest.tsv)
+report the remaining fraction after an ideal step. The source fits used
+50% and 10% extension respectively. Only their normalized time response
+is checked against the fitted observations. Small incremental force and
+recovery calculations use the stated tangent or secant approximation.
+The silicone has a reported density of 1250 kg/m³. The solid EPDM's density
+is absent. Neither fit supplies friction or a temperature sweep.
 
 Ensinger TECAFINE PE300 natural now contributes four 2017 product-sheet
 comparison facts for named heat-stabilized natural PE-HD stock shapes: density,
@@ -385,6 +453,214 @@ and boundary after 100 s, HDPE warms by 0.1987695321955 K and PVC by
 `/tmp/greenosprey-p01-hdpe-pvc-heat.log`. This is numerical verification of a
 declared reference model, not measured temperature coverage or product qualification.
 
+### Heat flow through the same 5 mm slab
+
+The three grades share a steady conduction calculation. Two layers of the
+same material (2 mm and 3 mm) have a 0.01 m² face, insulated sides and
+ideal contact. The series resistance uses the conductivity resolved from
+each card. The independent check is the Fourier conductance `k A / L`.
+
+| Grade | Reference temperature | Conductivity (W/(m·K)) | Conductance (W/K) |
+| --- | ---: | ---: | ---: |
+| [Iplex rigid PVC-U](../examples/material-discovery/iplex-pvc-reference.json) | 25 °C | 0.138 | 0.276 |
+| [MCAM Proteus homopolymer PP Natural](../examples/material-discovery/proteus-pp-conductivity.json) | 23 °C | 0.220 | 0.440 |
+| [Röchling Polystone G natural HDPE](../examples/material-discovery/polystone-g-reference.json) | 25 °C | 0.400 | 0.800 |
+
+PVC-U and HDPE use the frozen reference assumptions above. The PP card
+gives conductivity only at 23 °C and lacks heat capacity. The comparison
+therefore holds geometry fixed and reports each grade at its own reference
+state. `g1_g3_polymer_reference_comparison_reaches_heat` checks all three
+conductances to 10⁻¹⁰ W/K and limits the 100 s transient to PVC-U and HDPE.
+
+### Compare PET machining stock and cast PMMA sheet
+
+The [two-slab assembly](../examples/assemblies/pet_pmma_slabs.fsim) uses the
+same 5 mm thickness and 0.01 m² face area for each grade. It holds each
+conductivity constant and imposes 296.65 K and 295.65 K on opposite faces.
+The model gives the following steady heat rates from `k A ΔT / L`.
+
+| Grade and discovery request | Density (kg/m³) | Specific heat (J/kg·K) | Tensile modulus at 1 mm/min (GPa) | Conductivity (W/m·K) | Heat rate (W) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [TECAPET white](../examples/material-discovery/tecapet-pet-thermal.json) | 1360 | 1200 | 3.1 | 0.31 | 0.62 |
+| [PLEXIGLAS GS 0F00](../examples/material-discovery/plexiglas-gs-0f00-thermal.json) | 1190 | 1470 | 3.3 | 0.19 | 0.38 |
+
+[Ensinger](https://www.ensingerplastics.com/en-sg/thermoplastic-materials/pet-polyester/pet-machining)
+identifies its machining PET as semicrystalline. The [stock-shape data](../data/matdb/seed-v1/ensinger-tecapet-white/properties.tsv)
+leave orientation, crystalline fraction, temperature and moisture unspecified.
+Keep those conditions unknown. The [cast sheet](../data/matdb/seed-v1/plexiglas-gs-clear-reference/properties.tsv)
+uses 23 °C and 50% relative humidity. These are producer comparison values.
+The imposed face temperatures describe an illustrative gradient. Neither card
+establishes a temperature curve, optical performance or properties for PET film.
+
+Run from the repository root with the `xtask` and `frankensim` binaries on
+your path. The assembly needs named cards. For either discovery request,
+compile the same manifest without `--material-state` to a fresh properties pack.
+
+```sh
+out=$(mktemp -d)
+xtask matdb-pack --manifest data/matdb/seed-v1/ensinger-tecapet-white/manifest.tsv \
+  --material-state ensinger-tecapet-white solid "TECAPET white PET stock shapes" 0 \
+  --out "$out/pet.fsmcdpk"
+xtask matdb-pack --manifest data/matdb/seed-v1/plexiglas-gs-clear-reference/manifest.tsv \
+  --material-state plexiglas-gs-clear-reference solid "PLEXIGLAS GS 0F00 cast PMMA sheet" 0 \
+  --out "$out/pmma.fsmcdpk"
+run=$(frankensim --json run examples/assemblies/pet_pmma_slabs.fsim "$out/slabs.db" \
+  --analysis stationary --materials "$out/pet.fsmcdpk" --materials "$out/pmma.fsmcdpk" |
+  jq -er 'select(.checker == "pass") | .run')
+frankensim --json explain "$run" "$out/slabs.db" | jq -e '
+  .probe_series.probes | map({key: .name, value: .final}) | from_entries |
+  select((.pet_heat_rate - 0.62 | fabs) < 1e-12 and
+         (.pmma_heat_rate - 0.38 | fabs) < 1e-12)'
+```
+
+### Compare nylon moisture states and acetal stock
+
+At 23 °C the unreinforced injection moulding grades have two discrete
+ISO 527 tensile moduli. Each ISO 899-1 creep modulus applies only to the
+conditioned sample at 1,000 h with a strain ceiling of 0.5%.
+
+| Producer sheet | Polymer | Dry (GPa) | Conditioned (GPa) | Conditioned creep (GPa) |
+| --- | --- | ---: | ---: | ---: |
+| [Ultramid B3S](https://download.basf.com/p1/8a8081c57fd4b609017fd636717a3e69/en/ULTRAMID%253Csup%253E%25C2%25AE%253Csup%253E_B3S#page=2) | PA6 | 3.5 | 1.2 | 1.1 |
+| [Ultramid A3K](https://download.basf.com/p1/8a8082587fd4b608017fd64108ab6d3b/en/ULTRAMID%25C2%25AE_A3K#page=2) | PA66 | 3.0 | 1.1 | 0.7 |
+
+`source-moisture-condition` is a code. Use 1 for producer dry and 2 for
+conditioned. The sheets give no time since moulding or measured water
+fraction for these tests. The codes do not support interpolation, and a
+single creep reading cannot predict relaxation or service life.
+
+Keep the separate absorption measurements on their own mass basis.
+[ISO 62 §7.1](https://law.resource.org/pub/us/cfr/ibr/inc/iso/iso.0062.2008.pdf#page=12)
+normally expresses water uptake relative to the initial dry mass.
+BASF describes its method as similar to ISO 62. At 23 °C and 50% relative
+humidity the sheets give equilibrium uptake ranges of 2.6–3.4% for B3S
+and 2.5–3.1% for A3K. [Ensinger's POM-C sheet](https://www.ensinger-online.com/modules/public/sheet/createsheet.php?FILENAME=TECAFORM_AH_natural_0.PDF&FL=0&SID=1344&ZOOM=1.2)
+reports water uptake at 23 °C of 0.05% after 24 h and 0.10% after 96 h
+on discs about 50 mm across and 13 mm thick. None of these values sets
+the water content of a tensile or thermal specimen.
+
+```sh
+xtask matdb-catalog --pack basf-ultramid-b3s --property tensile-modulus \
+  --at source-grade-ultramid-b3s=1 --at temperature=296.15 \
+  --at source-pressure-known=0 --at source-moisture-condition=1
+xtask matdb-catalog --pack basf-ultramid-a3k --property tensile-creep-modulus \
+  --at source-grade-ultramid-a3k=1 --at temperature=296.15 \
+  --at source-pressure-known=0 --at source-moisture-condition=2 \
+  --at source-test-duration=3600000 --at source-strain-cap=0.005
+```
+
+The [three-slab assembly](../examples/assemblies/nylon_acetal_slabs.fsim)
+uses code 0 for both nylons because the producer gives one density, heat
+capacity and conductivity without specifying moisture. The
+[TECAFORM AH natural](../data/matdb/seed-v1/ensinger-tecaform-ah-natural/properties.tsv)
+specimens are unfilled, machined POM-C stock. Their temperature and moisture
+are unspecified, including for the 2.8 GPa tensile modulus at 1 mm/min.
+The comparison holds each conductivity fixed for the same 1 K gradient and
+geometry as the PET example. Check the three heat rates against `k A ΔT / L`.
+
+```sh
+out=$(mktemp -d)
+for grade in basf-ultramid-b3s basf-ultramid-a3k ensinger-tecaform-ah-natural
+do
+  xtask matdb-pack --manifest "data/matdb/seed-v1/$grade/manifest.tsv" \
+    --material-state "$grade" solid "$grade" 0 --out "$out/$grade.fsmcdpk"
+done
+run=$(frankensim --json run examples/assemblies/nylon_acetal_slabs.fsim "$out/slabs.db" \
+  --analysis stationary --materials "$out/basf-ultramid-b3s.fsmcdpk" \
+  --materials "$out/basf-ultramid-a3k.fsmcdpk" --materials "$out/ensinger-tecaform-ah-natural.fsmcdpk" |
+  jq -er 'select(.checker == "pass") | .run')
+frankensim --json explain "$run" "$out/slabs.db" | jq -e '
+  .probe_series.probes | map({key: .name, value: .final}) | from_entries |
+  select(.["stationary.residual_norm"] == 0 and
+         (.pa6_heat_rate - 0.66 | fabs) < 1e-12 and
+         (.pa66_heat_rate - 0.66 | fabs) < 1e-12 and
+         (.pom_heat_rate - 0.78 | fabs) < 1e-12)'
+```
+
+### Compare printed coupons in three-point bending
+
+The [PLA request](../examples/material-discovery/prusament-pla-mk3-flexure.json)
+and [PETG request](../examples/material-discovery/prusament-petg-mk3-flexure.json)
+select printed coupons from an Original Prusa i3 MK3. Both use 0.20 mm
+layers, two perimeters, no top or bottom skins and 100% rectilinear infill.
+The nozzle and bed temperatures differ by resin. Orientation 0 is horizontal
+and 1 is the producer's vertical xz build.
+
+For an illustrative simply supported beam, take a 64 mm span, 10 mm width,
+4 mm thickness and a 1 N central load. The [small-deflection formula](https://ocw.mit.edu/courses/2-001-mechanics-materials-i-fall-2006/e5a0d036c217b7c10b335ab17b56dcad_lec21.pdf#page=3)
+`δ = P L³ / (48 E I)` uses `I = b h³ / 12`. Use the selected ISO 178
+flexural modulus for this bending direction. The deflections are calculated
+from the nominal moduli, independent of the reported strength.
+
+| Printed coupon | Horizontal modulus (GPa) | Vertical xz modulus (GPa) | Horizontal δ (mm) | Vertical xz δ (mm) |
+| --- | ---: | ---: | ---: | ---: |
+| [Prusament PLA](https://www.prusa3d.com/file/370474/prusament-pla-technical-data-sheet.pdf#page=2) | 3.1 | 3.2 | 0.03303 | 0.03200 |
+| [Prusament PETG](https://www.prusa3d.com/file/3464616/prusament-petg-technical-data-sheet.pdf#page=2) | 1.7 | 1.6 | 0.06024 | 0.06400 |
+
+The following uses the CLI's SI values and converts Pa to N/mm².
+Changing the orientation to 0.5 or the layer height to 0.30 mm leaves
+no complete candidate. The published spreads do not establish a ranking
+between orientations. Conditioning and void fraction are unknown. This
+static calculation excludes self-weight, creep and shear deformation.
+The bending data do not determine an elastic tensor, printed density or heat flow.
+
+```sh
+out=$(mktemp -d)
+for resin in pla petg
+do
+  grade="prusament-$resin-mk3-printed-2022"
+  xtask matdb-pack --manifest "data/matdb/seed-v1/$grade/manifest.tsv" \
+    --out "$out/$grade.fsmatpk"
+  for direction in 0 1
+  do
+    request=$(mktemp "$out/request.XXXXXXXX")
+    jq --arg d "$direction" '(.domain.axes[] | select(.name == "print-orientation").value) = $d' \
+      "examples/material-discovery/prusament-$resin-mk3-flexure.json" >> "$request"
+    frankensim --json discover "$request" "$out/$grade.fsmatpk" |
+      jq -e --arg d "$direction" '
+        .candidates[] | select(.status == "complete") |
+        (.properties[] | select(.name == "flexural-modulus").lower_si / 1e6) as $E |
+        {pack, direction: $d, deflection_mm: (1 * 64*64*64 / (4 * $E * 10 * 4*4*4))}'
+  done
+done
+```
+
+### Heat flow across printed plates
+
+[Baraboi, Șova and Năstase, Table 4](https://doi.org/10.3390/ma19132793)
+reports different specimens from the MK3 bending coupons. These 200 mm square
+plates were printed flat on a Bambu Lab A1 with 0.12 mm layers, 10 perimeters
+and 100% rectilinear infill at ±45°. The heat flowed normal to the layers.
+The two packs keep the effective conductivity separate from a local material
+law. Neither the void fraction nor the mean test temperature was reported.
+
+| Grade | Density (kg/m³) | Mean thickness (mm) | Drop (K) | Measured flux (W/m²) | Effective conductivity (W/(m·K)) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Bambu PLA Basic](../data/matdb/seed-v1/bambu-pla-basic-a1-plate/manifest.tsv) | 1240 | 10.19 | 10.21 | 260.4 | 0.267 ± 0.011 |
+| [Formfutura PETG ReFill](../data/matdb/seed-v1/formfutura-petg-a1-plate/manifest.tsv) | 1270 | 10.14 | 9.77 | 279.8 | 0.290 ± 0.012 |
+
+The reported half-widths use a coverage factor of 2 (approximately 95%).
+Multiplying flux by thickness in metres and dividing by the temperature
+drop gives 0.25989 and 0.29040 W/(m·K). Both fall inside the published
+intervals. The packs retain the authors' central values.
+
+```sh
+xtask matdb-catalog --pack bambu-pla-basic-a1-plate --property effective-thermal-conductivity \
+  --at source-grade-bambu-pla-basic=1 --at source-print-profile-a1-xy-cross-ply=1 \
+  --at layer-height=0.00012 --at infill-fraction=1 --at flow-ratio=0.98 \
+  --at nozzle-temperature=493.15 --at bed-temperature=338.15 --at plate-thickness=0.01019 \
+  --at source-void-fraction-known=0 --at source-test-temperature-known=0 \
+  --at source-moisture-condition-known=0 --at source-pressure-known=0 \
+  --at source-ghp-through-thickness=1 --at source-ghp-temperature-difference=10.21
+```
+
+Run `scripts/e2e/material_sources.sh --polymers --run` for the three
+focused tests. They reopen nine stored packs, check units and supported
+states (G0/G3), compare five slab heat rates and four beam deflections
+with the analytical solutions (G1), and check the two measured plate
+intervals (G2). The beam test also checks that cancellation preserves
+the last accepted displacement.
+
 ## Size and populated records
 
 Sizes are logical file-content bytes, not filesystem allocation, Git object size, remote build cache size, or compressed size. MB means 1,000,000 bytes; MiB means 1,048,576 bytes.
@@ -431,8 +707,10 @@ A **metric** below means a distinct populated property name in a bundle. It does
 | [dowtherm-sr1-eg50-40-60c](../data/matdb/seed-v1/dowtherm-sr1-eg50-40-60c/manifest.tsv) | 4 | 0 | 4 | 20 | 4.75 | `density` [kg/m3]; `specific_heat_capacity` [J/kg/K]; `thermal_conductivity` [W/m/K]; `dynamic_viscosity` [Pa*s]; inhibited SR-1, 50 volume percent ethylene glycol, 40–60 °C, pressure and volume-reference temperature unknown |
 | [dowfrost-pg50-40-60c](../data/matdb/seed-v1/dowfrost-pg50-40-60c/manifest.tsv) | 4 | 0 | 4 | 20 | 4.74 | `density` [kg/m3]; `specific_heat_capacity` [J/kg/K]; `thermal_conductivity` [W/m/K]; `dynamic_viscosity` [Pa*s]; inhibited DOWFROST, 50 volume percent propylene glycol, 40–60 °C, pressure and volume-reference temperature unknown |
 | [water-vapor-sutherland-ambient](../data/matdb/seed-v1/water-vapor-sutherland-ambient/manifest.tsv) | 5 | 5 | 0 | 0 | 4.31 | `molar_mass` [kg/mol]; `heat_capacity_ratio` [1]; `sutherland_reference_viscosity` [Pa*s]; `sutherland_reference_temperature` [K absolute]; `sutherland_temperature` [K interval]; dilute-vapor model parameters, constant Cp and extrapolated steam transport, not pure-phase validity |
-| [copper-annealed-iacs-nbs-hb100](../data/matdb/seed-v1/copper-annealed-iacs-nbs-hb100/manifest.tsv) | 1 | 0 | 1 | 3 | 2.28 | `electrical_resistivity` [Ohm*m]; standard annealed 100% IACS copper, source-derived linear volume-resistivity reference at 10–30 °C |
-| [aluminum-ec-h19-nbs-hb109](../data/matdb/seed-v1/aluminum-ec-h19-nbs-hb109/manifest.tsv) | 1 | 0 | 1 | 5 | 2.28 | `electrical_resistivity` [Ohm*m]; EC-H19 wire, five source table entries with linear interpolation at 0–30 °C |
+| [copper-annealed-iacs-nbs-hb100](../data/matdb/seed-v1/copper-annealed-iacs-nbs-hb100/manifest.tsv) | 1 | 0 | 1 | 10 | 2.69 | `electrical_resistivity` [Ohm*m]; standard annealed 100% IACS copper, source-derived linear volume-resistivity reference at 10–100 °C, the handbook's measured interval |
+| [aluminum-ec-h19-nbs-hb109](../data/matdb/seed-v1/aluminum-ec-h19-nbs-hb109/manifest.tsv) | 1 | 0 | 1 | 12 | 3.07 | `electrical_resistivity` [Ohm*m]; EC-H19 wire, five printed Table 1 entries at 0–30 °C and the handbook's own volume-resistivity equation at 40–100 °C, its stated range |
+| [copper-rrr100-conductor-nbsir84-3007](../data/matdb/seed-v1/copper-rrr100-conductor-nbsir84-3007/manifest.tsv) | 3 | 0 | 3 | 26 | 6.14 | `density` [kg/m3]; `electrical_resistivity` [Ohm*m]; `specific_heat_capacity` [J/kg/K]; trial card, −40–300 °C, resistivity equation at RRR 100 |
+| [aluminum-kahlbaum-conductor-nbs-c346](../data/matdb/seed-v1/aluminum-kahlbaum-conductor-nbs-c346/manifest.tsv) | 3 | 0 | 3 | 35 | 4.97 | `density` [kg/m3]; `electrical_resistivity` [Ohm*m]; `specific_heat_capacity` [J/kg/K]; trial card, resistivity −50–400 °C, density from 20 °C, purity not given |
 | [stainless-316-20c-engineering-reference](../data/matdb/seed-v1/stainless-316-20c-engineering-reference/manifest.tsv) | 6 | 6 | 0 | 0 | 6.13 | `density` [kg/m3]; `young_modulus` [Pa]; `poisson_ratio` [1]; `specific_heat_capacity` [J/kg/K]; `thermal_conductivity` [W/m/K]; `linear_thermal_expansion_coefficient` [K-1]; explicit cross-source engineering approximation at exactly 20 °C, pressure unknown |
 | [air-dry-ussa1976](../data/matdb/seed-v1/air-dry-ussa1976/manifest.tsv) | 5 | 5 | 0 | 0 | 4.80 | `molar_mass` [kg/mol]; `heat_capacity_ratio` [1]; `sutherland_reference_viscosity` [Pa*s]; `sutherland_reference_temperature` [K absolute]; `sutherland_temperature` [K interval]; bounded dry-air model parameters, with explicit conductivity-model choice |
 | [silicon-cubic-25c-nasa-rp1057](../data/matdb/seed-v1/silicon-cubic-25c-nasa-rp1057/manifest.tsv) | 2 | 37 | 0 | 0 | 14.76 | `density` [kg/m3]; `stiffness` [MPa], 36 explicit engineering-Voigt components at 25 °C derived from three cubic constants; cross-source engineering reference, not a qualified wafer |

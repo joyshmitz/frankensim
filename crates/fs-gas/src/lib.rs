@@ -13,11 +13,24 @@
 /// Crate version retained by callers in their simulation records.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod burner;
+
 pub mod chemistry;
+
+/// Conservative 0-D gas control volumes, certified choked-orifice events, and interval p-V lane.
+pub mod control_volume;
 
 /// Closed source-backed gas storage with pressure-work and heat ports.
 #[cfg(feature = "component")]
 pub mod component;
+
+/// Well-mixed liquid pool and Stefan-film phase-exchange Components v1.
+#[cfg(feature = "component")]
+pub mod phase_exchange;
+
+/// Multicomponent reacting control volume and permselective membrane separator Components v1.
+#[cfg(feature = "process-component")]
+pub mod process_components;
 
 /// Reacting adiabatic throttles, compressors and expanders over original sources.
 pub mod equilibrium_flow;

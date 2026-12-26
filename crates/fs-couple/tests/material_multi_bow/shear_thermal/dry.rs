@@ -186,10 +186,7 @@ fn solve_controls() -> LayerThermalSolve {
     }
 }
 fn guesses(heat: &DepositionSimulation<'_>) -> Vec<f64> {
-    heat.cells()
-        .values()
-        .map(|c| c.mass_kg * c.specific_h_j_kg)
-        .collect()
+    guesses_from_cells(heat.cells())
 }
 fn motion_limits() -> BowStationMotionLimits {
     BowStationMotionLimits {
@@ -270,10 +267,8 @@ fn stationary_contact_conducts_without_slip_and_release_switches_off_both_fluxes
     });
 }
 fn guesses_from_cells(cells: &BTreeMap<CellId, DepositedCell>) -> Vec<f64> {
-    cells
-        .values()
-        .map(|c| c.mass_kg * c.specific_h_j_kg)
-        .collect()
+    // Mirror the renderer's initial guess for the per-step energy increments.
+    vec![0.0; cells.len()]
 }
 
 #[test]
@@ -727,13 +722,13 @@ fn accelerating_fiber_heat_uses_actual_material_midpoint_and_refusal_keeps_suppo
         let make = || {
             base(cx, gate, 7800.0)
                 .with_tensioned_fiber_ribbon(
-                    crate::fiber_ribbon::fibers(1, 1, 1300.0, 3e9, 50.0, 40.0, 48000, gate),
+                    super::super::fiber_ribbon::fibers(1, 1, 1300.0, 3e9, 50.0, 40.0, 48000, gate),
                     0.4,
                     ribbon_limits(),
                     gate,
                 )
                 .unwrap()
-                .with_fiber_support_motion(0.0, crate::fiber_ribbon::support_limits(), gate)
+                .with_fiber_support_motion(0.0, super::super::fiber_ribbon::support_limits(), gate)
                 .unwrap()
                 .with_bow_interface(0, dry_source(340.0))
                 .unwrap()

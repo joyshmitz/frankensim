@@ -127,3 +127,66 @@ export const KEY_LINES: readonly string[] = [
   "Drag the view = hip cradle   Gamepad left stick = warp/pull",
   "J  guided journey (watch → assist → authentic → why it porpoises)",
 ];
+
+/** Honest origin summary for every subsystem on the page (matches apps/wright-flyer/README.md). */
+export const ORIGIN_ROWS: readonly {
+  readonly part: string;
+  readonly origin: "core solve" | "in-app model" | "scripted" | "display only";
+  readonly detail: string;
+  /** How the name of the row's control on the page begins, where it has one. */
+  readonly control?: string;
+}[] = [
+  {
+    part: "6-DOF flight body, lifting surfaces, ground effect & twin rotors",
+    origin: "core solve",
+    detail:
+      "fs-mbd RigidBody, fs-wing LiftingSurfaceComponent (WorldGroundPlane vortex images, 3-D Kutta–Joukowski adverse yaw), 2x fs-airscrew RotorComponent (dynamic inflow) on one shaft speed, fs-material moist air, composed on fs-system",
+    control: "Lab",
+  },
+  {
+    part: "Wind: mean headwind and seeded gusts",
+    origin: "core solve",
+    detail:
+      "A declared mean headwind; with a seed, an fs-atmo Ornstein–Uhlenbeck gust sequence whose strength and time scales are an estimate",
+    control: "Conditions",
+  },
+  {
+    part: "Launch monorail truck, ash-skid sand contact & parasite drag",
+    origin: "in-app model",
+    detail:
+      "FlyerRailSkidContactComponent & AirframeParasiteDrag in crates/fs-flyer-wasm (unilateral contact, regularized Coulomb friction, catapult weight potential, OpenLoopDesign drag ledger) routed into fs-system",
+  },
+  {
+    part: "Optional pitch damper assist",
+    origin: "scripted",
+    detail: "Fixed-gain PD canard damper on the signal port, switched by the Assist button",
+    control: "Assist",
+  },
+  {
+    part: "Player controls",
+    origin: "in-app model",
+    detail:
+      "Keys, pads or a gamepad: full travel moves the canard ±11.5° about its trim (the engine stops it at ±30°) and warps the wing ±8.5°",
+    control: "Canard",
+  },
+  {
+    part: "Flag, sand, grass, smoke, far birds and sea",
+    origin: "display only",
+    detail:
+      "Drawn from the engine's wind at the aircraft, gusts included; how far the flag stands out and the smoke bends is an illustration, not a solve",
+  },
+  {
+    part: "The Wrights, the camp, the near birds and the clouds",
+    origin: "scripted",
+    detail: "Animated for the scene; they touch nothing in the engine",
+  },
+  {
+    part: "Flight audio",
+    origin: "display only",
+    detail: "Synthesised tones and noise driven by propeller speed, airspeed, angle of attack and gusts (not acoustics)",
+    control: "Sound",
+  },
+];
+
+export const NOT_MODELLED_NOTE =
+  "Not modelled: air-density lapse with altitude, two-way wing-to-disk downwash feedback, added mass, structural impact or wingtip/canard strike. Known fault: a zero-airspeed start (a launch in calm air) stops partway because the engine's step no longer converges.";

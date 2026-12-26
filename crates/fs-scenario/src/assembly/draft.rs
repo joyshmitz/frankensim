@@ -4,7 +4,7 @@
 //! wire bytes or `scenario.ir`. Covers:
 //! - Parts (`RigidBody`, `FlexibleBody`, `SpringBeam`, plus all v1 part kinds)
 //!   with explicit per-part physics sets and fidelity policies (rungs + error budget);
-//! - Kinematic joints (`Fixed`, `Revolute`, `Prismatic`, `Helical`) and gear-mesh
+//! - Kinematic joints (`Fixed`, `Revolute`, `Prismatic`, `Helical`, `Free`) and gear-mesh
 //!   relations;
 //! - Card-bound interfaces (power ports, mechanical/thermal/electrical contacts,
 //!   glue) with surface-feature pairs, explicit state, and third-body lubricants;
@@ -35,11 +35,18 @@ use crate::entity::{Entity, EntityCatalog, EntityId, EntityKind};
 use crate::{Environment, FrameId, Scenario};
 
 const LENGTH: Dims = Dims([1, 0, 0, 0, 0, 0]);
+const MASS: Dims = Dims([0, 1, 0, 0, 0, 0]);
+const INERTIA: Dims = Dims([2, 1, 0, 0, 0, 0]);
 const TIME: Dims = Dims([0, 0, 1, 0, 0, 0]);
 const FREQUENCY: Dims = Dims([0, 0, -1, 0, 0, 0]);
+const VELOCITY: Dims = Dims([1, 0, -1, 0, 0, 0]);
 const ACCEL: Dims = Dims([1, 0, -2, 0, 0, 0]);
 const TEMPERATURE: Dims = Dims([0, 0, 0, 1, 0, 0]);
 const PRESSURE: Dims = Dims([-1, 1, -2, 0, 0, 0]);
+const FORCE: Dims = Dims([1, 1, -2, 0, 0, 0]);
+const TORQUE: Dims = Dims([2, 1, -2, 0, 0, 0]);
+const POWER: Dims = Dims([2, 1, -3, 0, 0, 0]);
+const SURFACE_TENSION: Dims = Dims([0, 1, -2, 0, 0, 0]);
 const MAGNETIC_FIELD_TESLA: Dims = Dims([0, 1, -2, 0, -1, 0]);
 
 /// Extended physical part kinds covering mechanical, acoustic, thermal, fluid,
@@ -104,6 +111,10 @@ pub enum PhysicsDomain {
     Tribology,
     /// Species transport / thermochemistry.
     Chemistry,
+    /// Point or continuum nuclear kinetics and energy release.
+    Nuclear,
+    /// Aerodynamic lifting surfaces, rotors, and wake induction.
+    Aerodynamics,
 }
 
 impl PhysicsDomain {
@@ -118,6 +129,8 @@ impl PhysicsDomain {
             Self::Electromagnetics => "electromagnetics",
             Self::Tribology => "tribology",
             Self::Chemistry => "chemistry",
+            Self::Nuclear => "nuclear",
+            Self::Aerodynamics => "aerodynamics",
         }
     }
 }
@@ -308,9 +321,321 @@ pub enum PrimitiveShape {
         /// Axial length [m].
         length: QtyAny,
     },
+    /// Trapezoidal lifting-surface planform bound to an airfoil section card.
+    Planform {
+        /// Full wingspan `b` [m] (strictly positive).
+        span: QtyAny,
+        /// Root chord `c_r` [m] (strictly positive).
+        root_chord: QtyAny,
+        /// Tip chord `c_t` [m] (strictly positive).
+        tip_chord: QtyAny,
+        /// Quarter-chord sweep angle [rad] (`Dims::NONE`, finite in `(-pi/2, pi/2)`).
+        sweep: QtyAny,
+        /// Dihedral angle [rad] (`Dims::NONE`, finite in `(-pi/2, pi/2)`).
+        dihedral: QtyAny,
+        /// Linear geometric twist (tip minus root) [rad] (`Dims::NONE`, finite in `[-pi/2, pi/2]`).
+        twist: QtyAny,
+        /// Section maximum camber ratio `m/c` (`Dims::NONE`, finite in `[0, 0.25]`).
+        camber: QtyAny,
+        /// Airfoil section card reference (`:section "<card>"`).
+        section: MaterialRef,
+    },
+    /// Multi-blade axial rotor/propeller bound to an airfoil section card.
+    Rotor {
+        /// Tip radius `R` [m] (strictly positive).
+        radius: QtyAny,
+        /// Hub cutout radius `R_hub` [m] (`>= 0`, strictly less than `radius`).
+        hub_radius: QtyAny,
+        /// Blade count `B` (`>= 1`).
+        blades: u32,
+        /// Radial chord distribution `(r/R, c [m])` (non-empty, strictly ascending `r/R` in `[hub_radius/radius, 1]`).
+        chord: Vec<(QtyAny, QtyAny)>,
+        /// Radial pitch/twist distribution `(r/R, theta [rad])` (non-empty, strictly ascending `r/R` in `[hub_radius/radius, 1]`).
+        twist: Vec<(QtyAny, QtyAny)>,
+        /// Airfoil section card reference (`:section "<card>"`).
+        section: MaterialRef,
+    },
+}
+
+/// 3-point Gauss–Legendre nodes and weights on `[0, 1]` (exact for polynomials up to degree 5).
+const GL3_UNIT: [(f64, f64); 3] = [
+    (0.112_701_665_379_258_31, 5.0 / 18.0),
+    (0.5, 8.0 / 18.0),
+    (0.887_298_334_620_741_7, 5.0 / 18.0),
+];
+
+/// Build piecewise-linear chord segments `(r_lo, c_lo, r_hi, c_hi)` spanning `[r_hub_frac, 1.0]`,
+/// clamping flat to the nearest declared knot outside `[chord.first, chord.last]`.
+fn rotor_chord_segments(r_hub_frac: f64, chord: &[(QtyAny, QtyAny)]) -> Vec<(f64, f64, f64, f64)> {
+    if chord.is_empty() || !(0.0..1.0).contains(&r_hub_frac) {
+        return Vec::new();
+    }
+    let mut segs = Vec::with_capacity(chord.len() + 1);
+    let (r0, c0) = (chord[0].0.value, chord[0].1.value);
+    if r0 > r_hub_frac {
+        segs.push((r_hub_frac, c0, r0.min(1.0), c0));
+    }
+    for pair in chord.windows(2) {
+        let (ra, ca) = (pair[0].0.value, pair[0].1.value);
+        let (rb, cb) = (pair[1].0.value, pair[1].1.value);
+        if rb <= r_hub_frac || ra >= 1.0 || rb <= ra {
+            continue;
+        }
+        let lo = ra.max(r_hub_frac);
+        let hi = rb.min(1.0);
+        let interp = |r: f64| ca + (cb - ca) * ((r - ra) / (rb - ra));
+        segs.push((lo, interp(lo), hi, interp(hi)));
+    }
+    let (rn, cn) = (chord[chord.len() - 1].0.value, chord[chord.len() - 1].1.value);
+    if rn < 1.0 {
+        segs.push((rn.max(r_hub_frac), cn, 1.0, cn));
+    }
+    segs
 }
 
 impl PrimitiveShape {
+    /// Projected trapezoidal planform area `S = 0.5 * b * (c_r + c_t)` [m²] for [`Self::Planform`].
+    #[must_use]
+    pub fn planform_area_m2(&self) -> Option<f64> {
+        let Self::Planform {
+            span,
+            root_chord,
+            tip_chord,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let area = 0.5 * span.value * (root_chord.value + tip_chord.value);
+        (area.is_finite() && area > 0.0).then_some(area)
+    }
+
+    /// Mean aerodynamic chord `(2/3) * (c_r^2 + c_r*c_t + c_t^2) / (c_r + c_t)` [m] for [`Self::Planform`].
+    #[must_use]
+    pub fn planform_mean_aerodynamic_chord_m(&self) -> Option<f64> {
+        let Self::Planform {
+            root_chord,
+            tip_chord,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let cr = root_chord.value;
+        let ct = tip_chord.value;
+        let denom = cr + ct;
+        if !(cr.is_finite() && ct.is_finite() && denom > 0.0) {
+            return None;
+        }
+        let mac = (2.0 / 3.0) * (cr * cr + cr * ct + ct * ct) / denom;
+        (mac.is_finite() && mac > 0.0).then_some(mac)
+    }
+
+    /// Aspect ratio `b^2 / S` for [`Self::Planform`].
+    #[must_use]
+    pub fn planform_aspect_ratio(&self) -> Option<f64> {
+        let Self::Planform { span, .. } = self else {
+            return None;
+        };
+        let area = self.planform_area_m2()?;
+        let ar = (span.value * span.value) / area;
+        (ar.is_finite() && ar > 0.0).then_some(ar)
+    }
+
+    /// Exact projected mass [kg], center of mass `[x, 0, z]` [m] relative to the root quarter-chord
+    /// (`+x` forward, `+y` starboard, `+z` upward along positive dihedral), and diagonal inertia
+    /// `[I_xx, I_yy, I_zz]` [kg·m²] about the center of mass for [`Self::Planform`], given solid
+    /// density `rho_kg_m3` [kg/m³], section thickness ratio `t/c`, and cross-section area fill
+    /// factor `section_area_factor` (`1.0` for a rectangular section of thickness `(t/c)*c`).
+    #[must_use]
+    pub fn planform_mass_and_inertia_kg(
+        &self,
+        rho_kg_m3: f64,
+        thickness_ratio: f64,
+        section_area_factor: f64,
+    ) -> Option<(f64, [f64; 3], [f64; 3])> {
+        let Self::Planform {
+            span,
+            root_chord,
+            tip_chord,
+            sweep,
+            dihedral,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if !(rho_kg_m3.is_finite()
+            && rho_kg_m3 > 0.0
+            && thickness_ratio.is_finite()
+            && thickness_ratio > 0.0
+            && section_area_factor.is_finite()
+            && section_area_factor > 0.0
+            && span.value.is_finite()
+            && span.value > 0.0
+            && root_chord.value.is_finite()
+            && root_chord.value > 0.0
+            && tip_chord.value.is_finite()
+            && tip_chord.value > 0.0
+            && sweep.value.is_finite()
+            && sweep.value.abs() < core::f64::consts::FRAC_PI_2
+            && dihedral.value.is_finite()
+            && dihedral.value.abs() < core::f64::consts::FRAC_PI_2)
+        {
+            return None;
+        }
+        let s = 0.5 * span.value;
+        let cr = root_chord.value;
+        let ct = tip_chord.value;
+        let tan_sw = sweep.value.tan();
+        let tan_di = dihedral.value.tan();
+        let scale = 2.0 * rho_kg_m3 * section_area_factor * thickness_ratio * s;
+        let (mut mass, mut mx, mut mz) = (0.0, 0.0, 0.0);
+        for (eta, w) in GL3_UNIT {
+            let c = cr + (ct - cr) * eta;
+            let dm = scale * c * c * w;
+            let x = -s * eta * tan_sw - 0.25 * c;
+            let z = s * eta * tan_di;
+            mass += dm;
+            mx += dm * x;
+            mz += dm * z;
+        }
+        if !(mass.is_finite() && mass > 0.0) {
+            return None;
+        }
+        let x_bar = mx / mass;
+        let z_bar = mz / mass;
+        let (mut ixx, mut iyy, mut izz) = (0.0, 0.0, 0.0);
+        for (eta, w) in GL3_UNIT {
+            let c = cr + (ct - cr) * eta;
+            let t = thickness_ratio * c;
+            let dm = scale * c * c * w;
+            let rx = (-s * eta * tan_sw - 0.25 * c) - x_bar;
+            let ry = s * eta;
+            let rz = (s * eta * tan_di) - z_bar;
+            ixx += dm * (t * t / 12.0 + ry * ry + rz * rz);
+            iyy += dm * ((c * c + t * t) / 12.0 + rx * rx + rz * rz);
+            izz += dm * (c * c / 12.0 + rx * rx + ry * ry);
+        }
+        let ok = [x_bar, z_bar, ixx, iyy, izz].iter().all(|v| v.is_finite());
+        ok.then_some((mass, [x_bar, 0.0, z_bar], [ixx, iyy, izz]))
+    }
+
+    /// Swept rotor disk area `pi * R^2` [m²] for [`Self::Rotor`].
+    #[must_use]
+    pub fn rotor_disk_area_m2(&self) -> Option<f64> {
+        let Self::Rotor { radius, .. } = self else {
+            return None;
+        };
+        let area = core::f64::consts::PI * radius.value * radius.value;
+        (area.is_finite() && area > 0.0).then_some(area)
+    }
+
+    /// Total blade planform area `B * R * integral_{r_hub/R}^{1} c(r) dr` [m²] for [`Self::Rotor`].
+    #[must_use]
+    pub fn rotor_blade_area_m2(&self) -> Option<f64> {
+        let Self::Rotor {
+            radius,
+            hub_radius,
+            blades,
+            chord,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if *blades == 0
+            || !(radius.value.is_finite() && radius.value > 0.0)
+            || !(hub_radius.value.is_finite()
+                && hub_radius.value >= 0.0
+                && hub_radius.value < radius.value)
+        {
+            return None;
+        }
+        let r_hub_frac = hub_radius.value / radius.value;
+        let segs = rotor_chord_segments(r_hub_frac, chord);
+        if segs.is_empty() {
+            return None;
+        }
+        let one_blade: f64 = segs
+            .iter()
+            .map(|&(lo, c_lo, hi, c_hi)| 0.5 * (c_lo + c_hi) * (hi - lo) * radius.value)
+            .sum();
+        let total = f64::from(*blades) * one_blade;
+        (total.is_finite() && total > 0.0).then_some(total)
+    }
+
+    /// Exact total blade mass [kg] and diagonal inertia `[I_xx, I_yy, I_zz]` [kg·m²] about the
+    /// rotor hub origin (`z` = spin axis; for `blades <= 2`, blades lie along `±x`) for
+    /// [`Self::Rotor`], given solid density `rho_kg_m3` [kg/m³], section thickness ratio `t/c`,
+    /// and cross-section area fill factor `section_area_factor`.
+    #[must_use]
+    pub fn rotor_mass_and_inertia_kg(
+        &self,
+        rho_kg_m3: f64,
+        thickness_ratio: f64,
+        section_area_factor: f64,
+    ) -> Option<(f64, [f64; 3])> {
+        let Self::Rotor {
+            radius,
+            hub_radius,
+            blades,
+            chord,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if *blades == 0
+            || !(rho_kg_m3.is_finite()
+                && rho_kg_m3 > 0.0
+                && thickness_ratio.is_finite()
+                && thickness_ratio > 0.0
+                && section_area_factor.is_finite()
+                && section_area_factor > 0.0
+                && radius.value.is_finite()
+                && radius.value > 0.0
+                && hub_radius.value.is_finite()
+                && hub_radius.value >= 0.0
+                && hub_radius.value < radius.value)
+        {
+            return None;
+        }
+        let segs = rotor_chord_segments(hub_radius.value / radius.value, chord);
+        if segs.is_empty() {
+            return None;
+        }
+        let coeff = rho_kg_m3 * section_area_factor * thickness_ratio;
+        let (mut m_blade, mut i_r, mut i_c, mut i_t) = (0.0, 0.0, 0.0, 0.0);
+        for (lo, c_lo, hi, c_hi) in segs {
+            let dr_m = (hi - lo) * radius.value;
+            for (u, w) in GL3_UNIT {
+                let r_m = (lo + (hi - lo) * u) * radius.value;
+                let c = c_lo + (c_hi - c_lo) * u;
+                if !(c.is_finite() && c > 0.0) {
+                    return None;
+                }
+                let t = thickness_ratio * c;
+                let dm = coeff * c * c * dr_m * w;
+                m_blade += dm;
+                i_r += dm * r_m * r_m;
+                i_c += dm * (c * c / 12.0);
+                i_t += dm * (t * t / 12.0);
+            }
+        }
+        let b = f64::from(*blades);
+        let mass = b * m_blade;
+        let izz = b * (i_r + i_c);
+        let (ixx, iyy) = if *blades <= 2 {
+            (b * (i_c + i_t), b * (i_r + i_t))
+        } else {
+            let it = b * (0.5 * (i_r + i_c) + i_t);
+            (it, it)
+        };
+        let ok = [mass, ixx, iyy, izz].iter().all(|v| v.is_finite() && *v > 0.0);
+        ok.then_some((mass, [ixx, iyy, izz]))
+    }
+
     /// Convert to the v1 `GeometrySource::Parametric` parameter table.
     #[must_use]
     pub fn to_geometry_source(&self) -> GeometrySource {
@@ -346,6 +671,96 @@ impl PrimitiveShape {
                     (ParameterKey::new("length", LENGTH), *length),
                 ],
             },
+            Self::Planform {
+                span,
+                root_chord,
+                tip_chord,
+                sweep,
+                dihedral,
+                twist,
+                camber,
+                ..
+            } => GeometrySource::Parametric {
+                generator: "Primitive.Planform.draft.v1".to_owned(),
+                params: vec![
+                    (ParameterKey::new("span", LENGTH), *span),
+                    (ParameterKey::new("root_chord", LENGTH), *root_chord),
+                    (ParameterKey::new("tip_chord", LENGTH), *tip_chord),
+                    (ParameterKey::new("sweep", Dims::NONE), *sweep),
+                    (ParameterKey::new("dihedral", Dims::NONE), *dihedral),
+                    (ParameterKey::new("twist", Dims::NONE), *twist),
+                    (ParameterKey::new("camber", Dims::NONE), *camber),
+                ],
+            },
+            Self::Rotor {
+                radius,
+                hub_radius,
+                blades,
+                chord,
+                twist,
+                ..
+            } => {
+                let mut params = Vec::with_capacity(3 + 2 * (chord.len() + twist.len()));
+                params.push((ParameterKey::new("radius", LENGTH), *radius));
+                params.push((ParameterKey::new("hub_radius", LENGTH), *hub_radius));
+                params.push((
+                    ParameterKey::new("blades", Dims::NONE),
+                    QtyAny::dimensionless(f64::from(*blades)),
+                ));
+                for (i, (r, c)) in chord.iter().enumerate() {
+                    params.push((ParameterKey::new(format!("chord_r_{i}"), Dims::NONE), *r));
+                    params.push((ParameterKey::new(format!("chord_c_{i}"), LENGTH), *c));
+                }
+                for (i, (r, theta)) in twist.iter().enumerate() {
+                    params.push((ParameterKey::new(format!("twist_r_{i}"), Dims::NONE), *r));
+                    params.push((
+                        ParameterKey::new(format!("twist_theta_{i}"), Dims::NONE),
+                        *theta,
+                    ));
+                }
+                GeometrySource::Parametric {
+                    generator: "Primitive.Rotor.draft.v1".to_owned(),
+                    params,
+                }
+            }
+        }
+    }
+}
+
+/// Parametric circular tensioned disk descriptor (drumhead / membrane shell).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TensionedDiskGenerator {
+    /// Vibrating disk radius [m] (positive finite).
+    pub radius: QtyAny,
+    /// Uniform film thickness [m] (positive finite).
+    pub thickness: QtyAny,
+    /// Installed isotropic membrane tension [N/m] (`[0, 1, -2, 0, 0, 0]`, positive finite).
+    pub tension: QtyAny,
+    /// Number of radial intervals, including the center fan (`>= 1`).
+    pub radial_intervals: u32,
+    /// Number of circumferential vertices per ring (`>= 3`).
+    pub azimuths: u32,
+}
+
+impl TensionedDiskGenerator {
+    /// Convert to the v1 `GeometrySource::Parametric` parameter table.
+    #[must_use]
+    pub fn to_geometry_source(&self) -> GeometrySource {
+        GeometrySource::Parametric {
+            generator: "TensionedDisk.draft.v1".to_owned(),
+            params: vec![
+                (ParameterKey::new("radius", LENGTH), self.radius),
+                (ParameterKey::new("thickness", LENGTH), self.thickness),
+                (ParameterKey::new("tension", SURFACE_TENSION), self.tension),
+                (
+                    ParameterKey::new("radial_intervals", Dims::NONE),
+                    QtyAny::dimensionless(f64::from(self.radial_intervals)),
+                ),
+                (
+                    ParameterKey::new("azimuths", Dims::NONE),
+                    QtyAny::dimensionless(f64::from(self.azimuths)),
+                ),
+            ],
         }
     }
 }
@@ -361,12 +776,14 @@ pub enum DraftGeometrySource {
     Gear(GearGenerator),
     /// Parametric Archimedean spiral spring.
     SpiralSpring(SpiralSpringGenerator),
+    /// Parametric circular tensioned disk.
+    TensionedDisk(TensionedDiskGenerator),
     /// Parametric geometric primitive.
     Primitive(PrimitiveShape),
 }
 
 /// One part in the unfrozen canonical assembly draft.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct DraftPartDecl {
     /// Human-readable unique part name within the draft.
     pub name: String,
@@ -384,6 +801,75 @@ pub struct DraftPartDecl {
     pub fidelity: FidelityPolicy,
     /// Coordinate/dimensional uncertainty bounds.
     pub uncertainty: Vec<DimensionBound>,
+    /// Declared initial state. A constructor that needs one refuses a part
+    /// without it; none is assumed.
+    pub initial: Option<DraftInitialState>,
+    /// Optional nuclear-data card reference (`:nuclear-data "<card>"`). Required
+    /// when `physics` contains [`PhysicsDomain::Nuclear`], refused otherwise.
+    /// Omitted from `Debug` when `None` so non-nuclear draft hashes remain bit-identical.
+    pub nuclear_data: Option<MaterialRef>,
+    /// Optional passive gravity compensation fraction (`:gravcomp <scalar>`,
+    /// finite; `0.0` uncompensated, `1.0` fully compensated). Requires
+    /// [`PhysicsDomain::Mechanics`]. Omitted from `Debug` when `None` so
+    /// existing draft hashes remain bit-identical.
+    pub gravcomp: Option<f64>,
+}
+
+impl fmt::Debug for DraftPartDecl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("DraftPartDecl");
+        d.field("name", &self.name)
+            .field("entity", &self.entity)
+            .field("kind", &self.kind)
+            .field("geometry", &self.geometry)
+            .field("materials", &self.materials)
+            .field("physics", &self.physics)
+            .field("fidelity", &self.fidelity)
+            .field("uncertainty", &self.uncertainty)
+            .field("initial", &self.initial);
+        if let Some(nuclear_data) = &self.nuclear_data {
+            d.field("nuclear_data", nuclear_data);
+        }
+        if let Some(gravcomp) = &self.gravcomp {
+            d.field("gravcomp", gravcomp);
+        }
+        d.finish()
+    }
+}
+
+/// Where a part starts, how it moves and how warm it is at the start of the
+/// time plan, in the assembly frame.
+#[derive(Clone, PartialEq)]
+pub struct DraftInitialState {
+    /// Position of the part's body origin [m].
+    pub position: [QtyAny; 3],
+    /// Orientation of the part's body frame, a unit quaternion `[w, x, y, z]`.
+    pub orientation: [f64; 4],
+    /// Linear velocity of the body origin [m/s].
+    pub linear_velocity: [QtyAny; 3],
+    /// Angular velocity [rad/s].
+    pub angular_velocity: [QtyAny; 3],
+    /// Uniform initial temperature [K]; `None` means the environment's ambient
+    /// temperature.
+    pub temperature: Option<QtyAny>,
+    /// Optional initial fission power [W] (`:fission-power <W>`).
+    /// Omitted from `Debug` when `None` so non-nuclear draft hashes remain bit-identical.
+    pub fission_power: Option<QtyAny>,
+}
+
+impl fmt::Debug for DraftInitialState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("DraftInitialState");
+        d.field("position", &self.position)
+            .field("orientation", &self.orientation)
+            .field("linear_velocity", &self.linear_velocity)
+            .field("angular_velocity", &self.angular_velocity)
+            .field("temperature", &self.temperature);
+        if let Some(fission_power) = &self.fission_power {
+            d.field("fission_power", fission_power);
+        }
+        d.finish()
+    }
 }
 
 /// Kinematic joint classes matching `fs-mbd::articulated::JointKind`.
@@ -397,6 +883,10 @@ pub enum JointKind {
     Prismatic,
     /// Coupled rotation and axial translation along `axis` with `pitch`.
     Helical,
+    /// Unconstrained six-degree-of-freedom root motion, initialized by the child part's pose and twist.
+    Free,
+    /// Spherical three-degree-of-freedom rotational joint (unit quaternion `qpos`, body angular velocity `qvel`).
+    Ball,
 }
 
 /// Optional travel limits on a 1-DOF joint.
@@ -409,7 +899,7 @@ pub struct JointLimits {
 }
 
 /// Kinematic joint joining two parts (or a part to ground when `parent` is the root assembly).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct JointDecl {
     /// Unique joint name.
     pub name: String,
@@ -419,18 +909,65 @@ pub struct JointDecl {
     pub child: EntityId,
     /// Frame in which `axis` is expressed.
     pub frame: FrameId,
-    /// Joint class (`Fixed`, `Revolute`, `Prismatic`, `Helical`).
+    /// Joint class (`Fixed`, `Revolute`, `Prismatic`, `Helical`, `Free`).
     pub kind: JointKind,
-    /// Joint axis vector in `frame` (must be finite and nonzero for non-fixed joints).
+    /// Joint axis vector in `frame` (finite and nonzero for scalar joints; zero for `Free`).
     pub axis: [f64; 3],
     /// Lead / pitch [m/rad] (required positive/nonzero finite for `Helical`, forbidden otherwise).
     pub pitch: Option<QtyAny>,
-    /// Optional joint travel limits (forbidden on `Fixed`).
+    /// Optional scalar joint travel limits (forbidden on `Fixed` and `Free`).
     pub limits: Option<JointLimits>,
     /// Optional viscous joint damping parameter (any finite nonnegative quantity).
     pub damping: Option<QtyAny>,
     /// Optional elastic joint stiffness parameter (any finite nonnegative quantity).
     pub stiffness: Option<QtyAny>,
+    /// Optional `SpringBeam` part whose lowered spring is this joint's elastic element:
+    /// its end `a` on the child, its end `b` on the parent or the ground. A revolute
+    /// joint mounts a `SpiralSpring`, a prismatic joint an axial spring; a spring part is
+    /// mounted by one joint at most.
+    pub spring: Option<EntityId>,
+    /// Optional turn [rad] (`Dims::NONE`) of a revolute joint at which its `stiffness`
+    /// spring is unloaded; without it the spring is unloaded at the child's start turn.
+    pub rest: Option<QtyAny>,
+    /// Optional reflected diagonal joint armature (`>= 0`, `[kg*m^2]` for
+    /// rotational/helical/ball joints, `[kg]` for prismatic joints). Omitted
+    /// from `Debug` when `None` so existing draft hashes remain bit-identical.
+    pub armature: Option<QtyAny>,
+    /// Optional dry bearing Coulomb friction bound (`>= 0`, `[N*m]` for
+    /// rotational/helical/ball joints, `[N]` for prismatic joints). Omitted
+    /// from `Debug` when `None` so existing draft hashes remain bit-identical.
+    pub frictionloss: Option<QtyAny>,
+}
+
+/// The derived text, optional trailing fields printed only when set: the draft's
+/// content hash is its input's `Debug` text, so joints without them keep their hash.
+impl fmt::Debug for JointDecl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("JointDecl");
+        d.field("name", &self.name)
+            .field("parent", &self.parent)
+            .field("child", &self.child)
+            .field("frame", &self.frame)
+            .field("kind", &self.kind)
+            .field("axis", &self.axis)
+            .field("pitch", &self.pitch)
+            .field("limits", &self.limits)
+            .field("damping", &self.damping)
+            .field("stiffness", &self.stiffness);
+        if let Some(spring) = &self.spring {
+            d.field("spring", spring);
+        }
+        if let Some(rest) = &self.rest {
+            d.field("rest", rest);
+        }
+        if let Some(armature) = &self.armature {
+            d.field("armature", armature);
+        }
+        if let Some(frictionloss) = &self.frictionloss {
+            d.field("frictionloss", frictionloss);
+        }
+        d.finish()
+    }
 }
 
 /// Gear-mesh kinematic and compliance relation between two gears.
@@ -467,7 +1004,8 @@ pub struct ThirdBodyDecl {
     pub query_point: Vec<(ParameterKey, QtyAny)>,
 }
 
-/// Card-bound interface laws across mechanical, thermal, electrical, and power-port boundaries.
+/// Card-bound interface laws across mechanical, thermal, electrical, and power-port boundaries,
+/// and card-less heat routes, shear films and temperature sources.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DraftInterfaceKind {
     /// Typed power-conjugate port schema.
@@ -507,6 +1045,48 @@ pub enum DraftInterfaceKind {
         /// Explicit interface state variables (e.g. film thickness, contact force).
         state: Vec<(ParameterKey, QtyAny)>,
     },
+    /// Heat bookkeeping, not a material interface, so no card: a declared
+    /// share of the heat dissipated at `feature_a` delivered to `feature_b`.
+    HeatRoute {
+        /// Explicit route state (e.g. the dimensionless `fraction`).
+        state: Vec<(ParameterKey, QtyAny)>,
+    },
+    /// A Newtonian shear film; no card, since its one measured property is
+    /// the viscosity on its third body's card.
+    ShearFilm {
+        /// The fluid, its film thickness and its query point.
+        third_body: ThirdBodyDecl,
+        /// Explicit film state (the wetted `area`).
+        state: Vec<(ParameterKey, QtyAny)>,
+    },
+    /// A signal, not a material interface, so no card: the temperature of the
+    /// cell at `feature_b` sets the temperature-dependent law of the interface
+    /// that the part owning `feature_a` carries.
+    TemperatureSource,
+    /// Mechanical-to-fluid piston face coupling a translating body's velocity
+    /// to a gas cavity's compression flow through the bore area; no card.
+    PistonFace {
+        /// Optional face `area` [m^2] and dimensionless `sign` (`+1` or `-1`).
+        state: Vec<(ParameterKey, QtyAny)>,
+    },
+    /// Card-less normal Hertzian contact lowered from elastic cards and curvatures.
+    HertzContact {
+        /// Contact ceilings and optional gap/closure/loss state.
+        state: Vec<(ParameterKey, QtyAny)>,
+    },
+    /// A rope from a point on `feature_a`'s part to `feature_b`'s part: a one-sided linear
+    /// spring whose modulus and metallic-area factor are on the rope's own card; no law card.
+    Rope {
+        /// The rope's card and the point it is read at.
+        rope: MaterialRef,
+        /// Its `diameter`, `length`, breaking `maximum_force`, tie `point_*` and `normal_*`.
+        state: Vec<(ParameterKey, QtyAny)>,
+    },
+    /// A latch, so no card and no state: `feature_a`'s part held to the ground part at
+    /// `feature_b` until a source on the interface's `closed` port frees it.
+    Latch,
+    /// Card-less signal link from a normal contact (`feature_b`) to dry friction (`feature_a`).
+    NormalLoad,
 }
 
 /// Interface binding two surface/region features through a card-backed law.
@@ -647,6 +1227,19 @@ pub enum StepPolicy {
     },
 }
 
+/// How the thermal timeline integrates in time. The mechanical networks
+/// have one step each and run beside any scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeScheme {
+    /// The timeline's explicit step.
+    #[default]
+    Explicit,
+    /// Backward Euler, on the owner's implicit conduction graph.
+    BackwardEuler,
+    /// Two-stage singly diagonally implicit Runge-Kutta, on the same graph.
+    Sdirk2,
+}
+
 /// Simulation time horizon, stepping policy, and default output sample rate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimePlan {
@@ -656,6 +1249,8 @@ pub struct TimePlan {
     pub step_policy: StepPolicy,
     /// Default output sampling frequency [Hz] (`FREQUENCY`, positive finite).
     pub default_sample_rate: QtyAny,
+    /// The thermal timeline's integration scheme.
+    pub scheme: TimeScheme,
 }
 
 /// One species mole fraction in the ambient gas mixture.
@@ -667,9 +1262,9 @@ pub struct GasComponent {
     pub mole_fraction: f64,
 }
 
-/// Extended ambient environment adding applied magnetic field, humidity, and
-/// explicit gas composition atop [`Environment`].
-#[derive(Debug, Clone, PartialEq)]
+/// Extended ambient environment adding applied magnetic field, humidity,
+/// explicit gas composition, and optional uniform ambient wind atop [`Environment`].
+#[derive(Clone, PartialEq)]
 pub struct DraftEnvironment {
     /// Base gravity, ambient temperature, and ambient pressure.
     pub base: Environment,
@@ -679,10 +1274,28 @@ pub struct DraftEnvironment {
     pub relative_humidity: f64,
     /// Ambient gas mole fractions (when non-empty, must sum to `1.0` within `1e-9`).
     pub gas_composition: Vec<GasComponent>,
+    /// Optional uniform ambient wind velocity `[u, v, w]` [m/s] in the assembly world frame.
+    /// Omitted from `Debug` when `None` so non-aero draft hashes remain bit-identical.
+    pub wind: Option<[QtyAny; 3]>,
+}
+
+impl fmt::Debug for DraftEnvironment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut d = f.debug_struct("DraftEnvironment");
+        d.field("base", &self.base)
+            .field("magnetic_field", &self.magnetic_field)
+            .field("relative_humidity", &self.relative_humidity)
+            .field("gas_composition", &self.gas_composition);
+        if let Some(wind) = &self.wind {
+            d.field("wind", wind);
+        }
+        d.finish()
+    }
 }
 
 impl DraftEnvironment {
-    /// Standard Earth lab environment with zero magnetic field, 45% RH, and dry air composition.
+    /// Standard Earth lab environment with zero magnetic field, 45% RH, dry air composition,
+    /// and no declared wind (`wind: None`).
     #[must_use]
     pub fn earth_lab_air() -> Self {
         Self {
@@ -707,6 +1320,7 @@ impl DraftEnvironment {
                     mole_fraction: 0.01,
                 },
             ],
+            wind: None,
         }
     }
 }
@@ -738,9 +1352,11 @@ pub enum TimingEdge {
 /// Receiver / transducer model for a physical probe.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProbeKind {
-    /// Acoustic microphone receiver with position, aim vector, and polar pattern.
+    /// Acoustic microphone receiver with target, position, aim vector, and polar pattern.
     Microphone {
-        /// Receiver position [m].
+        /// Target radiating part or surface entity.
+        target: EntityId,
+        /// Receiver position [m] in target outward-normal frame (`+z` away from cavity).
         position: [QtyAny; 3],
         /// Aim unit/direction vector (must be finite and nonzero).
         aim_direction: [f64; 3],
@@ -876,6 +1492,37 @@ fn check_name(name: &str, scope: &str) -> Result<(), DraftAssemblyError> {
     Ok(())
 }
 
+fn check_initial_state(initial: &DraftInitialState, scope: &str) -> Result<(), DraftAssemblyError> {
+    let scope = format!("{scope}.initial");
+    for (field, values, dims) in [
+        ("position", &initial.position, LENGTH),
+        ("linear_velocity", &initial.linear_velocity, VELOCITY),
+        ("angular_velocity", &initial.angular_velocity, FREQUENCY),
+    ] {
+        for (axis, value) in values.iter().enumerate() {
+            let item = format!("{scope}.{field}[{axis}]");
+            check_qty(*value, dims, &item, false, false)?;
+        }
+    }
+    let q = initial.orientation;
+    let norm_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if !q.iter().all(|c| c.is_finite()) || (norm_sq - 1.0).abs() > 1.0e-12 {
+        return Err(DraftAssemblyError::new(
+            format!("{scope}.orientation"),
+            "orientation must be a finite unit quaternion [w, x, y, z]",
+        ));
+    }
+    if let Some(temperature) = initial.temperature {
+        let item = format!("{scope}.temperature");
+        check_qty(temperature, TEMPERATURE, &item, true, false)?;
+    }
+    if let Some(fission_power) = initial.fission_power {
+        let item = format!("{scope}.fission_power");
+        check_qty(fission_power, POWER, &item, false, true)?;
+    }
+    Ok(())
+}
+
 fn check_qty(
     q: QtyAny,
     expected_dims: Dims,
@@ -989,6 +1636,64 @@ fn check_frame(scenario: &Scenario, frame: FrameId, item: &str) -> Result<(), Dr
     Ok(())
 }
 
+fn check_material_ref(
+    mat: &MaterialRef,
+    scenario: &Scenario,
+    m_scope: &str,
+) -> Result<(), DraftAssemblyError> {
+    check_hash(mat.card, m_scope)?;
+    check_frame(scenario, mat.frame, m_scope)?;
+    check_params(&mat.query_point, m_scope)?;
+    let mut unknown_names = BTreeSet::new();
+    for UnknownProperty::Unknown { property, bound } in &mat.unknown {
+        check_name(&property.name, m_scope)?;
+        if !unknown_names.insert(&property.name) {
+            return Err(DraftAssemblyError::new(
+                m_scope,
+                format!("duplicate unknown property '{}'", property.name),
+            ));
+        }
+        if mat.query_point.iter().any(|(k, _)| k.name == property.name) {
+            return Err(DraftAssemblyError::new(
+                m_scope,
+                format!(
+                    "unknown property '{}' cannot also carry a query value",
+                    property.name
+                ),
+            ));
+        }
+        if let Some(b) = bound {
+            if b.property != *property {
+                return Err(DraftAssemblyError::new(
+                    m_scope,
+                    format!("unknown property bound does not match '{}'", property.name),
+                ));
+            }
+            check_qty(
+                b.lower,
+                b.property.dims,
+                &format!("{m_scope}.bound.lower"),
+                false,
+                false,
+            )?;
+            check_qty(
+                b.upper,
+                b.property.dims,
+                &format!("{m_scope}.bound.upper"),
+                false,
+                false,
+            )?;
+            if b.lower.value > b.upper.value {
+                return Err(DraftAssemblyError::new(
+                    m_scope,
+                    "unknown property bound lower must be <= upper",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_params(params: &[(ParameterKey, QtyAny)], item: &str) -> Result<(), DraftAssemblyError> {
     let mut seen = BTreeSet::new();
     for (k, q) in params {
@@ -1002,6 +1707,116 @@ fn check_params(params: &[(ParameterKey, QtyAny)], item: &str) -> Result<(), Dra
         check_qty(*q, k.dims, &format!("{item}.{}", k.name), false, false)?;
     }
     Ok(())
+}
+
+fn check_hertz_state(
+    state: &[(ParameterKey, QtyAny)],
+    scope: &str,
+) -> Result<(), DraftAssemblyError> {
+    let (mut has_f, mut has_p, mut has_e, mut has_v, mut has_sx, mut has_sy) =
+        (false, false, false, false, false, false);
+    for (k, q) in state {
+        let f = format!("{scope}.state.{}", k.name);
+        match k.name.as_str() {
+            "maximum_force" => {
+                check_qty(*q, FORCE, &f, true, false)?;
+                has_f = true;
+            }
+            "maximum_penetration" => {
+                check_qty(*q, LENGTH, &f, true, false)?;
+                has_p = true;
+            }
+            "gap" | "initial_closure" => check_qty(*q, LENGTH, &f, false, false)?,
+            "force_tolerance" => check_qty(*q, FORCE, &f, true, false)?,
+            "station_x" => {
+                check_qty(*q, LENGTH, &f, false, false)?;
+                has_sx = true;
+            }
+            "station_y" => {
+                check_qty(*q, LENGTH, &f, false, false)?;
+                has_sy = true;
+            }
+            "restitution" => {
+                check_qty(*q, Dims::NONE, &f, true, false)?;
+                if q.value > 1.0 {
+                    return Err(DraftAssemblyError::new(f, "restitution must be in (0, 1]"));
+                }
+                has_e = true;
+            }
+            "approach_speed" => {
+                check_qty(*q, VELOCITY, &f, true, false)?;
+                has_v = true;
+            }
+            "tip_radius" => check_qty(*q, LENGTH, &f, true, false)?,
+            "point_x" | "point_y" | "point_z" => check_qty(*q, LENGTH, &f, false, false)?,
+            "normal_x" | "normal_y" | "normal_z" => check_qty(*q, Dims::NONE, &f, false, false)?,
+            other => {
+                return Err(DraftAssemblyError::new(
+                    f,
+                    format!("unknown hertz key '{other}'"),
+                ));
+            }
+        }
+    }
+    if !(has_f && has_p) {
+        return Err(DraftAssemblyError::new(
+            scope,
+            "missing maximum_force or maximum_penetration",
+        ));
+    }
+    if has_e != has_v {
+        return Err(DraftAssemblyError::new(
+            scope,
+            "restitution and approach_speed pair required",
+        ));
+    }
+    if has_sx != has_sy {
+        return Err(DraftAssemblyError::new(
+            scope,
+            "station_x and station_y pair required",
+        ));
+    }
+    let pose = |k: &str| k.starts_with("point_") || k.starts_with("normal_") || k == "tip_radius";
+    if !matches!(state.iter().filter(|(k, _)| pose(&k.name)).count(), 0 | 7) {
+        let why = "a contact on a turning part needs all of point, normal and tip_radius";
+        return Err(DraftAssemblyError::new(scope, why));
+    }
+    Ok(())
+}
+
+/// A rope's state: a positive `diameter`, `length` and `maximum_force`, and its tie `point` and
+/// direction `normal` by component, all of them.
+fn check_rope_state(
+    state: &[(ParameterKey, QtyAny)],
+    scope: &str,
+) -> Result<(), DraftAssemblyError> {
+    for (k, q) in state {
+        let f = format!("{scope}.state.{}", k.name);
+        let (dims, positive) = match k.name.as_str() {
+            "diameter" | "length" => (LENGTH, true),
+            "maximum_force" => (FORCE, true),
+            "point_x" | "point_y" | "point_z" => (LENGTH, false),
+            "normal_x" | "normal_y" | "normal_z" => (Dims::NONE, false),
+            other => {
+                return Err(DraftAssemblyError::new(
+                    f,
+                    format!("unknown rope key '{other}'"),
+                ));
+            }
+        };
+        check_qty(*q, dims, &f, positive, false)?;
+    }
+    let keys = "diameter length maximum_force point_x point_y point_z normal_x normal_y normal_z";
+    match keys
+        .split(' ')
+        .find(|n| !state.iter().any(|(k, _)| k.name == *n))
+    {
+        Some(n) => Err(DraftAssemblyError::new(
+            scope,
+            format!("a rope needs '{n}'"),
+        )),
+        None => Ok(()),
+    }
 }
 
 fn check_third_body(tb: &ThirdBodyDecl, item: &str) -> Result<(), DraftAssemblyError> {
@@ -1024,6 +1839,7 @@ fn check_geometry(
     geom: &DraftGeometrySource,
     part_entity: EntityId,
     catalog: &EntityCatalog,
+    scenario: &Scenario,
     item: &str,
 ) -> Result<(), DraftAssemblyError> {
     match geom {
@@ -1160,6 +1976,41 @@ fn check_geometry(
                 ));
             }
         }
+        DraftGeometrySource::TensionedDisk(d) => {
+            check_qty(
+                d.radius,
+                LENGTH,
+                &format!("{item}.tensioned_disk.radius"),
+                true,
+                false,
+            )?;
+            check_qty(
+                d.thickness,
+                LENGTH,
+                &format!("{item}.tensioned_disk.thickness"),
+                true,
+                false,
+            )?;
+            check_qty(
+                d.tension,
+                SURFACE_TENSION,
+                &format!("{item}.tensioned_disk.tension"),
+                true,
+                false,
+            )?;
+            if d.radial_intervals == 0 {
+                return Err(DraftAssemblyError::new(
+                    format!("{item}.tensioned_disk.radial_intervals"),
+                    "radial_intervals must be at least 1",
+                ));
+            }
+            if d.azimuths < 3 {
+                return Err(DraftAssemblyError::new(
+                    format!("{item}.tensioned_disk.azimuths"),
+                    format!("azimuths must be at least 3, got {}", d.azimuths),
+                ));
+            }
+        }
         DraftGeometrySource::Primitive(p) => match p {
             PrimitiveShape::Box { lx, ly, lz } => {
                 check_qty(*lx, LENGTH, &format!("{item}.primitive.lx"), true, false)?;
@@ -1223,6 +2074,188 @@ fn check_geometry(
                     true,
                     false,
                 )?;
+            }
+            PrimitiveShape::Planform {
+                span,
+                root_chord,
+                tip_chord,
+                sweep,
+                dihedral,
+                twist,
+                camber,
+                section,
+            } => {
+                check_qty(*span, LENGTH, &format!("{item}.planform.span"), true, false)?;
+                check_qty(
+                    *root_chord,
+                    LENGTH,
+                    &format!("{item}.planform.root_chord"),
+                    true,
+                    false,
+                )?;
+                check_qty(
+                    *tip_chord,
+                    LENGTH,
+                    &format!("{item}.planform.tip_chord"),
+                    true,
+                    false,
+                )?;
+                check_qty(
+                    *sweep,
+                    Dims::NONE,
+                    &format!("{item}.planform.sweep"),
+                    false,
+                    false,
+                )?;
+                if sweep.value.abs() >= core::f64::consts::FRAC_PI_2 {
+                    return Err(DraftAssemblyError::new(
+                        format!("{item}.planform.sweep"),
+                        "sweep angle must satisfy |sweep| < pi/2 rad",
+                    ));
+                }
+                check_qty(
+                    *dihedral,
+                    Dims::NONE,
+                    &format!("{item}.planform.dihedral"),
+                    false,
+                    false,
+                )?;
+                if dihedral.value.abs() >= core::f64::consts::FRAC_PI_2 {
+                    return Err(DraftAssemblyError::new(
+                        format!("{item}.planform.dihedral"),
+                        "dihedral angle must satisfy |dihedral| < pi/2 rad",
+                    ));
+                }
+                check_qty(
+                    *twist,
+                    Dims::NONE,
+                    &format!("{item}.planform.twist"),
+                    false,
+                    false,
+                )?;
+                if twist.value.abs() > core::f64::consts::FRAC_PI_2 {
+                    return Err(DraftAssemblyError::new(
+                        format!("{item}.planform.twist"),
+                        "twist angle must satisfy |twist| <= pi/2 rad",
+                    ));
+                }
+                check_qty(
+                    *camber,
+                    Dims::NONE,
+                    &format!("{item}.planform.camber"),
+                    false,
+                    true,
+                )?;
+                if camber.value > 0.25 {
+                    return Err(DraftAssemblyError::new(
+                        format!("{item}.planform.camber"),
+                        format!("camber ratio must be in [0, 0.25], got {}", camber.value),
+                    ));
+                }
+                check_material_ref(section, scenario, &format!("{item}.planform.section"))?;
+            }
+            PrimitiveShape::Rotor {
+                radius,
+                hub_radius,
+                blades,
+                chord,
+                twist,
+                section,
+            } => {
+                check_qty(
+                    *radius,
+                    LENGTH,
+                    &format!("{item}.rotor.radius"),
+                    true,
+                    false,
+                )?;
+                check_qty(
+                    *hub_radius,
+                    LENGTH,
+                    &format!("{item}.rotor.hub_radius"),
+                    false,
+                    true,
+                )?;
+                if hub_radius.value >= radius.value {
+                    return Err(DraftAssemblyError::new(
+                        format!("{item}.rotor.hub_radius"),
+                        "rotor hub_radius must be strictly smaller than radius",
+                    ));
+                }
+                if *blades == 0 {
+                    return Err(DraftAssemblyError::new(
+                        format!("{item}.rotor.blades"),
+                        "rotor requires at least 1 blade",
+                    ));
+                }
+                let r_hub_tol = hub_radius.value - 1.0e-12 * radius.value;
+                if chord.is_empty() {
+                    return Err(DraftAssemblyError::new(
+                        format!("{item}.rotor.chord"),
+                        "rotor chord distribution requires at least one (r, c) station",
+                    ));
+                }
+                for (idx, (r, c)) in chord.iter().enumerate() {
+                    let r_item = format!("{item}.rotor.chord[{idx}].r");
+                    check_qty(*r, Dims::NONE, &r_item, false, true)?;
+                    if r.value > 1.0 || r.value * radius.value < r_hub_tol {
+                        return Err(DraftAssemblyError::new(
+                            r_item,
+                            format!(
+                                "station r/R {} must lie in [hub_radius/radius ({}), 1]",
+                                r.value,
+                                hub_radius.value / radius.value
+                            ),
+                        ));
+                    }
+                    if idx > 0 && !(r.value > chord[idx - 1].0.value) {
+                        return Err(DraftAssemblyError::new(
+                            format!("{item}.rotor.chord[{idx}].r"),
+                            "rotor chord station r/R values must be strictly increasing",
+                        ));
+                    }
+                    check_qty(*c, LENGTH, &format!("{item}.rotor.chord[{idx}].c"), true, false)?;
+                }
+                if twist.is_empty() {
+                    return Err(DraftAssemblyError::new(
+                        format!("{item}.rotor.twist"),
+                        "rotor twist distribution requires at least one (r, theta) station",
+                    ));
+                }
+                for (idx, (r, theta)) in twist.iter().enumerate() {
+                    let r_item = format!("{item}.rotor.twist[{idx}].r");
+                    check_qty(*r, Dims::NONE, &r_item, false, true)?;
+                    if r.value > 1.0 || r.value * radius.value < r_hub_tol {
+                        return Err(DraftAssemblyError::new(
+                            r_item,
+                            format!(
+                                "station r/R {} must lie in [hub_radius/radius ({}), 1]",
+                                r.value,
+                                hub_radius.value / radius.value
+                            ),
+                        ));
+                    }
+                    if idx > 0 && !(r.value > twist[idx - 1].0.value) {
+                        return Err(DraftAssemblyError::new(
+                            format!("{item}.rotor.twist[{idx}].r"),
+                            "rotor twist station r/R values must be strictly increasing",
+                        ));
+                    }
+                    check_qty(
+                        *theta,
+                        Dims::NONE,
+                        &format!("{item}.rotor.twist[{idx}].theta"),
+                        false,
+                        false,
+                    )?;
+                    if theta.value.abs() > core::f64::consts::FRAC_PI_2 {
+                        return Err(DraftAssemblyError::new(
+                            format!("{item}.rotor.twist[{idx}].theta"),
+                            "rotor blade twist angle must satisfy |theta| <= pi/2 rad",
+                        ));
+                    }
+                }
+                check_material_ref(section, scenario, &format!("{item}.rotor.section"))?;
             }
         },
     }
@@ -1346,6 +2379,11 @@ impl DraftAssembly {
                 ));
             }
         }
+        if let Some(wind) = &input.environment.wind {
+            for (i, w) in wind.iter().enumerate() {
+                check_qty(*w, VELOCITY, &format!("environment.wind[{i}]"), false, false)?;
+            }
+        }
 
         // 2. Time plan validation.
         check_qty(
@@ -1443,7 +2481,16 @@ impl DraftAssembly {
                     "part must declare at least one PhysicsDomain",
                 ));
             }
-            check_geometry(&part.geometry, part.entity, &input.catalog, &scope)?;
+            check_geometry(
+                &part.geometry,
+                part.entity,
+                &input.catalog,
+                scenario,
+                &scope,
+            )?;
+            if let Some(initial) = &part.initial {
+                check_initial_state(initial, &scope)?;
+            }
             if part.fidelity.rungs.is_empty() {
                 return Err(DraftAssemblyError::new(
                     &scope,
@@ -1517,64 +2564,45 @@ impl DraftAssembly {
             }
             for (m_idx, mat) in part.materials.iter().enumerate() {
                 let m_scope = format!("{scope}.materials[{m_idx}]");
-                check_hash(mat.card, &m_scope)?;
-                check_frame(scenario, mat.frame, &m_scope)?;
-                check_params(&mat.query_point, &m_scope)?;
-                let mut unknown_names = BTreeSet::new();
-                for UnknownProperty::Unknown { property, bound } in &mat.unknown {
-                    check_name(&property.name, &m_scope)?;
-                    if !unknown_names.insert(&property.name) {
-                        return Err(DraftAssemblyError::new(
-                            &m_scope,
-                            format!("duplicate unknown property '{}'", property.name),
-                        ));
-                    }
-                    if mat.query_point.iter().any(|(k, _)| k.name == property.name) {
-                        return Err(DraftAssemblyError::new(
-                            &m_scope,
-                            format!(
-                                "unknown property '{}' cannot also carry a query value",
-                                property.name
-                            ),
-                        ));
-                    }
-                    if let Some(b) = bound {
-                        if b.property != *property {
-                            return Err(DraftAssemblyError::new(
-                                &m_scope,
-                                format!(
-                                    "unknown property bound does not match '{}'",
-                                    property.name
-                                ),
-                            ));
-                        }
-                        check_qty(
-                            b.lower,
-                            b.property.dims,
-                            &format!("{m_scope}.bound.lower"),
-                            false,
-                            false,
-                        )?;
-                        check_qty(
-                            b.upper,
-                            b.property.dims,
-                            &format!("{m_scope}.bound.upper"),
-                            false,
-                            false,
-                        )?;
-                        if b.lower.value > b.upper.value {
-                            return Err(DraftAssemblyError::new(
-                                &m_scope,
-                                "unknown property bound lower must be <= upper",
-                            ));
-                        }
-                    }
+                check_material_ref(mat, scenario, &m_scope)?;
+            }
+            let has_nuclear = part.physics.contains(&PhysicsDomain::Nuclear);
+            match (has_nuclear, &part.nuclear_data) {
+                (true, None) => {
+                    return Err(DraftAssemblyError::new(
+                        format!("{scope}.nuclear_data"),
+                        "nuclear physics requires a :nuclear-data card",
+                    ));
+                }
+                (false, Some(_)) => {
+                    return Err(DraftAssemblyError::new(
+                        format!("{scope}.nuclear_data"),
+                        ":nuclear-data requires `nuclear` in part physics",
+                    ));
+                }
+                (false, None) => {}
+                (true, Some(nuclear_data)) => {
+                    check_material_ref(nuclear_data, scenario, &format!("{scope}.nuclear_data"))?;
+                }
+            }
+            if let Some(gravcomp) = part.gravcomp {
+                if !gravcomp.is_finite() {
+                    return Err(DraftAssemblyError::new(
+                        format!("{scope}.gravcomp"),
+                        "part gravcomp must be finite",
+                    ));
+                }
+                if !part.physics.contains(&PhysicsDomain::Mechanics) {
+                    return Err(DraftAssemblyError::new(
+                        format!("{scope}.gravcomp"),
+                        ":gravcomp requires `mechanics` in part physics",
+                    ));
                 }
             }
         }
 
         // 4. Joints validation.
-        let mut joint_names = BTreeSet::new();
+        let (mut joint_names, mut mounted_springs) = (BTreeSet::new(), BTreeSet::new());
         for joint in &input.joints {
             let scope = format!("joint:{}", joint.name);
             check_name(&joint.name, &scope)?;
@@ -1609,6 +2637,82 @@ impl DraftAssembly {
             }
             check_frame(scenario, joint.frame, &scope)?;
             match joint.kind {
+                JointKind::Free => {
+                    if joint.parent != input.root {
+                        return Err(DraftAssemblyError::new(
+                            format!("{scope}.parent"),
+                            "free joint parent must be the root assembly",
+                        ));
+                    }
+                    if joint.axis.iter().any(|axis| *axis != 0.0) {
+                        return Err(DraftAssemblyError::new(
+                            format!("{scope}.axis"),
+                            "free joint has no scalar axis; use the zero vector",
+                        ));
+                    }
+                    for (field, present) in [
+                        ("pitch", joint.pitch.is_some()),
+                        ("limits", joint.limits.is_some()),
+                        ("damping", joint.damping.is_some()),
+                        ("stiffness", joint.stiffness.is_some()),
+                        ("spring", joint.spring.is_some()),
+                        ("rest", joint.rest.is_some()),
+                        ("armature", joint.armature.is_some()),
+                        ("frictionloss", joint.frictionloss.is_some()),
+                    ] {
+                        if present {
+                            return Err(DraftAssemblyError::new(
+                                format!("{scope}.{field}"),
+                                "free joint cannot declare scalar joint parameters",
+                            ));
+                        }
+                    }
+                }
+                JointKind::Ball => {
+                    if joint.axis.iter().any(|axis| *axis != 0.0) {
+                        return Err(DraftAssemblyError::new(
+                            format!("{scope}.axis"),
+                            "ball joint has no scalar axis; use the zero vector",
+                        ));
+                    }
+                    for (field, present) in [
+                        ("pitch", joint.pitch.is_some()),
+                        ("spring", joint.spring.is_some()),
+                        ("rest", joint.rest.is_some()),
+                    ] {
+                        if present {
+                            return Err(DraftAssemblyError::new(
+                                format!("{scope}.{field}"),
+                                "ball joint cannot declare scalar axis parameters",
+                            ));
+                        }
+                    }
+                    if let Some(lim) = &joint.limits {
+                        check_qty(
+                            lim.lower,
+                            Dims::NONE,
+                            &format!("{scope}.limits.lower"),
+                            false,
+                            false,
+                        )?;
+                        check_qty(
+                            lim.upper,
+                            Dims::NONE,
+                            &format!("{scope}.limits.upper"),
+                            false,
+                            false,
+                        )?;
+                        if lim.lower.value != 0.0
+                            || lim.upper.value <= 0.0
+                            || lim.upper.value > core::f64::consts::PI
+                        {
+                            return Err(DraftAssemblyError::new(
+                                format!("{scope}.limits"),
+                                "ball cone limit expects (0, max_angle_rad) with 0 < max_angle_rad <= pi",
+                            ));
+                        }
+                    }
+                }
                 JointKind::Fixed => {
                     if joint.limits.is_some() {
                         return Err(DraftAssemblyError::new(
@@ -1621,6 +2725,17 @@ impl DraftAssembly {
                             &scope,
                             "fixed joint cannot declare helical pitch",
                         ));
+                    }
+                    for (field, present) in [
+                        ("armature", joint.armature.is_some()),
+                        ("frictionloss", joint.frictionloss.is_some()),
+                    ] {
+                        if present {
+                            return Err(DraftAssemblyError::new(
+                                format!("{scope}.{field}"),
+                                "fixed joint cannot declare armature or frictionloss",
+                            ));
+                        }
                     }
                 }
                 JointKind::Revolute | JointKind::Prismatic | JointKind::Helical => {
@@ -1649,7 +2764,7 @@ impl DraftAssembly {
                         let expected_dims = match joint.kind {
                             JointKind::Prismatic => LENGTH,
                             JointKind::Revolute | JointKind::Helical => Dims::NONE,
-                            JointKind::Fixed => unreachable!(),
+                            JointKind::Fixed | JointKind::Free | JointKind::Ball => unreachable!(),
                         };
                         check_qty(
                             lim.lower,
@@ -1689,6 +2804,79 @@ impl DraftAssembly {
                     format!("{scope}.stiffness"),
                     "joint stiffness must be finite and nonnegative",
                 ));
+            }
+            if let Some(armature) = joint.armature {
+                let expected = if joint.kind == JointKind::Prismatic {
+                    MASS
+                } else {
+                    INERTIA
+                };
+                if !armature.value.is_finite() || armature.value < 0.0 || armature.dims != expected {
+                    return Err(DraftAssemblyError::new(
+                        format!("{scope}.armature"),
+                        "joint armature must be finite, nonnegative, and match joint inertia/mass SI dimensions",
+                    ));
+                }
+            }
+            if let Some(frictionloss) = joint.frictionloss {
+                let expected = if joint.kind == JointKind::Prismatic {
+                    FORCE
+                } else {
+                    TORQUE
+                };
+                if !frictionloss.value.is_finite()
+                    || frictionloss.value < 0.0
+                    || frictionloss.dims != expected
+                {
+                    return Err(DraftAssemblyError::new(
+                        format!("{scope}.frictionloss"),
+                        "joint frictionloss must be finite, nonnegative, and match joint torque/force SI dimensions",
+                    ));
+                }
+            }
+            if let Some(rest) = joint.rest {
+                let refusal = if joint.kind != JointKind::Revolute {
+                    Some("only a revolute joint has a rest")
+                } else if !(rest.value.is_finite() && rest.dims == Dims::NONE) {
+                    Some("a joint rest must be a finite turn [rad]")
+                } else if !joint.stiffness.is_some_and(|k| k.value > 0.0) {
+                    Some("a joint rest needs a positive stiffness")
+                } else if joint.spring.is_some() {
+                    Some("a joint rest is for its stiffness, not for a mounted spring")
+                } else {
+                    None
+                };
+                if let Some(why) = refusal {
+                    return Err(DraftAssemblyError::new(format!("{scope}.rest"), why));
+                }
+            }
+            if let Some(spring) = joint.spring {
+                let scope = format!("{scope}.spring");
+                let part = input.parts.iter().find(|p| p.entity == spring);
+                let Some(part) = part.filter(|p| p.kind == DraftPartKind::SpringBeam) else {
+                    return Err(DraftAssemblyError::new(
+                        &scope,
+                        "joint spring must be a declared spring-beam part",
+                    ));
+                };
+                let spiral = matches!(part.geometry, DraftGeometrySource::SpiralSpring(_));
+                let refusal = match (joint.kind, spiral) {
+                    (JointKind::Revolute, true) | (JointKind::Prismatic, false) => None,
+                    (JointKind::Revolute, false) => Some("a revolute joint mounts a spiral spring"),
+                    (JointKind::Prismatic, true) => {
+                        Some("a prismatic joint mounts an axial spring, not a spiral one")
+                    }
+                    _ => Some("only a revolute or prismatic joint mounts a spring"),
+                };
+                if let Some(why) = refusal {
+                    return Err(DraftAssemblyError::new(&scope, why));
+                }
+                if !mounted_springs.insert(spring) {
+                    return Err(DraftAssemblyError::new(
+                        &scope,
+                        "spring part is already mounted by another joint",
+                    ));
+                }
             }
         }
 
@@ -1826,6 +3014,27 @@ impl DraftAssembly {
                     }
                     check_params(state, &format!("{scope}.state"))?;
                 }
+                DraftInterfaceKind::HeatRoute { state }
+                | DraftInterfaceKind::PistonFace { state } => {
+                    check_params(state, &format!("{scope}.state"))?;
+                }
+                DraftInterfaceKind::HertzContact { state } => {
+                    check_params(state, &format!("{scope}.state"))?;
+                    check_hertz_state(state, &scope)?;
+                }
+                DraftInterfaceKind::Rope { rope, state } => {
+                    check_hash(rope.card, &format!("{scope}.rope"))?;
+                    check_params(&rope.query_point, &format!("{scope}.rope"))?;
+                    check_params(state, &format!("{scope}.state"))?;
+                    check_rope_state(state, &scope)?;
+                }
+                DraftInterfaceKind::ShearFilm { third_body, state } => {
+                    check_third_body(third_body, &scope)?;
+                    check_params(state, &format!("{scope}.state"))?;
+                }
+                DraftInterfaceKind::TemperatureSource
+                | DraftInterfaceKind::Latch
+                | DraftInterfaceKind::NormalLoad => {}
             }
         }
 
@@ -2046,10 +3255,12 @@ impl DraftAssembly {
             )?;
             match &probe.kind {
                 ProbeKind::Microphone {
+                    target,
                     position,
                     aim_direction,
                     ..
                 } => {
+                    check_entity(&input.catalog, *target, None, input.root, &scope)?;
                     for (i, p) in position.iter().enumerate() {
                         check_qty(*p, LENGTH, &format!("{scope}.position[{i}]"), false, false)?;
                     }

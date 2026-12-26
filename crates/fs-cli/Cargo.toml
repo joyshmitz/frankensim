@@ -16,9 +16,15 @@ name = "frankensim"
 path = "src/main.rs"
 
 [dependencies]
+fs-acnet = { path = "../fs-acnet" }
+fs-ad = { path = "../fs-ad" }
+fs-adjoint = { path = "../fs-adjoint" }
 fs-alloc = { path = "../fs-alloc" }
 fs-ascent = { path = "../fs-ascent", optional = true }
-fs-airflow = { path = "../fs-airflow" }
+fs-airflow = { path = "../fs-airflow", features = ["component"] }
+fs-archive = { path = "../fs-archive" }
+fs-assimilate = { path = "../fs-assimilate" }
+fs-bisect = { path = "../fs-bisect" }
 fs-blake3 = { path = "../fs-blake3" }
 fs-checker = { path = "../fs-checker" }
 fs-conduction = { path = "../fs-conduction", features = ["component"] }
@@ -27,17 +33,23 @@ fs-convection = { path = "../fs-convection" }
 fs-couple = { path = "../fs-couple" }
 fs-cutfem = { path = "../fs-cutfem", optional = true }
 fs-dcontact = { path = "../fs-dcontact", features = ["component"] }
+fs-dfo = { path = "../fs-dfo" }
+fs-eproc = { path = "../fs-eproc" }
+fs-em = { path = "../fs-em", features = ["component"] }
 fs-euler-disc-e2e = { path = "../fs-euler-disc-e2e", default-features = false }
 fs-evidence = { path = "../fs-evidence" }
 fs-exec = { path = "../fs-exec" }
+fs-fsim = { path = "../fs-fsim" }
 fs-ga = { path = "../fs-ga" }
 fs-gas = { path = "../fs-gas", features = ["component"] }
 fs-geom = { path = "../fs-geom" }
 fs-io = { path = "../fs-io" }
 fs-ir = { path = "../fs-ir" }
-fs-ivl = { path = "../fs-ivl", optional = true }
+fs-ivl = { path = "../fs-ivl" }
+fs-ladder = { path = "../fs-ladder" }
 fs-lbm = { path = "../fs-lbm" }
 fs-ledger = { path = "../fs-ledger" }
+fs-machine = { path = "../fs-machine" }
 fs-marquee = { path = "../fs-marquee" }
 fs-matdb = { path = "../fs-matdb" }
 fs-matdb-store = { path = "../fs-matdb-store" }
@@ -46,33 +58,56 @@ fs-math = { path = "../fs-math" }
 fs-mbd = { path = "../fs-mbd" }
 fs-mbd-material = { path = "../fs-mbd-material" }
 fs-mesh = { path = "../fs-mesh" }
+fs-multiphase = { path = "../fs-multiphase" }
 fs-nlmodal = { path = "../fs-nlmodal" }
 fs-opt = { path = "../fs-opt" }
 fs-package = { path = "../fs-package" }
+fs-plan = { path = "../fs-plan" }
+fs-porous = { path = "../fs-porous", features = ["porous-3d"] }
 fs-ports = { path = "../fs-ports" }
 fs-project = { path = "../fs-project" }
 fs-qty = { path = "../fs-qty" }
+fs-race = { path = "../fs-race" }
+fs-recompute = { path = "../fs-recompute", features = ["tolerance-invalidation"] }
+fs-render = { path = "../fs-render" }
 fs-rep-mesh = { path = "../fs-rep-mesh" }
 fs-report = { path = "../fs-report" }
+fs-robust = { path = "../fs-robust" }
 fs-scenario = { path = "../fs-scenario" }
 fs-session = { path = "../fs-session" }
 fs-solver = { path = "../fs-solver" }
-fs-system = { path = "../fs-system", features = ["constitutive", "phs"] }
+fs-surrogate = { path = "../fs-surrogate", features = ["quantized-pack"] }
+fs-symmetry = { path = "../fs-symmetry" }
+fs-system = { path = "../fs-system", features = ["aero-slices", "cht-slices", "conduction-slices", "constitutive", "machine-slices", "nuclear-slices", "phs", "plate-slices"] }
 fs-thermal = { path = "../fs-thermal" }
+# IAPWS-IF97 water and Choi-Okos food properties for the kitchen appliance engine.
+fs-thermochem = { path = "../fs-thermochem" }
 fs-topols = { path = "../fs-topols" }
 fs-topopt = { path = "../fs-topopt", features = ["cutfem-marquee"], optional = true }
 fs-tribo = { path = "../fs-tribo", features = ["component"] }
+fs-tropical = { path = "../fs-tropical" }
 fs-uq = { path = "../fs-uq" }
 fs-viz = { path = "../fs-viz" }
 fs-voi = { path = "../fs-voi" }
+fs-vvreg = { path = "../fs-vvreg" }
+
+[dev-dependencies]
+fs-lbm = { path = "../fs-lbm", features = ["flow-test-hooks"] }
+fs-psycho = { path = "../fs-psycho" }
+fs-solid = { path = "../fs-solid", features = ["cutting-split"] }
+fs-sos = { path = "../fs-sos" }
 
 [features]
+# The shipping binary computes the verified mean bound a project's explicit
+# output row requests and runs `cooling-network resistance-design`;
+# `--no-default-features` builds refuse each of them by name.
+default = ["thermal-verification", "cooling-design"]
 # Bounded resistance sizing with the existing projected AL optimizer.
 cooling-design = ["dep:fs-ascent"]
 # Explicit nominal linear continuum bounds retain the verifier's feature gate.
 thermal-verification = ["fs-conduction/thermal-verification"]
 # The numerical 3-D CutFEM study retains the underlying frontier feature gate.
-sdf3-study = ["dep:fs-ascent", "dep:fs-cutfem", "dep:fs-ivl", "dep:fs-topopt"]
+sdf3-study = ["dep:fs-ascent", "dep:fs-cutfem", "dep:fs-topopt"]
 
 [lints]
 workspace = true
@@ -80,3 +115,7 @@ workspace = true
 [[test]]
 name = "study_sdf3_cli"
 required-features = ["sdf3-study"]
+
+[[bench]]
+name = "coupled_workloads"
+harness = false

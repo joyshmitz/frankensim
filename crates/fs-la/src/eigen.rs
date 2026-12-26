@@ -264,22 +264,100 @@ pub fn jacobi_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         admit_jacobi_eigh(n).expect("Jacobi aggregate workspace must fit the practical work cap");
     let square = admission.matrix_entries();
     assert_eq!(a.len(), square, "a must be n*n = {square}");
-    let mut m = a.to_vec();
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if let Some(result) = jacobi_fma::try_solve(a, n, square) {
+        return result;
+    }
+    jacobi_eigh_body(a, n, square)
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod jacobi_fma;
+
+/// Allocation-free variant of [`jacobi_eigh`] writing sorted eigenvalues and
+/// column-major eigenvectors into caller-owned scratch slices.
+///
+/// # Panics
+/// Panics if any slice length does not match `n` or `n * n` or if `n` exceeds
+/// the Jacobi workspace cap.
+#[allow(clippy::too_many_arguments)]
+pub fn jacobi_eigh_into(
+    a: &[f64],
+    n: usize,
+    evals: &mut [f64],
+    evecs: &mut [f64],
+    work_m: &mut [f64],
+    work_v: &mut [f64],
+    work_col: &mut [f64],
+    order: &mut [usize],
+) {
+    let admission =
+        admit_jacobi_eigh(n).expect("Jacobi aggregate workspace must fit the practical work cap");
+    let square = admission.matrix_entries();
+    assert_eq!(a.len(), square, "a must be n*n = {square}");
+    assert_eq!(evals.len(), n, "evals must have length {n}");
+    assert_eq!(evecs.len(), square, "evecs must be n*n = {square}");
+    assert_eq!(work_m.len(), square, "work_m must be n*n = {square}");
+    assert_eq!(work_v.len(), square, "work_v must be n*n = {square}");
+    assert_eq!(work_col.len(), n, "work_col must have length {n}");
+    assert_eq!(order.len(), n, "order must have length {n}");
+    jacobi_eigh_body_into(a, n, evals, evecs, work_m, work_v, work_col, order);
+}
+
+#[inline(always)]
+fn jacobi_eigh_body(a: &[f64], n: usize, square: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut m = vec![0.0f64; square];
     let mut v = vec![0.0f64; square];
+    let mut pivot_column = vec![0.0f64; n];
+    let mut order = vec![0usize; n];
+    let mut evals = vec![0.0f64; n];
+    let mut evecs = vec![0.0f64; square];
+    jacobi_eigh_body_into(
+        a,
+        n,
+        &mut evals,
+        &mut evecs,
+        &mut m,
+        &mut v,
+        &mut pivot_column,
+        &mut order,
+    );
+    (evals, evecs)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn jacobi_eigh_body_into(
+    a: &[f64],
+    n: usize,
+    evals: &mut [f64],
+    evecs: &mut [f64],
+    m: &mut [f64],
+    v: &mut [f64],
+    pivot_column: &mut [f64],
+    order: &mut [usize],
+) {
+    m.copy_from_slice(a);
+    // Store eigenvectors contiguously for rotations and emit them as columns.
+    v.fill(0.0);
     for i in 0..n {
         v[i * n + i] = 1.0;
     }
     for _sweep in 0..60 {
         let mut rotated = false;
-        for p in 0..n {
+        // Keep column p contiguous across every rotation with this pivot.
+        for p in 0..n.saturating_sub(1) {
+            for (entry, row) in pivot_column.iter_mut().zip(m.chunks_exact(n)) {
+                *entry = row[p];
+            }
             for q in p + 1..n {
                 let apq = m[p * n + q];
-                let scale = (m[p * n + p].abs() + m[q * n + q].abs()).max(f64::MIN_POSITIVE);
+                let scale = (pivot_column[p].abs() + m[q * n + q].abs()).max(f64::MIN_POSITIVE);
                 if apq.abs() <= 1e-16 * scale {
                     continue;
                 }
                 rotated = true;
-                let theta = (m[q * n + q] - m[p * n + p]) / (2.0 * apq);
+                let theta = (m[q * n + q] - pivot_column[p]) / (2.0 * apq);
                 let t = if theta >= 0.0 {
                     1.0 / (theta + (1.0 + theta * theta).sqrt())
                 } else {
@@ -287,22 +365,36 @@ pub fn jacobi_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
                 };
                 let c = 1.0 / (1.0 + t * t).sqrt();
                 let s = c * t;
-                // Update rows/cols p and q of the symmetric matrix.
-                for k in 0..n {
-                    let (mkp, mkq) = (m[k * n + p], m[k * n + q]);
-                    m[k * n + p] = c.mul_add(mkp, -(s * mkq));
-                    m[k * n + q] = s.mul_add(mkp, c * mkq);
+                // Apply the column rotation before the row rotation.
+                for (entry, row) in pivot_column.iter_mut().zip(m.chunks_exact_mut(n)) {
+                    let (mkp, mkq) = (*entry, row[q]);
+                    *entry = c.mul_add(mkp, -(s * mkq));
+                    row[q] = s.mul_add(mkp, c * mkq);
                 }
-                for k in 0..n {
-                    let (mpk, mqk) = (m[p * n + k], m[q * n + k]);
-                    m[p * n + k] = c.mul_add(mpk, -(s * mqk));
-                    m[q * n + k] = s.mul_add(mpk, c * mqk);
+                let (before_q, from_q) = m.split_at_mut(q * n);
+                let mp = &mut before_q[p * n..(p + 1) * n];
+                let mq = &mut from_q[..n];
+                // Only these two row entries intersect the buffered column.
+                mp[p] = pivot_column[p];
+                mq[p] = pivot_column[q];
+                for (old_p, old_q) in mp.iter_mut().zip(&mut *mq) {
+                    let (mpk, mqk) = (*old_p, *old_q);
+                    *old_p = c.mul_add(mpk, -(s * mqk));
+                    *old_q = s.mul_add(mpk, c * mqk);
                 }
-                for k in 0..n {
-                    let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
-                    v[k * n + p] = c.mul_add(vkp, -(s * vkq));
-                    v[k * n + q] = s.mul_add(vkp, c * vkq);
+                pivot_column[p] = mp[p];
+                pivot_column[q] = mq[p];
+                let (before_q, from_q) = v.split_at_mut(q * n);
+                let vp = &mut before_q[p * n..(p + 1) * n];
+                let vq = &mut from_q[..n];
+                for (old_p, old_q) in vp.iter_mut().zip(vq) {
+                    let (vkp, vkq) = (*old_p, *old_q);
+                    *old_p = c.mul_add(vkp, -(s * vkq));
+                    *old_q = s.mul_add(vkp, c * vkq);
                 }
+            }
+            for (entry, row) in pivot_column.iter().zip(m.chunks_exact_mut(n)) {
+                row[p] = *entry;
             }
         }
         if !rotated {
@@ -310,18 +402,19 @@ pub fn jacobi_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         }
     }
     // Sort ascending, lowest original index first on ties.
-    let mut order: Vec<usize> = (0..n).collect();
-    let vals: Vec<f64> = (0..n).map(|i| m[i * n + i]).collect();
-    order.sort_by(|&x, &y| vals[x].total_cmp(&vals[y]).then(x.cmp(&y)));
-    let mut evals = vec![0.0f64; n];
-    let mut evecs = vec![0.0f64; square];
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
+    for (i, value) in pivot_column.iter_mut().enumerate() {
+        *value = m[i * n + i];
+    }
+    order.sort_by(|&x, &y| pivot_column[x].total_cmp(&pivot_column[y]).then(x.cmp(&y)));
     for (slot, &src) in order.iter().enumerate() {
-        evals[slot] = vals[src];
+        evals[slot] = pivot_column[src];
         for i in 0..n {
-            evecs[i * n + slot] = v[i * n + src];
+            evecs[i * n + slot] = v[src * n + i];
         }
     }
-    (evals, evecs)
 }
 
 // ---------------------------------------------------------------------------
@@ -363,12 +456,21 @@ pub fn householder_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     if n == 0 {
         return (Vec::new(), Vec::new());
     }
-    let mut v = a.to_vec();
+    // The work array holds the TRANSPOSE of EISPACK's: w[j*n + k] = V[k][j].
+    // Every inner loop then runs along memory. The operations and their order
+    // are unchanged, so are the bits; n = 512 takes 0.08 s instead of 1.06 s
+    // (strides of n reals miss the cache, worst at powers of two).
+    let mut w = vec![0.0f64; square];
+    for k in 0..n {
+        for j in 0..n {
+            w[j * n + k] = a[k * n + j];
+        }
+    }
     let mut d = vec![0.0f64; n];
     let mut e = vec![0.0f64; n];
-    // tred2: V becomes the orthogonal similarity; d, e the tridiagonal.
+    // tred2: w becomes the orthogonal similarity; d, e the tridiagonal.
     for j in 0..n {
-        d[j] = v[(n - 1) * n + j];
+        d[j] = w[j * n + n - 1];
     }
     for i in (1..n).rev() {
         let mut scale = 0.0;
@@ -379,9 +481,9 @@ pub fn householder_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         if scale == 0.0 {
             e[i] = d[i - 1];
             for j in 0..i {
-                d[j] = v[(i - 1) * n + j];
-                v[i * n + j] = 0.0;
-                v[j * n + i] = 0.0;
+                d[j] = w[j * n + i - 1];
+                w[j * n + i] = 0.0;
+                w[i * n + j] = 0.0;
             }
         } else {
             for dk in &mut d[..i] {
@@ -401,11 +503,12 @@ pub fn householder_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
             }
             for j in 0..i {
                 f = d[j];
-                v[j * n + i] = f;
-                g = e[j] + v[j * n + j] * f;
-                for k in j + 1..i {
-                    g += v[k * n + j] * d[k];
-                    e[k] += v[k * n + j] * f;
+                w[i * n + j] = f;
+                let col = &w[j * n..j * n + i];
+                g = e[j] + col[j] * f;
+                for ((x, dk), ek) in col[j + 1..].iter().zip(&d[j + 1..i]).zip(&mut e[j + 1..i]) {
+                    g += x * dk;
+                    *ek += x * f;
                 }
                 e[j] = g;
             }
@@ -421,44 +524,51 @@ pub fn householder_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
             for j in 0..i {
                 f = d[j];
                 g = e[j];
-                for k in j..i {
-                    v[k * n + j] -= f * e[k] + g * d[k];
+                for ((x, dk), ek) in w[j * n + j..j * n + i]
+                    .iter_mut()
+                    .zip(&d[j..i])
+                    .zip(&e[j..i])
+                {
+                    *x -= f * ek + g * dk;
                 }
-                d[j] = v[(i - 1) * n + j];
-                v[i * n + j] = 0.0;
+                d[j] = w[j * n + i - 1];
+                w[j * n + i] = 0.0;
             }
         }
         d[i] = h;
     }
     for i in 0..n - 1 {
-        v[(n - 1) * n + i] = v[i * n + i];
-        v[i * n + i] = 1.0;
+        w[i * n + n - 1] = w[i * n + i];
+        w[i * n + i] = 1.0;
         let h = d[i + 1];
         if h != 0.0 {
-            for k in 0..=i {
-                d[k] = v[k * n + i + 1] / h;
+            let (left, right) = w.split_at_mut((i + 1) * n);
+            let u = &right[..=i];
+            for (dk, x) in d[..=i].iter_mut().zip(u) {
+                *dk = x / h;
             }
             for j in 0..=i {
+                let col = &mut left[j * n..j * n + i + 1];
                 let mut g = 0.0;
-                for k in 0..=i {
-                    g += v[k * n + i + 1] * v[k * n + j];
+                for (x, y) in u.iter().zip(col.iter()) {
+                    g += x * y;
                 }
-                for k in 0..=i {
-                    v[k * n + j] -= g * d[k];
+                for (y, dk) in col.iter_mut().zip(&d[..=i]) {
+                    *y -= g * dk;
                 }
             }
         }
-        for k in 0..=i {
-            v[k * n + i + 1] = 0.0;
+        for x in &mut w[(i + 1) * n..=(i + 1) * n + i] {
+            *x = 0.0;
         }
     }
     for j in 0..n {
-        d[j] = v[(n - 1) * n + j];
-        v[(n - 1) * n + j] = 0.0;
+        d[j] = w[j * n + n - 1];
+        w[j * n + n - 1] = 0.0;
     }
-    v[(n - 1) * n + n - 1] = 1.0;
+    w[(n - 1) * n + n - 1] = 1.0;
     e[0] = 0.0;
-    // tql2: diagonalize the tridiagonal, accumulating into V.
+    // tql2: diagonalize the tridiagonal, accumulating into w.
     for i in 1..n {
         e[i - 1] = e[i];
     }
@@ -512,10 +622,11 @@ pub fn householder_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
                     c = p / r;
                     p = c * d[i] - s * g;
                     d[i + 1] = h + s * (c * g + s * d[i]);
-                    for k in 0..n {
-                        h = v[k * n + i + 1];
-                        v[k * n + i + 1] = s * v[k * n + i] + c * h;
-                        v[k * n + i] = c * v[k * n + i] - s * h;
+                    let (lo, hi) = w[i * n..(i + 2) * n].split_at_mut(n);
+                    for (x, y) in lo.iter_mut().zip(hi) {
+                        let h = *y;
+                        *y = s * *x + c * h;
+                        *x = c * *x - s * h;
                     }
                 }
                 p = -s * s2 * c3 * el1 * e[l] / dl1;
@@ -529,7 +640,7 @@ pub fn householder_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
         d[l] += f;
         e[l] = 0.0;
     }
-    if d.iter().chain(&v).any(|x| !x.is_finite()) {
+    if d.iter().chain(&w).any(|x| !x.is_finite()) {
         return jacobi_eigh(a, n);
     }
     let mut order: Vec<usize> = (0..n).collect();
@@ -539,7 +650,7 @@ pub fn householder_eigh(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     for (slot, &src) in order.iter().enumerate() {
         evals[slot] = d[src];
         for i in 0..n {
-            evecs[i * n + slot] = v[i * n + src];
+            evecs[i * n + slot] = w[src * n + i];
         }
     }
     (evals, evecs)

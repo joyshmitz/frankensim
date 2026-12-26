@@ -6,10 +6,18 @@
 
 use super::radiation::boundary_at_temperature;
 use super::{BackwardEuler, StepConfig, energy_balance, finite, invalid, poll, sum};
+#[cfg(feature = "component")]
+use super::{StepSolution, axpy_csr};
+#[cfg(feature = "component")]
+use crate::assemble::{DofMap, assemble_jacobian_with_optional_interfaces};
+#[cfg(feature = "component")]
+use fs_sparse::Csr;
 use crate::{
     AmbientRadiationPatch, ConductionError, ConductionProblem, RobinFlux,
     ThermalBoundary, ThermalInterfaces,
 };
+#[cfg(feature = "component")]
+use crate::ScalarField;
 use fs_exec::Cx;
 
 /// Physical residual and boundary exchanges at one supplied endpoint.
@@ -21,6 +29,9 @@ use fs_exec::Cx;
 pub struct EndpointEvaluation {
     /// Euclidean norm of C(T - T_old) + dt (K(T)T - b), on free nodes, J.
     pub residual_norm_j: f64,
+    /// The smallest such norm the stored temperatures can be held to, J: the
+    /// rounding cost of writing them in kelvin and evaluating the rows.
+    pub residual_rounding_j: f64,
     /// Number of free temperature degrees of freedom in that norm.
     pub free_dofs: usize,
     /// Full 1^T C(T - T_old), including prescribed nodes, J.
@@ -162,7 +173,7 @@ impl BackwardEuler<'_> {
         // The physical system supplies the reaction. Original boundary
         // integrals supply convection, without folding radiation into it.
         let (energy, convective_robin_fluxes) = energy_balance(
-            self.mesh, problem.boundary, problem.source, &physical.system, &dofs, candidate,
+            &self.mesh, problem.boundary, problem.source, &physical.system, &dofs, candidate,
         );
         poll(cx, n)?;
         let source_w = finite(energy.source_w)?;
@@ -191,7 +202,7 @@ impl BackwardEuler<'_> {
                 !convective_robin_fluxes.iter().any(|flux| flux.region == patch.region()))
             {
                 let (_, traces) = energy_balance(
-                    self.mesh, &combined_boundary, problem.source, &physical.system, &dofs, candidate,
+                    &self.mesh, &combined_boundary, problem.source, &physical.system, &dofs, candidate,
                 );
                 poll(cx, n)?;
                 Some(traces)
@@ -229,8 +240,11 @@ impl BackwardEuler<'_> {
         )?;
         let energy_residual_j = finite(stored_energy_change_j - dt_s * net_input_w)?;
         poll(cx, n)?;
+        let residual_rounding_j =
+            self.endpoint_rounding_j(&physical.system, old, candidate, dt_s, &dofs)?;
         Ok((EndpointEvaluation {
             residual_norm_j: physical.norm,
+            residual_rounding_j,
             free_dofs: dofs.n(),
             stored_energy_change_j,
             source_w,
@@ -242,6 +256,374 @@ impl BackwardEuler<'_> {
             convective_robin_fluxes,
             combined_boundary,
         }, pointwise.map(|(_, report)| report)))
+    }
+
+    /// The step's admission for a supplied endpoint `temperature`: every
+    /// vertex free and the endpoint as long as `old`.
+    #[cfg(feature = "component")]
+    fn admit_stage(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        old: &[f64],
+        temperature: &[f64],
+        dt_s: f64,
+        config: StepConfig,
+    ) -> Result<DofMap, ConductionError> {
+        let dofs = self.admit_step(cx, problem, old, dt_s, config)?;
+        if !dofs.fixed().is_empty() || temperature.len() != old.len() {
+            return Err(invalid(
+                "a stage endpoint needs every vertex free, one entry each",
+            ));
+        }
+        Ok(dofs)
+    }
+
+    /// The step's nodal residual `C (T - T_old) + dt (K(T) T - b)` [J] at a
+    /// supplied endpoint, by vertex, after the step's own admission: the
+    /// residual whose root `advance` and `advance_nonlinear` solve for. Every
+    /// vertex must be free. Nothing is solved and no gate is applied.
+    ///
+    /// # Errors
+    /// The step's admission; a fixed vertex or a mis-sized endpoint; the
+    /// endpoint assembly's refusals.
+    #[cfg(feature = "component")]
+    pub(crate) fn stage_residual(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        old: &[f64],
+        temperature: &[f64],
+        dt_s: f64,
+        config: StepConfig,
+    ) -> Result<Vec<f64>, ConductionError> {
+        let dofs = self.admit_stage(cx, problem, old, temperature, dt_s, config)?;
+        let endpoint = self.evaluate_endpoint(cx, problem, None, old, temperature, dt_s, &dofs)?;
+        Ok(endpoint.residual)
+    }
+
+    /// The step at a supplied endpoint, a root of [`Self::stage_residual`]
+    /// that another solver found: the owner's energy accounts and gate on
+    /// that field, as its own steps finish. The owner solves nothing, so the
+    /// step's relative residual and Krylov count are zero.
+    ///
+    /// # Errors
+    /// Those of [`Self::stage_residual`]; an endpoint outside the material's
+    /// temperature span; an energy residual over `config`'s tolerance.
+    #[cfg(feature = "component")]
+    pub(crate) fn stage_endpoint(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        old: &[f64],
+        temperature: &[f64],
+        dt_s: f64,
+        config: StepConfig,
+    ) -> Result<StepSolution, ConductionError> {
+        let dofs = self.admit_stage(cx, problem, old, temperature, dt_s, config)?;
+        let endpoint = self.evaluate_endpoint(cx, problem, None, old, temperature, dt_s, &dofs)?;
+        let (system, field) = (&endpoint.system, temperature.to_vec());
+        self.finish_step(
+            cx, problem, None, old, dt_s, config, &dofs, system, field, 0.0, 0,
+        )
+    }
+
+    /// `(C + dt J) v` into `out`, or its transpose when `transpose`, with `J`
+    /// the owner's Newton Jacobian at `temperature`: the derivative of
+    /// [`Self::stage_residual`]. A conductivity independent of temperature
+    /// has no derivative term, and `J` is then the operator `K`.
+    ///
+    /// # Errors
+    /// A mis-sized `v` or `out`; the assembly's refusals, a mis-sized
+    /// `temperature` and a vertex on a knot of a tabulated conductivity
+    /// among them.
+    #[cfg(feature = "component")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_jacobian_apply(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        temperature: &[f64],
+        dt_s: f64,
+        transpose: bool,
+        v: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), ConductionError> {
+        let n = self.mesh.vertex_count();
+        if v.len() != n || out.len() != n {
+            return Err(invalid(
+                "a stage direction and its product need one entry per vertex",
+            ));
+        }
+        let full = self.assemble_stage_jacobian(cx, problem, temperature, dt_s)?;
+        Self::apply_stage_jacobian(cx, &full, transpose, v, out)
+    }
+
+    /// Assemble the monolithic stage Jacobian `C + dt J(T)`.
+    #[cfg(feature = "component")]
+    pub(crate) fn assemble_stage_jacobian(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        temperature: &[f64],
+        dt_s: f64,
+    ) -> Result<Csr, ConductionError> {
+        let jacobian = assemble_jacobian_with_optional_interfaces(
+            cx,
+            &self.mesh,
+            problem.boundary,
+            problem.material,
+            temperature,
+            None,
+            problem.element_materials,
+        )?;
+        Ok(axpy_csr(&self.capacity, 1.0, &jacobian, dt_s))
+    }
+
+    /// Form the constant-conductivity monolithic stage Jacobian `C + dt K`
+    /// from an already-assembled stiffness operator `K`.
+    #[cfg(feature = "component")]
+    pub(crate) fn stage_jacobian_from_operator(&self, linear_k: &Csr, dt_s: f64) -> Csr {
+        axpy_csr(&self.capacity, 1.0, linear_k, dt_s)
+    }
+
+    /// Validate that `temperature` has the mesh vertex count, is finite, and
+    /// lies in the conductivity and sheet-conduction temperature domains —
+    /// the exact validation performed by `assemble_jacobian_with_optional_interfaces`
+    /// for a constant-conductivity body, with zero heap allocation.
+    #[cfg(feature = "component")]
+    pub(crate) fn validate_linear_jacobian_temperature(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        temperature: &[f64],
+    ) -> Result<(), ConductionError> {
+        let n = self.mesh.vertex_count();
+        if temperature.len() != n {
+            return Err(ConductionError::FieldLength {
+                field: "temperature iterate",
+                expected: n,
+                found: temperature.len(),
+            });
+        }
+        for (i, &t) in temperature.iter().enumerate() {
+            if i % 512 == 0 {
+                poll(cx, i)?;
+            }
+            finite(t)?;
+        }
+        for (slot, sheet) in problem.boundary.surface_heat_conduction().iter().enumerate() {
+            if slot % 512 == 0 {
+                poll(cx, slot)?;
+            }
+            for vertex in problem.mesh.boundary()[sheet.boundary_face()].vertices {
+                sheet.temperature_span().check(temperature[vertex as usize])?;
+            }
+        }
+        for (element, tet) in problem.mesh.complex().tets.iter().enumerate() {
+            if element % 512 == 0 {
+                poll(cx, element)?;
+            }
+            let model = match problem.element_materials {
+                Some(materials) => materials.model_for(element)?,
+                None => problem.material,
+            };
+            for &vertex in tet {
+                model.temperature_span().check(temperature[vertex as usize])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a prepared monolithic stage Jacobian `C + dt J` (or its transpose)
+    /// to `v`, writing into `out` with zero heap allocation.
+    #[cfg(feature = "component")]
+    pub(crate) fn apply_stage_jacobian(
+        cx: &Cx<'_>,
+        full: &Csr,
+        transpose: bool,
+        v: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), ConductionError> {
+        let n = full.nrows();
+        if v.len() != n || out.len() != n {
+            return Err(invalid(
+                "a stage direction and its product need one entry per vertex",
+            ));
+        }
+        poll(cx, 0)?;
+        if !transpose {
+            full.spmv(v, out);
+            return Ok(());
+        }
+        out.fill(0.0);
+        for (row, &weight) in v.iter().enumerate() {
+            if row % 512 == 0 {
+                poll(cx, row)?;
+            }
+            let (columns, entries) = full.row(row);
+            for (&column, &entry) in columns.iter().zip(entries) {
+                out[column] += entry * weight;
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation admission for a pure-Neumann, zero-Dirichlet monolithic
+    /// stage call (`ConductionBody`), matching `admit_stage` without allocating
+    /// a `DofMap`.
+    #[cfg(feature = "component")]
+    pub(super) fn admit_pure_neumann_stage(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        old: &[f64],
+        temperature: &[f64],
+        dt_s: f64,
+        config: StepConfig,
+    ) -> Result<(), ConductionError> {
+        poll(cx, 0)?;
+        if !std::ptr::eq(
+            std::ptr::from_ref::<crate::ConductionMesh>(&self.mesh),
+            std::ptr::from_ref(problem.mesh),
+        ) {
+            return Err(invalid("capacity and spatial problem must use the same mesh"));
+        }
+        if !(dt_s.is_finite()
+            && dt_s > 0.0
+            && config.energy_tolerance_j.is_finite()
+            && config.energy_tolerance_j > 0.0
+            && config.linear.tolerance.is_finite()
+            && config.linear.tolerance > 0.0
+            && config.linear.tolerance < 1.0
+            && config.linear.max_iterations > 0)
+        {
+            return Err(invalid(
+                "positive finite step, energy tolerance and Krylov budget required",
+            ));
+        }
+        let n = self.mesh.vertex_count();
+        if old.len() != n {
+            return Err(ConductionError::FieldLength {
+                field: "previous temperature",
+                expected: n,
+                found: old.len(),
+            });
+        }
+        for (i, &t) in old.iter().enumerate() {
+            if i % 512 == 0 {
+                poll(cx, i)?;
+            }
+            finite(t)?;
+        }
+        self.validate_capacity_temperature(cx, old)?;
+        if let Some(materials) = problem.element_materials {
+            materials.validate_for(&self.mesh)?;
+        }
+        if !problem.boundary.dirichlet().is_empty() || temperature.len() != old.len() {
+            return Err(invalid(
+                "a stage endpoint needs every vertex free, one entry each",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Compute the pure-Neumann, zero-source stage residual
+    /// `C (T - T_old) + dt (K (T - T_ref) - load)` using an already-assembled
+    /// constant-conductivity stiffness matrix `linear_k` and caller-owned
+    /// scratch buffers, performing zero heap allocations on warm calls.
+    #[cfg(feature = "component")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_residual_with_operator_scratch(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        linear_k: &Csr,
+        old: &[f64],
+        temperature: &[f64],
+        dt_s: f64,
+        config: StepConfig,
+        load: &[f64],
+        delta: &mut Vec<f64>,
+        storage: &mut Vec<f64>,
+        out_r: &mut [f64],
+    ) -> Result<(), ConductionError> {
+        let n = self.mesh.vertex_count();
+        if out_r.len() != n {
+            return Err(invalid("a residual needs one entry per vertex"));
+        }
+        self.admit_pure_neumann_stage(cx, problem, old, temperature, dt_s, config)?;
+        debug_assert!(matches!(problem.source, ScalarField::Uniform(s) if *s == 0.0));
+        self.validate_capacity_temperature(cx, temperature)?;
+        self.validate_linear_jacobian_temperature(cx, problem, temperature)?;
+        let temperature_reference = temperature.first().copied().unwrap_or(0.0);
+        crate::require_finite("assembly temperature reference", temperature_reference)?;
+
+        delta.clear();
+        delta.reserve(n.saturating_sub(delta.capacity()));
+        for (&t, &o) in temperature.iter().zip(old) {
+            delta.push(finite(t - o)?);
+        }
+        storage.resize(n, 0.0);
+        self.capacity.spmv(delta, storage);
+        poll(cx, 0)?;
+        for (v, out) in out_r.iter_mut().enumerate() {
+            let (columns, entries) = linear_k.row(v);
+            let transport: f64 = columns
+                .iter()
+                .zip(entries)
+                .map(|(&column, &entry)| entry * (temperature[column] - temperature_reference))
+                .sum();
+            let heat_row = finite(transport - load[v])?;
+            *out = finite(storage[v] + dt_s * heat_row)?;
+        }
+        poll(cx, 0)?;
+        Ok(())
+    }
+
+    /// Validate and account for an accepted pure-Neumann, zero-source stage
+    /// endpoint using caller-owned scratch buffers (zero heap allocations on
+    /// warm calls), returning `stored_energy_change_j`. Numerically equivalent
+    /// to [`Self::stage_endpoint`] (bit-identical for disjoint port patches).
+    #[cfg(feature = "component")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_endpoint_stored_change_pure_neumann(
+        &self,
+        cx: &Cx<'_>,
+        problem: ConductionProblem<'_>,
+        old: &[f64],
+        temperature: &[f64],
+        dt_s: f64,
+        config: StepConfig,
+        neumann_out_w: f64,
+        delta: &mut Vec<f64>,
+        applied: &mut Vec<f64>,
+    ) -> Result<f64, ConductionError> {
+        let n = self.mesh.vertex_count();
+        self.admit_pure_neumann_stage(cx, problem, old, temperature, dt_s, config)?;
+        debug_assert!(matches!(problem.source, ScalarField::Uniform(s) if *s == 0.0));
+        self.validate_capacity_temperature(cx, temperature)?;
+        self.validate_linear_jacobian_temperature(cx, problem, temperature)?;
+
+        delta.clear();
+        delta.reserve(n.saturating_sub(delta.capacity()));
+        for (&t, &o) in temperature.iter().zip(old) {
+            delta.push(finite(t - o)?);
+        }
+        applied.resize(n, 0.0);
+        self.capacity.spmv(delta, applied);
+        poll(cx, 0)?;
+        let stored_energy_change_j = sum(applied.iter().copied())?;
+        let net = finite(-neumann_out_w)?;
+        let energy_residual_j = finite(stored_energy_change_j - dt_s * net)?;
+        if energy_residual_j.abs() > config.energy_tolerance_j {
+            return Err(invalid(&format!(
+                "transient energy residual {energy_residual_j} J exceeds {} J",
+                config.energy_tolerance_j
+            )));
+        }
+        poll(cx, 0)?;
+        Ok(stored_energy_change_j)
     }
 }
 

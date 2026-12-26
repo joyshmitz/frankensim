@@ -1671,6 +1671,21 @@ angular power integrals; native scalar/polarized controls exercise shared use.
   a direct-call preview surface, never a production geometry decision.
   Mixed-scene tracing returns `Result`, propagates cancellation and chart
   refusal, and enforces `t_max` uniformly across charts, NURBS, and meshes.
+  The NURBS backend checks the whole outward control box against the original
+  ray parameters through the inclusive cutoff. When work remains after
+  reserving the Newton search, it can also exclude every original knot-span box
+  individually, with bounded cancellation polling and no retained span table.
+  A mixed-scene NURBS miss applies to that finite interval. Standalone
+  positive-ray calls require the same exclusion over the entire positive ray.
+  With opt-in `nurbs-ray-clearance` [F], Newton exhaustion can fall back to
+  the surface's bounded outward segment-distance kernel on the finite ray
+  interval clipped to the whole box. Clearance must strictly exceed the rounding radius of the
+  clipped affine chord. The optional proof uses only surplus work, up to
+  8,388,608 units and 512 KiB of retained payload. It reserves those bytes
+  on the caller's operation lease when present. Unresolved overlap returns
+  `StepLimit` in a scene.
+  Invalid arithmetic or unavailable ordinary partials can refuse evaluation.
+  An admitted Newton witness is numerical.
   `TriMesh` uses Woop/Benthin/Wald shear-space intersections over a
   deterministic median-split BVH with outward-rounded slab pruning;
   `bvh_fingerprint` is a stable diagnostic receipt over its sorted layout.
@@ -13743,3 +13758,56 @@ The native `TriMesh` intersection owner now applies an exact coordinate-hull exc
 A native regression covers all three axis permutations, both departure sides and both windings through accelerated and brute-force traversal. It also retains an actual return to the same mesh only 1e-12 m ahead. The reflected axial-series reference requests a relative-only solve so its unchanged relative photometric assertion is consistent with the requested spectral error budget; the previously omitted analytic tail was within the old absolute spectral allowance. This correction covers exclusions proven by a coordinate separating plane and does not claim a general exact-arithmetic triangle redesign.
 
 Native validation with `tracer,volumes,photometry`: all 20 slab-source tests passed, including the previously rejected oblique reflected histories and the axial return series. The new twelve-configuration geometry regression, all four existing chart-departure/near-blocker tests, the watertight shared-edge test and the inclusive-BVH hit-payload test also passed.
+
+
+### Opt-in Deterministic Binned-SAH + Cache-Oblivious vEB TLAS and BLAS (`tlas_sah`, `TriMesh::new_sah_veb`)
+
+`AnimatedTlas::build_sah_veb`, `AnimatedTlas::build_derived_sah_veb`, `AnimatedTlas::intersect_front_to_back`, and `TriMesh::new_sah_veb` / `new_sah_veb_budgeted` add an opt-in deterministic 16-bin SAH + Morton-clustered cache-oblivious van Emde Boas (vEB) acceleration path while leaving legacy `AnimatedTlas::build`, `TriMesh::new`, and all existing fingerprints untouched.
+
+- `AnimatedTlas::build_sah_veb` preserves every shutter/trajectory/swept-bound admission check, `Cx` cancellation polling, outward slab rounding, and `AnimatedTlas::refit` bottom-up topology compatibility (`parent_idx < child_idx` holds by construction in the vEB layout).
+- Fingerprints for SAH+vEB TLAS instances use the domain-separated tag `TLAS_SAH_VEB_FINGERPRINT_DOMAIN`, and `TriMesh::new_sah_veb` refreshes `bvh_fingerprint` from the vEB layout so replay caches never conflate layouts.
+- `AnimatedTlas::intersect_front_to_back` uses a fixed 64-entry inline stack (with spill fallback) and inclusive `t_enter <= best_t` culling so tie-breaking `(min t, min object_id)` stays bit-identical to `brute_force_intersect`.
+- Every SAH+vEB TLAS build emits `TlasSahCertificate` and falls back deterministically to median splitting when `n < 32` or SAH fails to beat `0.98 * median_baseline_sah_cost`.
+- `tracer::SceneBroadPhase` wires the same deterministic 16-bin SAH + 30-bit Morton + van Emde Boas hierarchy directly into `SceneLighting` at scene admission for scenes with `8..=MAX_TLAS_INSTANCES` bounded primitives (`Mesh`, `Instance(Mesh)`, and shutter-swept `AnimatedInstance(Mesh)`), routing unbounded/chart primitives through `always` and resolving exact-`t` ties through `scene_hit_precedes` in ascending `primitive_index` order so path-tracer, bidirectional (`bdpt`), participating-medium (`scattering`, `volume_emission`), and thermal-surface (`thermal_lighting`) intersection and visibility rays stay bit-identical to linear `intersect_primitives`.
+
+### Coherent-Optics Two-Tone Narrow-Band Work Admission (`frankensim-coherent-optics-admission-oii5b`)
+
+`PreparedCoherentDiffractionExposure` (`crates/fs-render/src/camera/diffraction/coherent/exposure.rs`)
+gates shared positive modal band projection (`PreparedHarmonicBand`) on `group_count >= 3`,
+retaining analytic pairwise shutter kernels (`N*(N+1)/2` contractions per source bank) for
+one- and two-tone exposures even when `fs-fft::harmonic_window` admits two-tone narrow bands
+(`a = pi * df * T / 2 <= 0.5`). All three-tone cancellation-sensitive short-window nulls
+(`short_band`, `exposure_jones_short_window`, `interferometer_short_band`, `shaped_shutter`),
+exact pre-evaluation work budgets, and exact two-tone beat references remain enforced.
+
+### Watertight Matched-Tessellation Fracture Relief and Closed-Interface Dielectric Seam Culling (`frankensim-physika-uplift-root-0vyf4.13`)
+
+`crates/fs-render/src/fracture_surface.rs` (`#![deny(unsafe_code)]`, behind `chart-backends`) plus
+per-triangle render-only optical cull masks on `TriMesh::with_closed_interface_cull` and
+`GeometryInstance::with_closed_interface_cull` implement display-only fracture geometry preparation
+and closed-interface transmissive seam culling:
+
+- **Display-only isolation:** Strictly presentation state (`FRACTURE_SURFACE_IDENTITY_DOMAIN`,
+  disjoint from physical chart/mass/contact identities); never fed back into collision, rigid-body
+  inertia, or continuum mechanics. Procedural morphologies (`Granular`, `FibrousPullout`,
+  `ConchoidalGlass`) emit `NumericalKind::Estimate` receipts and make no mechanical fracture-path
+  claim.
+- **Exact cut-patch pairing (`match_cut_tessellations`):** Verifies exact directed boundary-edge
+  cancellation (`E_a == reverse(E_b)`) across every bonded shard pair, mirrors shard `a`'s cut
+  patch with reversed winding onto shard `b`, tags interior cut triangles with nonzero
+  `neighbor_slot` (`0` = exterior skin), and fails closed (`MismatchedCutBoundary`) on any
+  T-junction or unmatched cut face.
+- **Non-piercing rest-frame relief (`generate_fracture_relief`):** Applies conforming 1-to-4
+  full-shard subdivision within explicit `subdiv_level <= 4` and `max_output_triangles` budgets,
+  strictly pins every exterior-skin vertex to zero displacement, evaluates deterministic
+  cross-ISA (`fs_math::det`, integer-lattice gradient noise) rest-frame relief, and tapers by
+  `d_skin / (d_skin + ||offset||)` against the shared exterior-skin `fs_rep_mesh::Bvh` so
+  `||bounded_offset|| < d_skin` holds strictly (zero exterior poke-through) while opposite
+  mating cut faces remain bitwise coincident. Folded post-displacement triangles refuse fail-closed.
+- **Closed-interface optical culling (`ClosedInterfaceGate`):** Evaluates the rigid-motion-invariant
+  symmetric interface metric `motion = ||t_rel + R_rel * h_b - h_a|| + 2 * acos(|q_rel.w|) * span`
+  against `close_tol_rel * span` (default `1e-5`), skipping optically closed interior dielectric
+  triangles in `TriMesh::intersect_surface_impl` and `intersect_surface_bruteforce` without
+  rebuilding BVHs so intact fractured transmissive glass reproduces monolithic glass radiance
+  with zero internal Fresnel seams while separating shards immediately expose full dielectric
+  reflection/refraction.

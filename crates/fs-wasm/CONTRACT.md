@@ -13,6 +13,17 @@ crates. Layer: **L6 HELM / interface surface**. The crate compiles as an
 
 ## Public types and semantics
 
+The raw aeroacoustic packet accepts either actuator targets or an external
+pressure and opening boundary. `PressureSource` supplies the pressure in Pa
+at every solver substep and receives the supply flow in m³/s once per
+48 kHz frame. Its retarded receiver contribution is observation only.
+A row observer can read all 128 frames while the regular packet retains
+the first frame of every eight. Observer callbacks borrow reusable storage
+for one call and must not re-enter the device. A mid-packet boundary
+refusal invalidates the run. G3 and G5 compare the same external supply
+against the direct duct step, with and without full-rate observations.
+This interface does not certify any particular source or radiation model.
+
 - Root functions in `src/lib.rs` expose deterministic numerical demos:
   sparse Poisson/heat kernels, Chebyshev/Orr-Sommerfeld probes, QMC,
   interval/Taylor arithmetic, forward-mode AD, FFT, eigensolves, and
@@ -88,7 +99,14 @@ crates. Layer: **L6 HELM / interface surface**. The crate compiles as an
    channels retain their original N-row alignment. No local Newmark/fiber
    transcription remains. The original-spectrum fragility diagnostic has one
    level; a failed history or fallible fragility study returns the existing
-   refusal body without publishing a partial campaign.
+   refusal body without publishing a partial campaign. Both Stage 4 seismic
+   fragility (`drift_limit`) and Stage 5 CVaR mass-minimization (`limit`) use
+   the declared standard interstory drift-ratio threshold `0.005` `[m/m]`
+   (Hazus-MH 2.1 AEBM Table 6.3, low-rise RC moment frame `C1L`, High/Moderate/
+   Low Code, Slight structural damage state), never a sample statistic fitted to
+   the ensemble output; if no catalog scale satisfies `limit`, Stage 5 reports
+   honest `NaN` design scalars while retaining `limit`, `beta`, and the CVaR
+   curve.
 7. The browser isosurface is a serialization adapter, not a second polygonizer:
    each indexed `fs-viz` triangle is expanded to three positions plus three
    analytic gradient normals in the documented 18-value block.
@@ -235,8 +253,10 @@ a deterministic `fs-exec::Cx` and poll cancellation through their cold proof
 stages. That scoped context uses `CancelGate::new_clock_free`, so constructing
 it never reads the unsupported `wasm32-unknown-unknown` platform time source;
 its private sentinel request marker is omitted from timestamp accessors and
-latency reports. The browser surface does not yet expose an external
-cancellation handle.
+latency reports. The ORNITHOID e-race registers its candidates with
+`KillRegistry::register_clock_free` for the same reason; `register` reads
+`Instant::now()` per candidate, which traps in the browser. The browser surface
+does not yet expose an external cancellation handle.
 
 ## Unsafe boundary
 
@@ -335,6 +355,15 @@ surface itself remains a build/smoke lane rather than a browser-E2E test suite.
   browser runner or WASM golden exists.
 - No browser performance claim without wasm32 benchmark artifacts.
 - No guarantee that every native crate feature is available in WASM.
+- Tier-2 PDE steppers in `pde.rs` (`topopt_frames`, `wave2d_frames`,
+  `gray_scott_frames`, and `fluid_frames`) are explicitly classified as
+  `teaching toy outside the FrankenSim claim` (`PDE_TEACHING_TOY_CLASSIFICATION`
+  / `PDE_TEACHING_TOY_DISCLOSURES` / `pde_teaching_toy_manifest_json`). While
+  they invoke real pure-Rust linear-algebra and FFT leaves (`fs-sparse`,
+  `fs-fft`), they advance local dimensionless/display constants (such as
+  `E = 1, nu = 0.3`, `buoyancy = 0.12`, `vx * 0.999`, `dens * 0.994`) with no
+  material cards, conservation ledger, or physical accuracy certificate.
+  Verified in `crates/fs-wasm/tests/pde_teaching_toys.rs`.
 
 ## Physical SI laminar vessel studies
 

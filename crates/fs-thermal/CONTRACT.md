@@ -1,5 +1,81 @@
 # fs-thermal contract
 
+## Instantaneous heat at timeline cell ports
+
+`ThermalTimeline::receive_heat_impulse` accepts nonnegative finite joules on
+each existing `cell<id>` heat port, for explicit, backward-Euler and SDIRK2
+timelines. It delegates the state update to `DepositionSimulation::apply_heat_j`:
+the original material resolves sensible and latent storage, while clock,
+scheduled events, mass, geometry, contacts and authored sources stay unchanged.
+Environment and published-temperature ports do not receive impulses.
+
+Delivery temperature is the represented cell energy change divided by its
+original `ThermalLaw::specific_entropy_change_j_kg_k` integral. Missing
+entropy data, invalid material domains, unrepresentable accounts and
+cancellation refuse before publishing a candidate. No heat capacity or
+entropy law is inferred. Rounded-away heat is booked as numerical loss;
+zero represented heat uses the original endpoint temperature. The native
+per-cell and total energy tolerances still apply.
+
+The `impulses` module in `tests/component_temporal_order.rs` checks sensible
+and latent heating on all three drivers, exact preservation of the future
+boundary schedule and source history, subsequent finite-time source
+integration, unsupported ports, domain refusal, missing entropy and
+cancellation. Its phase chart is a manufactured test fixture.
+
+## Purpose and layer
+
+L3 conservative thermal transport and enthalpy histories shared by
+material, mechanical, electrical and spatial solver owners.
+
+## Public types and semantics
+
+`enthalpy::DepositionSimulation` advances finite cells and their thermal
+laws. `component::ThermalTimeline` exposes that owner to the composition
+kernel. `diffusion` owns a conservative finite-cell scalar operator.
+
+## Invariants
+
+Authored sources, boundary exchange and internal transfers retain their
+declared signs and energy accounts. Phase and reservoir histories remain
+part of accepted state.
+
+## Error model
+
+`DepositionError` and the other owner errors report invalid state or
+laws, unsupported temperature domains, unmet convergence or budget
+requirements, and cancellation.
+
+## Determinism class
+
+For replay, use the same initial cell histories, laws, event order,
+schedule, solver and controls on the same build.
+
+## Cancellation behavior
+
+Checkpointed advances call the supplied cancellation check during bounded
+work. Transactional candidates publish only after all end checks pass.
+
+## Unsafe boundary
+
+The workspace denies unsafe Rust for this crate.
+
+## Feature flags
+
+The crate has zero Cargo feature flags.
+
+## Conformance tests
+
+`tests/component_temporal_order.rs`, `tests/batched_exposure.rs` and
+`tests/crystallization_implicit.rs` cover component timing, batched energy
+exchange and phase-kinetic coupling.
+
+## No-claim boundaries
+
+The enthalpy timeline is a control-volume model with supplied conductances
+and cell-uniform states. Continuum geometry, melt flow, and material
+calibration remain separate model obligations.
+
 ## The enthalpy timeline as a composition-kernel Component
 
 `component::ThermalTimeline` puts `DepositionSimulation` behind
@@ -309,6 +385,17 @@ branch or refusing a cancelled trial cannot mutate another branch or consume
 its future births. The original borrowed law identities and lifetimes are
 unchanged; laws remain subject to the existing immutability contract. This
 single-threaded storage introduces no new thread-safety guarantee.
+
+`DepositionSimulation::new_shared` builds the same simulation on laws it keeps
+alive itself (`Rc<dyn ThermalLaw>`), so the simulation is `'static`. A lowering
+can then own its timeline as a Component without leaking the laws. Borrowed
+and shared laws go through one handle and step through the same code.
+fs-system's `thermal_timeline_slice` suite runs on both forms
+(`FS_THERMAL_SHARED_LAWS`). `ConductionObserver::new_shared` and
+`ImplicitConductionGraph::new_shared` do the same for the implicit graph. Laws
+match by address: one `Rc` reaches the simulation, the observer and the graph,
+and an equal law in another `Rc` refuses. Contact, link and boundary laws stay
+borrowed: a shared graph with them needs their shared form too.
 
 The focused regression follows explicit split/replay trajectories through a
 birth, contact and boundary change, cancels after candidate work, retries from
@@ -2384,6 +2471,23 @@ and an explicit admitted enthalpy interval. Physical latent plateaus retain
 zero dT/dh while their conductivity may continue changing with phase inventory.
 The exact endpoint Jacobian differentiates both the temperature difference and
 the half-cell/contact/surface conductance, in cell ENERGY coordinates.
+
+An original reservoir without a geometric conduction binding retains its
+authored total conductance, covered area and independent bath temperature.
+The same native residual, heat and entropy owners apply that conductance once;
+its analytic enthalpy tangent is `-G dT/dh`. No centre-to-face material resistance
+is inferred for this lumped channel. Its area remains excluded from ambient
+exchange even when `G = 0`. Preparation fixes reservoir presence and coverage;
+changed or newly introduced patches refuse on reuse. Existing boundary-event
+admission still applies, including SDIRK2's fixed reservoir conductance.
+Continuous bath histories use the actual stage temperature and the same
+constant-conductance tangent. The common endpoint map also supplies stationary
+anchoring and driven harmonic response. Geometric reservoirs retain their
+existing material/film law, and both kinds may coexist in one graph.
+Focused tests in `conduction/implicit/tests/lumped_reservoirs.rs` compare
+backward Euler and SDIRK2 against independent scalar balances, separate-bath
+entropy, zero-conductance coverage, mixed geometric/lumped exchange, scheduled
+baths, transactional refusal/cancellation, and stationary/harmonic response.
 
 An initially insulating half-cell may have a source-declared one-sided
 conductivity onset. Against a conducting neighbor or a finite boundary film,
@@ -4845,3 +4949,74 @@ bath geometry, frozen schedules, latent energy with zero temperature response,
 formation-datum invariance and input/domain/budget/cancellation refusals.
 They are source-reviewed but not compiled or executed in this session because
 the development executor is disconnected.
+
+## Canonical scalar diffusion operator and finite-cell discretisation (`diffusion`)
+
+`fs_thermal::diffusion` is the single repository-wide data definition for
+scalar diffusion across heat, moisture, species and charge (bead
+`frankensim-rc-1109-root-3gc12.7.3`). Every discretisation (`finite_cell` here,
+P1 tetrahedral FEM in `fs-conduction::diffusion`, and voxel hybrid finite-volume
+in `fs-lbm::conjugate::diffusion`) consumes [`ScalarDiffusionOperator`] and
+cites this section for boundary, source and unit semantics.
+
+- **Conservation law:** `dS(u)/dt + div(J) = q(x, u)` with `J = -K(u) grad u`.
+- **Carriers and SI exponents `(m, kg, s, K, A, mol)`:** `DiffusionCarrier`
+  instantiates `Heat` (`J`, `K`), `Moisture` (dry-basis `kg`, `kg/kg`),
+  `Species` (`mol`, `mol/m^3`), `Charge` (`C`, `V`), and `Custom(DiffusionUnits)`.
+  All derived operator dimensions (`storage_density`, `storage_coeff`,
+  `flux_density`, `flux_coeff`, `source_density`, `transfer_coeff`) are computed
+  algebraically from `(extensive_dims, potential_dims)`.
+- **Canonical outward boundary sign:** Every boundary port on `BoxFace::ALL`
+  (`XMin`, `XMax`, `YMin`, `YMax`, `ZMin`, `ZMax`) expresses normal flux in the
+  **outward** direction `J . n = (-K grad u) . n` (positive leaving `Omega`):
+  - `Dirichlet { potential }`: `u = u_D`.
+  - `Flux { outward_flux }`: `(-K grad u) . n = q_n` (`zero_flux()`, `inward_flux(q_in)`).
+  - `Robin { coefficient, reference_potential }`: `(-K grad u) . n = h (u - u_ref)`, `h >= 0`.
+  - `Contact { conductance, partner_potential }`: `(-K grad u) . n = G_c (u - u_partner)`, `G_c >= 0`.
+  - `Radiation { emissivity, ambient_potential, stefan_boltzmann }`:
+    `(-k grad T) . n = eps * sigma * (T^4 - T_amb^4)`, strictly positive Kelvin;
+    **refused** (`UnsupportedBoundaryForCarrier`) on non-thermal carriers.
+- **Interior contacts:** `FaceContact { cell_a, cell_b, area_resistance }` adds
+  area-specific resistance `R'' >= 0` in series between two adjacent cells.
+- **Finite-cell discretisation (`diffusion::finite_cell`):** Rectilinear
+  `CartesianGrid` (uniform or graded, `(z * ny + y) * nx + x` ordering).
+  Axis-aligned/isotropic laws use conservative two-point finite volumes
+  (harmonic or exact Kirchhoff path integral for `IsotropicTabulated`, series
+  half-cell + surface solves for Robin/Contact/Radiation, `fs-la::tridiagonal`
+  in 1-D and `fs-sparse::direct::SymbolicLdlt` in 2-D/3-D). Full rotated 3x3
+  SPD tensors use the affine-exact Cartesian hybrid finite-volume Schur
+  complement. Steady (`solve_steady`), backward Euler (`advance_backward_euler`)
+  and L-stable SDIRK2 (`advance_sdirk2`) each return an explicit global
+  `ConservationBalance`. No extrapolation occurs outside tabulated knot spans.
+
+## Thermal-domain phase change, port-thermodynamic networks, radiosity enclosures, and PO-2 loss intake (`domain`, `frankensim-ext-thermal-domain-je8y`, `e4.thermal_domain`)
+
+`fs_thermal::domain` (`#![forbid(unsafe_code)]`) adds the remaining thermal-domain
+lanes behind `e4.thermal_domain`:
+
+- **Primary-enthalpy Stefan phase change (`solve_stefan_1d`,
+  `solve_neumann_stefan_root`, `PhaseChangeLane`):** strictly separates exact
+  sharp-plateau `PrimaryEnthalpyInclusion` from explicitly labeled regularized
+  `ApparentHeatCapacityRegularized { half_width_k }`, solving conservative
+  implicit volumetric enthalpy steps and emitting exact wall-flux vs total
+  sensible+latent enthalpy balance receipts alongside analytical Neumann front
+  comparison (`s(t) = 2 lambda sqrt(alpha t)`).
+- **Port-thermodynamic lumped RC thermal networks (`ThermalNetwork`,
+  `ThermalNodeKind::{Storage, LosslessJunction}`, `ThermalConductanceLink`,
+  `ThermalReservoirLink`):** implicit backward-Euler stepping separating finite
+  storage nodes, zero-storage algebraic Kirchhoff junctions, dissipative
+  conductances, and isothermal reservoirs, emitting First-Law energy balance
+  and Second-Law irreversible entropy production (`S_gen >= 0`) receipts while
+  refusing non-positive Kelvin temperatures (`NonPositiveTemperature`).
+- **Nonlinear `T^4` gray-diffuse radiative enclosures (`RadiativeEnclosure::solve_radiosity`):**
+  validates surface areas, emissivities in `(0, 1]`, view-factor reciprocity
+  (`A_i F_ij == A_j F_ji`, refusing `ReciprocityViolated`), and enclosure row
+  sums (`sum_j F_ij == 1`, refusing `EnclosureViolated`), solving exact gray
+  radiosities and global heat balance `sum_i Q_i == 0`.
+- **Parker laser-flash diffusivity recovery (`parker_laser_flash_response`,
+  `recover_laser_flash_diffusivity`)** and **PO-2 `LossOwnershipReceipt` thermal
+  source intake (`reconcile_thermal_loss_intake`):** enforces unique
+  `loss_ledger_id` single ownership across EM, power-converter, tribology, and
+  combustion heat sources (`DuplicateLossOwnership` / `LossCreditMismatch`).
+  Verified by `tests/thermal_domain_e4.rs` and
+  `tests/e2e/new_domains/contributions/je8y/e4.toml`.

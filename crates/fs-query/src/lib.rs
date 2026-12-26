@@ -54,6 +54,36 @@ mod gap;
 mod inflation;
 mod moments;
 mod penetration;
+/// Analytic primitive colliders: shapes, SO(3) poses, contact frames and
+/// pair kernels (bead `frankensim-mujoco-robotics-k6d9k.15`).
+pub mod primitives;
+
+/// Pure-Rust 3D convex hulls, coplanar polygon merging, `polymap` adjacency,
+/// and 4-wide SoA edge blocks (`HullEdgeBlocks4`) for hill-climbing support.
+pub mod hull;
+
+/// Concavity-preserving concave-to-convex mesh decomposition via surface-normal
+/// ray-exit tolerance, reentrant-crease interior-bisector splitting, manifold
+/// shell extraction, and Van Oosterom–Strackee solid-angle cavity pairing
+/// (bead `frankensim-physika-uplift-root-0vyf4.3`).
+pub mod convex_decomp;
+
+/// Shrunk-core Montanari signed-volume GJK and caller-scratch zero-allocation
+/// EPA with packed 3×10-bit vertex indices and degeneracy recovery.
+pub mod gjk_epa;
+
+/// MultiCCD contact-patch clipping (`mjc_multicontact` style) and maximum-area
+/// convex quadrilateral (`hull4`) reduction.
+pub mod multiccd;
+
+/// Analytic smooth primitive SDFs, composite SDF operators, and `octree_sdf` re-export
+/// (bead `frankensim-mujoco-robotics-k6d9k.41`).
+pub mod sdf;
+
+/// Batched shared-origin raycasting with spherical `[az, el]` bounding-angle culling,
+/// analytic/heightfield/mesh-BVH/SDF intersections, 7 optical hazard classes, and
+/// wide-FOV camera ray bundles (bead `frankensim-mujoco-robotics-k6d9k.25`).
+pub mod ray_batch;
 
 pub use axisymmetric::{
     AxisymmetricCurvature, AxisymmetricGapOracle, AxisymmetricNormal, AxisymmetricReach,
@@ -89,12 +119,19 @@ pub use inflation::{ContactInflation, ContactInflationError};
 
 pub use convex::{
     CONVEX_SEPARATION_DEFAULT_ITERATIONS, CONVEX_SEPARATION_MAX_ITERATIONS, ConvexBox,
-    ConvexOrientedBox, ConvexSeparation, ConvexSphere, ConvexSupportMap, convex_separation,
-    convex_separation_with_inflation,
+    ConvexOrientedBox, ConvexSegment, ConvexSeparation, ConvexSphere, ConvexSupportMap,
+    ConvexTriangle, MinkowskiMarginShape, convex_separation, convex_separation_with_inflation,
+    zero_margin_box_rounding_cap,
+};
+pub use convex_decomp::{
+    DEFAULT_DECOMP_MAX_BYTES, DEFAULT_DECOMP_MAX_DEPTH, DEFAULT_DECOMP_MAX_PARTS,
+    DEFAULT_DECOMP_MAX_WORK_UNITS, DecompBudget, DecompConfig, DecompError, DecomposedPart,
+    DecomposedSolid, DecompositionSurfaceFallback, OrientationPolicy, decompose_concave_indexed,
+    decompose_concave_mesh, shell_winding_det, triangle_winding_det,
 };
 pub use moments::{
-    GeometricMoments, MAX_MOMENT_CELLS, MomentEnclosure, SecondMoments, geometric_moments,
-    geometric_moments_with_inflation,
+    GeometricMoments, MAX_MOMENT_CELLS, MeshMoments, MeshMomentsError, MomentEnclosure,
+    SecondMoments, geometric_moments, geometric_moments_with_inflation,
 };
 pub use penetration::{
     CONVEX_PENETRATION_DEFAULT_ITERATIONS, CONVEX_PENETRATION_MAX_ITERATIONS, ConvexOverlapWitness,

@@ -93,6 +93,27 @@ impl AssembledSystem {
             .sum();
         (transport, self.relative_load[vertex])
     }
+
+    /// The smallest [`Self::heat_residual_row`], in W, that a stored field can
+    /// be held to. Temperatures are stored in kelvin, so writing an update back
+    /// moves the row by up to `eps * sum |a| |T|`. The row itself is evaluated on
+    /// temperature differences: one subtraction, one product and the sum of `m`
+    /// terms cost `gamma * (sum |a| |T - T_ref| + |load|)`, `gamma = (m + 3) eps`
+    /// to first order. A bound on arithmetic, not on the assembled entries.
+    pub(crate) fn heat_row_rounding(&self, vertex: usize, temperature: &[f64]) -> f64 {
+        let (columns, entries) = self.operator.row(vertex);
+        let mut stored = 0.0f64;
+        let mut evaluated = self.relative_load[vertex].abs();
+        for (&column, &entry) in columns.iter().zip(entries) {
+            let value = temperature[column];
+            stored = entry.abs().mul_add(value.abs(), stored);
+            evaluated = entry
+                .abs()
+                .mul_add((value - self.temperature_reference).abs(), evaluated);
+        }
+        let terms = (columns.len() as f64 + 3.0) * f64::EPSILON;
+        f64::EPSILON.mul_add(stored, terms / (1.0 - terms) * evaluated)
+    }
 }
 
 /// Already integrated physical tensors from an original constitutive owner.
@@ -281,6 +302,19 @@ pub(crate) fn element_conduction_action(
     )
 }
 
+/// Weak residual load `V · gᵀ_a q` for a constant element flux vector `q`.
+pub(crate) fn element_weak_load(
+    mesh: &ConductionMesh,
+    element: usize,
+    flux: [f64; 3],
+) -> [f64; 4] {
+    element::weak_load(
+        mesh.element_volume(element),
+        &mesh.geometry().grads[element],
+        flux,
+    )
+}
+
 /// Element-mean temperature — for P₁ this IS the exact element average
 /// of the discrete field, not an approximation of it.
 #[must_use]
@@ -293,7 +327,7 @@ pub fn element_temperature(mesh: &ConductionMesh, element: usize, temperature: &
     sum / 4.0
 }
 
-fn conductivity_model<'a>(
+pub(crate) fn conductivity_model<'a>(
     material: &'a ConductivityModel,
     assigned: Option<&'a ElementMaterials>,
     element: usize,
@@ -520,9 +554,12 @@ pub(crate) fn assemble_operator_with_material_tensors(
     }
     source.validate("volumetric source", n)?;
 
-    let mut coo = Coo::new(n, n);
-    let mut load = vec![0.0f64; n];
     let ne = mesh.element_count();
+    // Sixteen element entries per tet and at most nine per Robin face: the
+    // staging buffer is allocated once (coating and interface terms may grow
+    // it).
+    let mut coo = Coo::with_capacity(n, n, 16 * ne + 9 * mesh.boundary().len());
+    let mut load = vec![0.0f64; n];
     let mut start = 0usize;
     while start < ne {
         checkpoint(cx, "assemble-elements", start)?;
@@ -990,9 +1027,11 @@ fn assemble_transport_jacobian(
             found: temperature.len(),
         });
     }
-    let mut coo = Coo::new(n, n);
-    let mut discard = vec![0.0f64; n];
     let ne = mesh.element_count();
+    // Sixteen conduction entries per tet and at most nine per Robin face; the
+    // optional phase, conductivity-derivative and coating terms may grow it.
+    let mut coo = Coo::with_capacity(n, n, 16 * ne + 9 * mesh.boundary().len());
+    let mut discard = vec![0.0f64; n];
     let mut start = 0usize;
     while start < ne {
         checkpoint(cx, "assemble-jacobian", start)?;
@@ -1139,7 +1178,8 @@ pub fn reduce(system: &AssembledSystem, dofs: &DofMap) -> (Csr, Vec<f64>) {
 #[must_use]
 pub fn reduce_matrix_and_lift(matrix: &Csr, dofs: &DofMap) -> (Csr, Vec<f64>) {
     let nf = dofs.n();
-    let mut coo = Coo::new(nf, nf);
+    // The free-free block holds at most every stored entry of `matrix`.
+    let mut coo = Coo::with_capacity(nf, nf, matrix.nnz());
     let mut lift = vec![0.0f64; nf];
     let prescribed = dofs.prescribed();
     for (i, &v) in dofs.free().iter().enumerate() {

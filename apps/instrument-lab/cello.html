@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111718">
+  <title>Bach on a simulated cello · FrankenSim Instrument Lab</title>
+  <meta name="description" content="Hear Bach’s fourth cello suite on wood and gold. Follow the bow hair, vibrating plates and sound field through the Prelude.">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<main>
+  <header>
+    <a href="/#studios" aria-label="FrankenSim instruments">← All instruments</a>
+    <a class="live" href="/cello/play/">Play live · MIDI ↗</a>
+    <span>01 &nbsp; / &nbsp; Bowed strings</span>
+  </header>
+  <section class="repertoire" aria-label="Cello performance">
+    <h1>Cello<span>.</span></h1>
+    <div>
+      <p id="composer">J. S. Bach &nbsp; · &nbsp; BWV 1010</p>
+      <h2 id="piece">Cello Suite No. 4 in E♭ major <i>Prelude</i></h2>
+    </div>
+    <div class="actions">
+      <select id="guide" aria-label="Play a guided passage" hidden disabled>
+        <option value="">Listening guide</option>
+        <option value="1">1 · The opening leap</option>
+        <option value="49">49 · Let the hall ring</option>
+        <option value="61">61 · Two fingers, one bow</option>
+        <option value="81">81 · Two strings together</option>
+        <option value="90">90 · The last descent</option>
+        <option value="91">91 · A rolled chord</option>
+      </select>
+      <button id="switch">Open D₃</button>
+    </div>
+  </section>
+  <section id="materials" hidden aria-label="Compare performances">
+    <button id="material" type="button" aria-pressed="false" disabled>
+      <span class="metal-disc" aria-hidden="true">14K</span>
+      <span id="material-action">What if the entire cello were made out of gold?</span>
+      <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 6h15l-4-4m5 12H3l4 4"/></svg>
+    </button>
+    <button id="shared-bow" type="button" aria-pressed="false" aria-controls="handoff" hidden disabled>
+      <svg width="30" height="24" viewBox="0 0 30 24" stroke="currentColor" fill="none" stroke-width="1.6" aria-hidden="true">
+        <path d="M1 10 29 2M1 13 29 5"/><circle cx="9" cy="15" r="4"/><circle cx="22" cy="11" r="4"/>
+      </svg>
+      Shared bow
+    </button>
+    <div aria-live="polite">
+      <strong id="specimen">Wood</strong><span id="mode-count"></span>
+      <p id="comparison">Experimental · Swap materials at the same point in the Prelude.</p>
+    </div>
+  </section>
+  <section id="handoff" aria-label="Shared bow contacts" hidden>
+    <div>
+      <strong>Bow load by string</strong>
+      <div id="loads" aria-live="off">
+        <span data-wire="2"></span><span data-wire="1"></span><span data-wire="0"></span><span data-wire="3"></span>
+      </div>
+    </div>
+    <div class="audition">
+      <select id="crossing" aria-label="Pause where two strings share the bow"></select>
+      <button id="edge-lift" type="button" hidden title="Pause while both strings bear and one edge lifts on the more heavily loaded string">Edge lift</button>
+      <button id="last-touch" type="button" title="Pause on the last probe with load on the outgoing string">Last touch</button>
+      <button id="lead-in" type="button">Hear crossing</button>
+    </div>
+    <p>Green dots mark contact. Try Slow motion at a late lift to see the first string still pressing after the hand moves on.</p>
+  </section>
+  <div class="bench">
+    <div id="listen-note" hidden>
+      <p></p>
+      <button id="replay-passage">Replay</button>
+      <button id="dismiss-passage" aria-label="Close listening guide">×</button>
+    </div>
+    <section class="transport" aria-label="Playback">
+      <button id="play" disabled>Play</button>
+      <div class="track">
+        <canvas id="wave" aria-hidden="true"></canvas>
+        <input type="range" id="seek" min="0" max="1" value="0" step="1" aria-label="Playback position" disabled>
+      </div>
+      <output id="time">0.000 s</output>
+      <label><select id="rate" aria-label="Playback speed">
+        <option value="1">1×</option><option value=".5">½×</option><option value=".125">⅛×</option>
+      </select></label>
+      <button id="loop" aria-pressed="false">Loop</button>
+    </section>
+    <div id="score" hidden>
+      <div class="measure">
+        <button id="prev-bar" aria-label="Previous bar">‹</button>
+        <select id="bars" aria-label="Go to bar"></select>
+        <button id="next-bar" aria-label="Next bar">›</button>
+      </div>
+      <div id="phrase" aria-hidden="true"></div>
+      <span id="pitch" aria-label="Current pitch">—</span>
+    </div>
+    <div class="listener">
+      <span>Mic at <strong>2.4 metres</strong></span>
+      <div role="group" aria-label="Microphone">
+        <button data-listener="3" aria-pressed="false" title="Two microphones half a metre apart, one for each ear" hidden>Stereo</button>
+        <button data-listener="0" aria-pressed="false">45° left</button>
+        <button data-listener="1" aria-pressed="false">Centre</button>
+        <button data-listener="2" aria-pressed="true">45° right</button>
+      </div>
+    </div>
+    <section class="visual" aria-label="Explore the cello" data-lens="whole">
+      <nav aria-label="Explore the physics">
+        <button data-view="whole" aria-pressed="true">Cello</button>
+        <button data-view="player" id="player-view" aria-pressed="false" hidden>Player</button>
+        <button data-view="modes" id="modes-view" aria-pressed="false">Modes</button>
+        <button data-view="bridge" aria-pressed="false">Bridge</button>
+        <button data-view="power" id="power-view" aria-pressed="false" hidden>Power</button>
+        <button data-view="inside" aria-pressed="false">Cutaway</button>
+        <button data-view="air" aria-pressed="false">Pressure</button>
+        <button data-view="spectrum" aria-pressed="false">Spectrum</button>
+        <button id="wide" aria-label="Wide view" aria-pressed="false" title="Wide view" aria-controls="instrument">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="5" width="20" height="14" rx="2"/>
+            <path d="M15 5v14"/>
+          </svg>
+        </button>
+      </nav>
+      <div class="stage">
+      <canvas id="instrument" aria-label="3D cello. Drag or use arrows to rotate. Right-drag or Shift and arrows to pan. Wheel to zoom. Home to reset." tabindex="0"></canvas>
+      <div class="falloff" aria-hidden="true"></div>
+      <canvas id="forces" aria-hidden="true"></canvas>
+      <svg class="element-marker" aria-hidden="true"><polygon id="triangle"/></svg>
+      <span id="pad-location" aria-hidden="true" hidden></span>
+      <div id="scene-note">Drag to rotate</div>
+      <span class="part left" id="bar" hidden>Bass bar</span>
+      <span class="part right" id="post" hidden>Soundpost</span>
+      <div id="renderer"></div>
+      <span id="preview" hidden>Preview · 0.20 s</span>
+      <button id="bridge-preview" aria-label="Inspect live bridge stress in 3D" title="Inspect peak bridge stress in 3D">
+        <span>Bridge stress <b>↗</b></span>
+        <canvas width="232" height="196" aria-hidden="true"></canvas>
+        <span id="bridge-reading"></span>
+      </button>
+      <div class="camera" role="group" aria-label="Frame the cello">
+        <button id="bow-detail" aria-pressed="false" aria-controls="instrument" hidden>Bow</button>
+        <button id="body" aria-pressed="true" aria-controls="instrument">Body</button>
+        <button id="full" aria-pressed="false" aria-controls="instrument">Full cello</button>
+        <button id="neck" aria-pressed="false" aria-controls="instrument">Neck</button>
+      </div>
+      <div class="zoom" role="group" aria-label="Camera distance">
+        <button id="closer" aria-label="Zoom in">+</button>
+        <button id="farther" aria-label="Zoom out">−</button>
+        <button id="reset-view" aria-label="Reset camera" title="Reset camera (Home)">⟲</button>
+      </div>
+      <div class="hands-camera" role="group" aria-label="Follow the player">
+        <button data-hand="both" aria-pressed="true">Both arms</button>
+        <button data-hand="fingers" aria-pressed="false">Fingerboard</button>
+        <button data-hand="grip" aria-pressed="false">Bow hand</button>
+      </div>
+      <div class="bridge-tools" role="group" aria-label="Bridge inspection">
+        <button id="stress" aria-pressed="true">Stress map</button>
+        <button id="flex" aria-pressed="true">Flex</button>
+        <button id="motion-vectors" title="Show the direction of displacement" aria-pressed="true">Arrows</button>
+        <button id="elements" aria-pressed="false">Raw elements</button>
+      </div>
+      <div class="bridge-load">
+        <div><span>Bridge moment</span><output id="torque">—</output></div>
+        <div><span>Foot pair · est.</span><output id="feet">—</output></div>
+      </div>
+      <div class="power-summary">
+        <div><span>Net bridge power</span><output id="net-power">—</output></div>
+        <div><span>Work so far / full take</span><output id="bridge-work">—</output></div>
+        <span id="power-status" role="status"></span>
+      </div>
+      <div class="mode-tools">
+        <select id="mode" aria-label="Plate modes"><option value="-1">All 16 modes</option></select>
+        <button id="glyphs" aria-pressed="true">Vectors</button>
+        <button id="turn-plate" title="Turn the cello to see the opposite plate">Flip</button>
+        <span id="mode-status" role="status"></span>
+      </div>
+      <div class="mode-scale"><span id="speed-low">Inward</span><i></i><output id="speed-max"></output></div>
+      <div class="map-key">
+        <span id="scale-low"></span><i></i><span id="scale-high"></span>
+      </div>
+      <div class="stress-key">
+        <div>Along the grain <output id="stress-value"></output></div>
+        <div class="stress-scale"><span>−1 MPa</span><i></i><span>+1 MPa</span></div>
+        <div><span class="motion-type">Max displacement</span><output id="deflection"></output></div>
+        <div><span id="probe-kind">Peak element</span><output id="local-stress"></output></div>
+      </div>
+      <div class="mics" aria-label="Choose microphone on the map">
+        <button data-listener="0" aria-label="Left microphone" aria-pressed="false">L</button>
+        <button data-listener="1" aria-label="Centre microphone" aria-pressed="false">C</button>
+        <button data-listener="2" aria-label="Right microphone" aria-pressed="true">R</button>
+      </div>
+      <div class="analysis">
+        <div class="frequency"><span>Strongest component</span><output id="frequency">—</output></div>
+        <div class="spectral-plot"><canvas id="spectrum" aria-label="Spectrogram of pressure at the selected microphone. The vertical line marks the current time."></canvas></div>
+        <label for="tune">Listen near <output id="band">—</output></label>
+        <input type="range" aria-label="Band centre frequency" id="tune" min="0" max="1000" step="1" value="380">
+        <button id="isolate" aria-pressed="false">Solo band</button>
+      </div>
+      <div id="field-status" role="status" hidden></div>
+      <div id="scene-error" role="status">Building the 3D cello…</div>
+      </div>
+      <section class="hands-panel" aria-label="Player mechanics">
+        <div class="hands-controls">
+          <div role="group" aria-label="Anatomy">
+            <button data-tissue="skin" aria-pressed="true">Skin</button>
+            <button data-tissue="tendons" aria-pressed="false">Tendons</button>
+            <button data-tissue="bones" aria-pressed="false">Bones</button>
+          </div>
+          <select id="digit" aria-label="Track a finger">
+            <option value="">Follow contact</option>
+            <optgroup label="Fingerboard">
+              <option value="l0">Left index</option><option value="l1">Left middle</option>
+              <option value="l2">Left ring</option><option value="l3">Left little</option>
+              <option value="l4">Left thumb</option>
+            </optgroup>
+            <optgroup label="Bow">
+              <option value="r0">Right index</option><option value="r1">Right middle</option>
+              <option value="r2">Right ring</option><option value="r3">Right little</option>
+              <option value="r4">Right thumb</option>
+            </optgroup>
+          </select>
+        </div>
+        <div class="touch">
+          <strong><span id="digit-name"></span> <small id="bearing-site"></small></strong>
+          <span>Pad force <output id="pad-force"></output></span>
+          <span>Compression <output id="indent"></output></span>
+          <span id="touch-context"></span>
+        </div>
+        <div class="finger-loads" aria-label="Individual tendon tensions"></div>
+      </section>
+      <div class="lesson">
+        <div id="experiment">
+          <button id="show-forces" aria-pressed="true" aria-controls="forces">Forces</button>
+          <button id="resultant" aria-pressed="true" data-ribbon>Resultant</button>
+          <button id="phase" aria-pressed="false">Phase plots</button>
+          <label class="power-window">Mean over
+            <select id="power-window"><option value="24">24 ms</option><option value="1">1 ms</option></select>
+          </label>
+          <button id="inspect" title="Pause the audio and advance the model at 1/400 speed">Slow motion</button>
+          <button id="rocking" aria-pressed="false">Foot pair only</button>
+          <button id="relief" aria-pressed="true">Relief</button>
+          <output id="distance"></output>
+        </div>
+        <p id="explain">Select a view to follow energy from the bow to the air. Drag to rotate, or use the arrow keys.</p>
+        <p class="controls-help">Drag to rotate · Wheel to zoom · Right-drag to pan · Home to reset</p>
+      </div>
+    </section>
+    <section class="traces" aria-label="Mechanical and acoustic traces">
+      <div class="eyebrow"><span>Force &amp; sound</span><span id="window">24 ms window</span></div>
+      <section class="bow">
+        <div class="reading"><h3>Bow traction</h3><output id="traction">—</output></div>
+        <canvas id="pull" aria-label="Sum of traction across the bow ribbon in newtons"></canvas>
+        <div id="bearing" hidden title="Share of normal force across the hair on the most heavily loaded string">
+          <span>Bridge</span><i></i><output id="balance"></output><span>Fingerboard</span>
+        </div>
+        <div class="figures">
+          <button id="contact" aria-label="Jump to next change in bow contact" title="Next contact change">Contact</button>
+          <span>Load <output id="normal">—</output></span><span>Slip <output id="slip">—</output></span>
+        </div>
+        <div id="hair" hidden>
+          <div class="hair-key">
+            <strong>Bow hair</strong>
+            <span>Grip</span><span>Slip</span><span>Lift</span>
+            <button id="magnify" type="button" aria-pressed="false" hidden>48 kHz</button>
+          </div>
+          <div class="hair-rows">
+            <span>Bridge</span><span>Fingerboard</span>
+            <canvas id="edges" aria-label="Contact along the two edges of the bow hair"></canvas>
+          </div>
+          <div class="hair-step">
+            <output id="edge-state"></output>
+            <button id="less-hair" aria-label="Previous ribbon sample">−</button>
+            <button id="more-hair" aria-label="Next ribbon sample">+</button>
+            <button id="change-hair" aria-label="Next change at either edge">Next change</button>
+          </div>
+          <p id="edge-clock"></p>
+        </div>
+      </section>
+      <section class="bridge">
+        <div class="reading">
+          <h3 id="reaction-heading">Bridge reaction</h3>
+          <select id="quantity" aria-label="String measurement" hidden>
+            <option value="force">String reaction</option>
+            <option value="normal" data-ribbon>Normal reaction</option>
+            <option value="velocity">Notch velocity</option>
+            <option value="heat" data-ribbon>Heat · fingerboard</option>
+            <option value="near" data-ribbon>Heat · bridge</option>
+          </select>
+          <output id="reaction">—</output>
+        </div>
+        <canvas id="link" aria-label="Signed bridge reaction on the selected string in newtons"></canvas>
+        <div class="strings" role="group" aria-label="Inspect a string">
+          <button id="follow" aria-pressed="true" hidden>Auto</button>
+          <button data-string="2" aria-pressed="false">C₂</button>
+          <button data-string="1" aria-pressed="false">G₂</button>
+          <button data-string="0" aria-pressed="true">D₃</button>
+          <button data-string="3" aria-pressed="false">A₃</button>
+        </div>
+      </section>
+      <section class="pressure">
+        <div class="reading"><h3>Sound pressure</h3><output id="pressure">—</output></div>
+        <canvas id="sound" aria-label="Pressure at the selected microphone in pascals"></canvas>
+        <div class="figures"><span><span id="sample-unit">Sample</span> <output id="sample">—</output></span><div class="steps"><button id="back" aria-label="Previous audio sample">−1</button><button id="next" aria-label="Next audio sample">+1</button></div></div>
+      </section>
+    </section>
+  </div>
+  <p id="status" role="status">Loading the cello…</p>
+  <details>
+    <summary>Reading the physics views</summary>
+    <div class="notes">
+      <section><h3>Under the spruce</h3>
+        <p>The bow fittings are illustrations. The bridge is drawn from the mesh that was solved, 11 mm thick at the feet and 2.6 mm at the strings. Stress map colours the same triangles. The curved plates follow the shell nodes.</p>
+        <p>Two ribbons plot the last 24 ms. Follow amber from the contact toward the frog and mint from the bridge toward the nut. Time runs backward from each marker. Height shows signed force against the larger of the local peak and a quarter of that probe’s peak over the recording. The arrows show the instantaneous forces on the string and their physical directions.</p>
+        <p data-ribbon>Resultant shows the bridge reaction on the selected string. The dashed sides are the components parallel and perpendicular to the bow. The solid arrow is their vector sum, and the green reading is its magnitude. Turn Resultant off for the signed parallel component. Selecting Normal reaction shows the perpendicular component alone.</p>
+        <p>On wide screens, turn on Phase plots to pair bow pull with slip speed. <span data-ribbon>The mint plot pairs the selected string’s parallel and perpendicular reactions.</span> The white dot is the current probe. Each axis spans its own positive and negative peak over the preceding 24 ms. Brighter strings carry more RMS reaction on the selected force axis, saturating at 1.5 N.</p>
+        <p>The Bridge view applies the forces at all four notches to 5,144 triangular elements using the selected material. <span data-ribbon>Forces parallel and perpendicular to the hair both contribute to stress along the bridge height.</span> During playback the colour shows 24 ms RMS stress. Pause for tension in gold and compression in blue. The logarithmic colour scale reaches 1 MPa. The small bridge in the Cello view shows the same stresses on the undeformed mesh. Click it to inspect the peak in 3D.</p>
+        <p>Contours interpolate area-weighted averages of adjacent element stresses at each node. Raw elements shows each triangle separately. The outlined triangle follows the peak absolute stress. Click a triangle to follow that element through the score. Click outside it to return to the peak. The readout uses the original element stress in both views. Turn off Stress map to restore the carved bridge, tailpiece and string afterlengths.</p>
+        <p>Flex magnifies the bridge alone. The key gives the largest displacement across 2,850 nodes in nanometres and the display magnification. Arrows show the direction and relative size of the displacement at individual nodes. A 9 mm arrow represents the peak displacement or 40 nm, whichever is larger. During playback the arrows and flex show mean deflection over 24 ms. Pause or use slow motion for instantaneous motion. The static solve holds the feet fixed and omits inertia, tuning preload and changes in grain direction. It cannot predict damage.</p>
+        <p>The Cutaway removes the top. The strings rock the bridge about its feet. Their combined turning effect is the bridge moment. The two gold and blue arrows show the equal and opposite foot forces that would balance this moment on a rigid bridge. They omit the common load on both feet.</p>
+        <p>In Cutaway, the arc shows the sense of the turning moment. Read the last 24 ms around the ring, starting at the treble foot and moving toward the strings. Amber ticks point out for positive torque and blue ticks point in for negative torque. Foot arrows and the arc share a compressed scale. The bass bar runs along the top on the low-string side. The soundpost connects the top to the back on the high-string side.</p>
+      </section>
+      <section><h3>From the body to the air</h3>
+        <p data-ribbon>Modes shows the table and back vibrating under all eight recorded bridge loads. Pick a resonance to follow its contribution to the normal velocity. Dark bands trace quiet regions. In slow motion, amber moves out and blue moves in. The arrows point along the local normal. In playback, arrow length gives RMS speed without direction. Both views share one scale across the plates, updated each frame. The bow is hidden here. The sound still uses the complete model.</p>
+        <p>Pressure shows a slice of air in front of the bridge. The three markers show the directions of the microphones, which stand 2.4 m away and 0.95 m above the bridge. Select one to hear it in both ears. <strong>Stereo</strong> is a pair half a metre apart, either side of the centre one, with a microphone for each ear. Brighter colours show greater pressure over 1 ms. Pause or use silent slow motion to see compression and rarefaction.</p>
+        <p>For Bach, the map interpolates seven direct pressure readings along the one-metre arc. It estimates other distances using travel time and spreading. The picture is least accurate near the body. F-holes only shows the air flowing through both openings, each drawn as a point source. The open D₃ study instead lets you isolate the opposing foot patches.</p>
+        <p>Height and colour show pressure on a square-root scale. Height is exaggerated for visibility. The microphone markers stay on the one-metre arc of the flat sampling plane. Turn off Relief for a flat map. This view excludes reflections. Isolating a source changes only the picture.</p>
+      </section>
+      <section><h3>Reading the colours</h3>
+        <p>In Spectrum, each horizontal band follows a frequency at the selected microphone, or midway between the pair. Gold marks stronger components. The brightest band can be an overtone. The readout gives that component’s wavelength in air at the original speed.</p>
+        <p>Move the slider and turn on Solo band to listen through a band-pass filter. The force traces and spectrum continue to show the original model. Switching views restores full sound. All readings follow the simulation clock, including during slow playback.</p>
+      </section>
+    </div>
+  </details>
+  <details id="music-notes">
+    <summary>How the cello plays Bach</summary>
+    <p class="finding">The opening leaps two octaves from E♭ to E♭. Watch the bow cross from the lowest to the highest string, then select C to see how the low string keeps ringing. Auto follows the bow again.</p>
+    <details id="gold-next-door" hidden><summary>What changes in the gold experiment?</summary>
+      <p>The shell, bridge, bass bar, soundpost, neck, blocks, fingerboard, scroll and all four strings use 14-karat yellow gold. The bow, hair, rosin, air and player stay the same. <a href="./gold/?gold=1">The gold cello has a studio of its own</a>. A wooden cello stands beside it there, played by the same player in the same room. That room and player differ from the ones on this page, so compare gold with wood there.</p>
+    </details>
+    <details id="gold-here"><summary>What changes in the gold experiment?</summary>
+      <p>The shell, bridge, bass bar, soundpost, neck, blocks, fingerboard, scroll and all four strings use 14-karat yellow gold. The bow, hair, rosin, air and player stay the same. Pegs and tailpiece remain ideal supports. The finish is illustrative.</p>
+      <p>Each gold string pulls as hard as the string it replaces. It also bends as easily. A gold core that bends like the original is only 0.48 to 0.61 mm thick and too light, so one close layer of gold wire makes up the weight. A plain wire as heavy as the C string would be 17 times as stiff as its core. Its tenth overtone would sound more than a semitone sharp, and the bow could hardly make such a string repeat. Winding adds weight and hardly any resistance to bending, which is why real bass strings are wound too.</p>
+      <p>At full length a plain A₃ wire would require about 1,252 MPa, above the alloy’s 1,000 MPa tensile strength. The highest string is tuned to E₃ instead. The player stops it farther up the fingerboard to play the same notes. The performance assumes a rigid support for the heavier instrument.</p>
+      <p>The material card uses <a href="https://pxgroup.com/sites/default/files/0314.pdf">PX 0314</a> density and cold-worked strength. Its stiffness is worked out from the alloy’s gold, silver and copper. Thermal properties are estimates. The gold wires change how quickly heat leaves the rosin. Internal friction is assumed. The shell uses a reduced set of shapes that may miss some gold resonances. The model omits sag and failure under load.</p>
+      <p>Both takes use the same score, timing, hall, microphone positions and playback gain per pascal. The gold cello is quieter. Peak shows the largest absolute pressure at any single microphone over the entire Prelude. The meter tracks the selected microphone.</p>
+    </details>
+    <div class="notes">
+      <section><h3>Reading the score</h3>
+        <p>The player follows <a href="https://www.mutopiaproject.org/cgibin/piece-info.cgi?id=518">Andreas Scherer’s Mutopia edition</a>. <span data-ribbon>Bars 29, 32 and 35 use alternate notes as heard in <a href="https://www.youtube.com/watch?v=rnjvtSShi4c">Yo-Yo Ma’s performance</a>. The recording supplies no sound to the simulation.</span> The pitch display uses flats for accidentals.</p>
+        <p>A string rarely speaks at once. Whether the hair catches depends on what is still travelling along the string from the notes before. So the player rehearses each of the 663 bow strokes in place, in the exact state the strings are in at that moment, and tries other weights until the string lets go once in every period. It judges the force at the bridge and never hears the sound. The final performance runs continuously from rest.</p>
+        <p>The hair is stretched along a stick, and the stick follows the hand. That matters more than it looks: if the two ends of the hair were fixed in space, the hair’s own tension would carry about a fifth of the hand’s weight as the string sags, and the string would never feel it. A stick that nothing holds, on the other hand, bounces 11 to 14 times a second. The fingers only have to resist its motion a little to keep it still.</p>
+      <div id="anatomy-notes" hidden>
+        <h3>From tendon to string</h3>
+        <p>Open Player and follow the left hand. When a finger comes down, the skin tightens over a soft pad that keeps yielding under load. The string moves until it meets the ebony. A wave can pass under a light touch and return from a lower finger. In a trill you can see that finger stay in place.</p>
+        <p>The ring follows the pad, even when the hand hides it. Mint means pressure and a dashed ring means lift. On the right, the stick rests across the middle segments of the curled fingers. Compare the pad force with the load measured at the hair as the index and little fingers turn the bow in opposite directions around the thumb.</p>
+        <p>The solver advances each finger at 4 kHz using three linked bones, muscle activation, elastic tendons, joint restraint and a relaxing fat pad. The thumbs use force balance. The display interpolates 200 poses per second. The shoulder and elbow paths are kinematic, and the skin, bones, muscles and tendon paths are anatomical illustrations. Knees and chest touch the cello where the solver lets soft tissue hold it: at both lower ribs and at the upper back. The head, the clothes and the chair are drawn only. The dimensions and playing choices describe a model player.</p>
+      </div>
+        <p>The dot marks a stop on the fingerboard. The amber arrow shows the pull of the bow. The green arrow shows the bridge’s reaction on the selected string. Each uses its own peak scale.</p>
+      </section>
+      <section><h3>Inside the instrument</h3>
+        <p id="single-contact" hidden>This take records the reaction along the bow at each notch. Its stress and rocking estimates use those four forces alone.</p>
+        <div data-ribbon>
+          <p>The hair pushes down as it pulls sideways. The load reading shows how hard the string pushes back. A returning wave can briefly lift the hair clear of the string. Both directions send waves to the bridge. Three of the original strings and all four gold strings also twist.</p>
+          <p>Pause during the first bass note and compare Heat · fingerboard and Heat · bridge. You’re looking at two points across a 13 mm ribbon of hair. The bow tilts toward the fingerboard, so the pressure differs across the ribbon. Sliding heats the rosin and changes its grip. Partial means one point slips while the other holds.</p>
+          <p>Slip follows the fingerboard side of the most heavily loaded string. Choose Heat · bridge to read slip on the other side. Pin a string to watch its temperature above room temperature fall as the bow moves away.</p>
+        </div>
+        <p>Each string moves its own notch along a different bow angle. Select Notch velocity, pause and switch strings. The signed speed shows motion along each string’s bow direction, even when the bow is on another string.</p>
+        <p data-ribbon>Choose Power to follow energy across the bridge. At each notch the simulation multiplies force by velocity along the bow and perpendicular to it, 48,000 times a second. Amber means the string delivers energy to the body. Blue means the body drives the string. Try 1 ms in slow motion to see the direction reverse. The four plots share a vertical scale and show the last 144 ms. Work accumulates from the beginning of the score. It includes energy stored and dissipated in the body as well as sound sent into the air.</p>
+        <p>The original string properties come from Mansour, Percival and <a href="https://doi.org/10.1121/10.0034330">Lampis and colleagues</a>. Both bodies use dimensions and outlines of the <a href="https://www.loc.gov/item/2022560102/">1697 Castelbarco</a> with estimated thicknesses.</p>
+      </section>
+      <section><h3>Hearing the model</h3>
+        <p>Look just below the bridge. Each string continues for another 116 mm to the tailpiece. Nobody bows that short section, but it rings too, and every wave that crosses the bridge comes back from it.</p>
+        <p>The shell solver joins the arched plates, ribs, bridge, bass bar and soundpost. The air inside acts as a spring. As the plates flex, air moves through the f-holes. Each microphone sums waves arriving from the surface and the openings. Motion in opposite directions can cancel at one microphone and reinforce at another.</p>
+        <p>Air moving with the body adds inertia. Pressure on the curved body also redirects sound. Try switching microphones while the low E♭ rings.</p>
+        <p>Every microphone and Spectrum include reflections in a hall with the published size of the Great Hall of <a href="https://mechanicshall.org/renting/">Mechanics Hall</a> in Worcester, Massachusetts: 32.0 × 24.4 × 12.2 m. The cello plays from its wooden thrust stage to rows of empty cushioned seats, as in a recording session. Hard plaster covers the walls and the ceiling, and the floor is timber. Direct sound and echoes cancel in bands only a few hertz wide, different ones at every seat, and a single written note can fall into one. Of 126 places on this stage, the cellist sits at the one that gives back the notes of the Prelude most evenly. The microphones hear equally well in every direction, so more of the hall reaches them than one aimed at the cello would pick up. The hall’s own reverberation was kept out of the calculation and used only to check it. At 1 kHz the computed sound takes 2.1 s to fall by 60 dB. The empty hall is <a href="https://mechanicshall.org/booking/recordings/">said to take just over 2 s</a>. The sound travels in a plain box here. The <a href="https://npgallery.nps.gov/AssetDetail/NRIS/72000152">gallery on three sides and the deep cove</a> count for the sound their surfaces absorb, without their shapes. The Pressure map isolates the direct wave.</p>
+        <p>Choose Neck detail and rotate the instrument. The curved heel meets the top block under the fingerboard. The four strings share one nut. Follow a string to see how its length depends on where it crosses the bridge.</p>
+        <p data-ribbon>The neck and fingerboard bend. End blocks transfer force and torque between the plates. Three soft supports approximate contact with the player. As the plates vibrate, standing waves inside the body push back on the plates and the air in the f-holes. The model retains structural modes up to 10 kHz in wood and 5 kHz in gold. The mechanical traces show 3,000 readings per second.</p>
+        <p data-ribbon>Read the hair from left to right. On the string carrying the greatest load, one edge can grip while the other slips. With independent edge loads it can even lift free. Select a stripe to pause there. When available, 48 kHz lets you step between two mechanical probes. Choose Bow to see the two colored rings at the contact points. Only the rings and the hair chart advance between probes.</p>
+        <p>The simulation runs offline at 48 kHz. Playback drives the 3D scene and the reduced traces in real time. The strip shows the written notes in each bar. <span id="bow-path">The bow path between strings is illustrative.</span> Slow playback also lowers pitch. The separate open D₃ study exposes every solver sample.</p>
+      </section>
+    </div>
+  </details>
+  <details id="stroke-notes" hidden>
+    <summary>How the stroke becomes sound</summary>
+    <p class="finding">The bow drives the D string at about 147 Hz. As the bridge rocks, one foot presses down while the other lifts. Straight ahead, the waves from those motions cancel in this model. At 45° one wave arrives first. Listen for the extra edge in the sound.</p>
+    <div class="notes">
+      <section><h3>Grip and release</h3>
+        <p>The bow loads a 10 mm ribbon of hair. Three contact points can stick and slide independently. The amber arrow shows their combined pull. Slip is bow speed minus string surface speed at the centre, averaged over one sample. Twisting the D string changes that surface speed.</p>
+        <p>Bow position and speed come from <a href="https://zenodo.org/records/10696680">Pàmies-Vilà, Mayer, Matusiak and Chatziioannou</a>, frames 1897–2165 (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). We assigned the stroke to D, held its mean distance from the bridge and prescribed the model’s 1.72 N load before lifting.</p>
+      </section>
+      <section><h3>Listen through the bridge</h3>
+        <p>The bow drives D. Each string pulls against the same maple bridge, which moves the plates and enclosed air. Switch strings to follow the returning force on that string. The bars under the string names compare RMS forces over the visible interval on a common scale. The trace covers each spring and damper. The solver also transfers a correction for omitted modes.</p>
+        <p>Centre plays the compact pressure model. The side positions add the sound from two circular patches of the top plate moving in opposite directions. Their centres are 70.3 mm apart at the bridge feet. We estimated their motion from the simulated string forces and <a href="https://doi.org/10.5281/zenodo.20797149">Pàmies-Vilà and Mayer’s ten maple bridge impacts</a> on a different cello (2026, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>). The response comes from the body accelerometer. The patch sizes and symmetry are assumptions.</p>
+        <p>Each trace has its own scale. The three microphones share one playback gain. Pause and step one sample at a time, or slow the stroke to lower its pitch.</p>
+      </section>
+      <section><h3>What is measured</h3>
+        <p>The shell uses the <a href="https://www.loc.gov/item/2022560102/">1697 Castelbarco</a> outline with composite arching and internal parts. String data come from Mansour, Percival and <a href="https://doi.org/10.1121/10.0034330">Lampis, Mayer and Chatziioannou</a> (<a href="https://doi.org/10.1051/aacus/2024034">2024</a>, CC BY 4.0). G has a separate 700 mm stop, the other strings 690 mm. All have 116 mm behind the bridge.</p>
+        <p>The native solver rendered this experimental take offline. The 3D view replays its probes in real time. Fittings, bow shape and the lifted gap are illustrative. The body is shown at rest. Each arrow uses its trace’s peak scale. This take is separate from the graded clips.</p>
+      </section>
+    </div>
+  </details>
+</main>
+<script type="module" src="./src/cello.ts"></script>
+</body>
+</html>

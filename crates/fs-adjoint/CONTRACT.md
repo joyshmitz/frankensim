@@ -564,3 +564,59 @@ between the two policy passes.
 - Downwash sign convention (Katz & Plotkin) is load-bearing and was
   caught by the analytic envelope during development — the conformance
   test is the regression guard.
+
+## Hybrid adjoint composition, operator-family VJP registry, and gradient evidence gates (`compose`, bead `frankensim-ext-adjoint-composition-easb`)
+
+- `compose::{compose_hybrid_adjoint, run_gradient_evidence_gate,
+  OperatorFamilyRegistry, OperatorVjpStatus, weighted_hodge_star_vjp,
+  sparse_linear_operator_vjp, HybridAdjointOutcome, GradientEvidenceGateReceipt}`:
+  - composes solver-agnostic L1 `fs_ad::saltation::HybridAdjointSchedule`
+    smooth steps and regular isolated saltation jumps WITHOUT depending on
+    `fs-time`;
+  - refuses non-smooth events (grazing, simultaneous, active-set, Zeno,
+    unresolved) with `HybridAdjointOutcome::RefusedNonSmooth`, an explicit
+    excuse, and a recommended generalized/derivative-free fallback — never a
+    silent zero gradient;
+  - registers exact linear VJPs for weighted Hodge star (`state` & `weights`),
+    fixed-mesh winding pairing (`state_cochain`, explicitly excluding
+    `geometry_motion`, `nonlinear_material`, and `time_differentiation` from
+    free linear VJP), and linear transfer operators (`source_field`), and
+    enforces `lint_differentiability_claim` so a solver claiming
+    differentiability without registered VJPs fails closed;
+  - binds primal checkpoint ancestry, operator/event regularity audit logs, and
+    independent central-FD directional checks (`verify_gradient`) into one
+    merge-blocking `GradientEvidenceGateReceipt`.
+- `tests/adjoint_composition.rs` verifies composed bouncing-ball saltation vs
+  central FD through the gate, grazing refusal with explicit excuse, exact VJP
+  dot-product identities, completeness-lint failures (unregistered, excluded
+  non-free input, non-smooth op), and cancellation.
+- `tests/adjoint_composition_e2.rs` (`e2.adjoint_composition`, registered via
+  `tests/e2e/new_domains/contributions/easb/e2.toml`) verifies a multi-event
+  two-bounce coupled saltation trajectory against independent central FD,
+  operator-family VJP identities, bitwise replay determinism, upfront
+  finiteness/length checks on `terminal_cotangent`/`params`/`directions`,
+  length-prefixed content-addressed digests, vacuous-signal refusal, and 4/4
+  hostile refusals.
+
+## Goal-oriented verified QoI interval theorem (`qoi_interval`, bead `frankensim-sj31i.25`)
+
+- `qoi_interval::{QoiTheoremHypotheses, QoiErrorComponents, QoiIntervalReceipt,
+  QoiVerificationVerdict, QoiVerificationReport, Elliptic1dSpec, Certified1dEllipticSolution,
+  assemble_qoi_interval_receipt, verify_qoi_interval_receipt, certify_1d_elliptic_qoi}`:
+  - implements the constant-free Prager–Synge hypercircle goal-oriented enclosure
+    `J(u) in [J(u_h) + Delta_h - E_total, J(u_h) + Delta_h + E_total]` using strictly
+    outward-rounded `fs_ivl::Interval` arithmetic, binding the computable signed correction
+    `Delta_h = (r_p)^T z_h + 0.5 <D_u, D_z>`, equilibrated flux norms, data oscillation,
+    algebraic residual, Neumann-series coefficient uncertainty (`delta_kappa < 1`), and
+    quadrature/nonlinear remainders;
+  - emits `Color::Verified { lo, hi }` ONLY when every required hypothesis in
+    `QoiTheoremHypotheses` is proved, and honestly downgrades to `Color::Estimated` with explicit
+    reasons otherwise;
+  - `verify_qoi_interval_receipt` independently verifies the BLAKE3 `theorem_digest`, recomputes
+    all outward-rounded interval arithmetic without invoking any PDE solver, checks `Color::Verified`
+    payload enclosure, and refuses tampered or hypothesis-deficient `Verified` claims.
+- `tests/qoi_interval_theorem.rs` verifies exact containment against analytical manufactured
+  solutions across mesh refinement, sign-changing functionals, primal- and dual-dominant errors,
+  algebraic stagnation, interval coefficient uncertainty, nonsymmetric/nonlinear hypothesis gates,
+  adversarial tampering, cancellation, budget caps, and bitwise replay determinism.
+

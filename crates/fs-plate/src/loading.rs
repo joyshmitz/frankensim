@@ -14,7 +14,75 @@
 //! the undeformed xy plane, with zero prescribed motion at eliminated DOFs.
 //! This module does not differentiate the moving path or model contact.
 
-use crate::{PlateMesh, PlateModel};
+use crate::{PlateError, PlateMesh, PlateModel};
+
+impl PlateMesh {
+    // One quadrature rule for pressure loads and swept volumes. Retain
+    // element order when evaluating a field directly, even on shared nodes.
+    fn visit_p1_areas(&self, mut add: impl FnMut(usize, f64)) -> Result<(), PlateError> {
+        if self.tris.is_empty() {
+            return Err(PlateError::BadSection {
+                what: "empty integration surface",
+            });
+        }
+        for (element, &tri) in self.tris.iter().enumerate() {
+            let node = |i| {
+                self.nodes.get(i).copied().ok_or(PlateError::BadBoundary {
+                    node: i,
+                    node_count: self.nodes.len(),
+                })
+            };
+            let (x, y) = node(tri[0])?;
+            let (u, v) = node(tri[1])?;
+            let (s, t) = node(tri[2])?;
+            let twice_area = (u - x) * (t - y) - (s - x) * (v - y);
+            let weight = 0.5 * twice_area / 3.0;
+            if !weight.is_finite() || weight <= 0.0 {
+                return Err(PlateError::DegenerateElement {
+                    element,
+                    twice_area,
+                });
+            }
+            for i in tri {
+                add(i, weight);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tributary areas [m²] for a uniform pressure load on a P1 surface.
+    /// The dual dot product with normal velocity gives volume flux [m³/s].
+    ///
+    /// # Errors
+    /// Rejects missing, unreferenced or nonfinite nodes, inverted or
+    /// degenerate triangles and unrepresentable sums.
+    pub fn nodal_areas_m2(&self) -> Result<Vec<f64>, PlateError> {
+        let mut areas = vec![0.; self.nodes.len()];
+        self.visit_p1_areas(|node, area| areas[node] += area)?;
+        if areas.iter().any(|&a| !a.is_finite() || a <= 0.) {
+            return Err(PlateError::BadSection {
+                what: "need a finite positive area at every node",
+            });
+        }
+        Ok(areas)
+    }
+
+    /// Surface integral of a nodal P1 field in mesh order. The field
+    /// may read reduced coordinates and return zero for fixed nodes.
+    /// Multiplying a displacement by these weights gives swept volume.
+    ///
+    /// # Errors
+    /// Rejects missing nodes, nonpositive facets or nonfinite results.
+    pub fn integrate_p1(&self, field: impl Fn(usize) -> f64) -> Result<f64, PlateError> {
+        let mut sum = 0.0;
+        self.visit_p1_areas(|node, area| sum += area * field(node))?;
+        sum.is_finite()
+            .then_some(sum)
+            .ok_or(PlateError::BadSection {
+                what: "nonfinite surface integral",
+            })
+    }
+}
 
 /// Admission bounds, checked before scanning mesh geometry or the DOF map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +187,65 @@ pub struct PlatePatchPoint {
     pub point: [f64; 2],
     /// Strictly positive physical quadrature measure, in square metres.
     pub area_m2: f64,
+}
+
+/// Four equal-area sites on a uniform circular footprint, ordered +x, +y,
+/// −x, −y. The disk has mean x² and y² of R²/4 about its centre, so the
+/// sample radius is R/√2. This integrates polynomials through degree three
+/// on the disk, with no exactness claim across element boundaries.
+///
+/// On a conforming planar mesh, an interior centre and clearance to every
+/// boundary segment suffice even at a concave corner or around a hole.
+/// As for [PlateTraceStencil], mesh topology is the caller's responsibility.
+///
+/// # Errors
+/// Refuses invalid or unrepresentable geometry, insufficient location
+/// budget and disks that touch or cross the boundary. No area is clipped.
+pub fn uniform_disk(
+    mesh: &PlateMesh,
+    centre: [f64; 2],
+    radius_m: f64,
+    budget: PlateLoadBudget,
+) -> Result<[PlatePatchPoint; 4], PlateLoadError> {
+    let area = std::f64::consts::PI * radius_m * radius_m;
+    if !(radius_m > 0.0 && area.is_finite() && area / 4.0 > 0.0) {
+        return Err(PlateLoadError::InvalidPatch("invalid disk area"));
+    }
+    PlateTraceStencil::locate(mesh, centre, budget)?;
+    let [x, y] = centre;
+    for (a, b) in mesh.boundary_edges() {
+        let (x0, y0) = mesh.nodes[a];
+        let (x1, y1) = mesh.nodes[b];
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let length = dx.hypot(dy);
+        let (tx, ty) = (dx / length, dy / length);
+        let (rx, ry) = (x - x0, y - y0);
+        let along = rx * tx + ry * ty;
+        let distance = if along <= 0.0 {
+            rx.hypot(ry)
+        } else if along >= length {
+            (x - x1).hypot(y - y1)
+        } else {
+            (rx * ty - ry * tx).abs()
+        };
+        // Do not infer positive clearance from the point locator's
+        // shared-edge tolerance or from roundoff at a tangent.
+        if !distance.is_finite() || distance - radius_m <= GEOMETRY_TOLERANCE * length {
+            return Err(PlateLoadError::InvalidPatch("disk reaches mesh boundary"));
+        }
+    }
+    let r = radius_m / 2.0_f64.sqrt();
+    let points = [[x + r, y], [x, y + r], [x - r, y], [x, y - r]];
+    if points
+        .iter()
+        .any(|p| *p == centre || p.iter().any(|v| !v.is_finite()))
+    {
+        return Err(PlateLoadError::InvalidPatch("unrepresentable disk sites"));
+    }
+    Ok(points.map(|point| PlatePatchPoint {
+        point,
+        area_m2: area / 4.0,
+    }))
 }
 
 /// Bounds on patch storage and each point's geometry/support-map search.

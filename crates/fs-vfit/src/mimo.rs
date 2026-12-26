@@ -21,22 +21,32 @@
 //!   original model, and every round is re-certified.
 use crate::model::{PoleTerm, RationalModel, normal_pole_reciprocal};
 use crate::passivity::{CertificateClass, PassivityError};
+#[cfg(test)]
+use crate::vf::fixed_sigma_direct;
 use crate::vf::{
     FitOptions, FitReport, VfError, WeightPreset, basis_columns, conjugate_close, initial_poles,
-    magnitude_scale, pole_movement, solve_ls_equilibrated, terms_with_residues,
+    magnitude_scale, pole_movement, solve_ls_equilibrated, solve_relaxed_sigma,
+    terms_with_residues,
 };
 use fs_la::eigen::jacobi_eigh;
 use fs_la::eigen_complex::{EigFailure, eig, lu_complex};
 use fs_la::factor::{Qr, lu, qr};
 use fs_math::{c64::C64, det};
 
+mod band_passivity;
 /// Exact held-input realization of entrywise propagation delays.
 pub mod delayed;
 mod derivatives;
+mod limits;
 /// Shared bounded admission and original exact ZOH runtime for causal loads.
 pub mod load;
+pub use band_passivity::{MimoBandPassivity, MimoBandVerdict, certify_delayed_mimo_band_passivity};
 pub use derivatives::{
     MimoDerivativeError, MimoLaplaceJet, MimoLaplaceParameterJet, MimoParameterDirection,
+};
+pub use limits::{
+    MAX_MIMO_REPAIR_ROUNDS, MimoLimitError, MimoRepairLimits, fit_delayed_mimo_with_limit,
+    repair_delayed_mimo_with_limits,
 };
 
 mod relocation;
@@ -757,23 +767,8 @@ fn relocate_shared(
     let mut rhs = vec![0.0f64; nrows];
     let mean_wt = weights.iter().sum::<f64>() / weights.len() as f64;
     rhs[nrows - 1] = mean_wt * omega.len() as f64;
-    let sample_rows = a[..(nrows - 1) * ncols].to_vec();
-    let mut x = solve_ls_equilibrated(&mut a, nrows, ncols, &rhs);
-    if x.iter().any(|v| !v.is_finite()) {
-        return Err(VfError::SigmaCollapse);
-    }
-    let mut d_tilde = x[ncols - 1];
-    let floor = 1.0e-12_f64;
-    if d_tilde.abs() < floor {
-        // Relaxed VF (Gustavsen 2006, as in vectfit3) does not use a vanishing
-        // sigma direct term: it solves the sample rows again without the
-        // relaxation row, with d_tilde fixed at the floor and its own sign.
-        d_tilde = floor.copysign(d_tilde);
-        x = fixed_sigma_direct(&sample_rows, nrows - 1, ncols, d_tilde);
-        if x.iter().any(|v| !v.is_finite()) {
-            return Err(VfError::SigmaCollapse);
-        }
-    }
+    let x = solve_relaxed_sigma(&mut a, nrows, ncols, &rhs)?;
+    let d_tilde = x[ncols - 1];
     let sigma = crate::model::RationalModel {
         terms: terms_with_residues(terms, &x[..order]),
         d: d_tilde,
@@ -799,21 +794,6 @@ fn relocate_shared(
     let next = conjugate_close(&zeros);
     let movement = pole_movement(terms, &next);
     Ok((next, movement))
-}
-
-/// The relaxed sample rows (`rows x ncols`, `d_tilde`'s column last) solved
-/// with `d_tilde` fixed: the other unknowns, then `d_tilde` itself.
-fn fixed_sigma_direct(sample_rows: &[f64], rows: usize, ncols: usize, d_tilde: f64) -> Vec<f64> {
-    let free = ncols - 1;
-    let mut a = vec![0.0f64; rows * free];
-    let mut rhs = vec![0.0f64; rows];
-    for r in 0..rows {
-        a[r * free..(r + 1) * free].copy_from_slice(&sample_rows[r * ncols..r * ncols + free]);
-        rhs[r] = -d_tilde * sample_rows[r * ncols + free];
-    }
-    let mut x = solve_ls_equilibrated(&mut a, rows, free, &rhs);
-    x.push(d_tilde);
-    x
 }
 
 /// Unconstrained residue pass for one response at fixed poles.
@@ -1383,7 +1363,7 @@ pub fn repair_mimo_passivity(
     model: &MimoModel,
     band: (f64, f64),
 ) -> Result<(MimoModel, MimoRepairReport), PassivityError> {
-    repair_with(model, None, band, None)
+    repair_with(model, None, band, None, MAX_MIMO_REPAIR_ROUNDS)
 }
 
 /// The original residue repair with an explicit working-payload byte budget.
@@ -1403,7 +1383,7 @@ pub fn repair_mimo_passivity_with_budget(
     band: (f64, f64),
     max_working_bytes: usize,
 ) -> Result<(MimoModel, MimoRepairReport), PassivityError> {
-    repair_with(model, None, band, Some(max_working_bytes))
+    repair_with(model, None, band, Some(max_working_bytes), MAX_MIMO_REPAIR_ROUNDS)
 }
 
 /// [`repair_mimo_passivity`] for a delayed model: the same residue QP with
@@ -1416,7 +1396,13 @@ pub fn repair_delayed_mimo_passivity(
     delayed: &DelayedMimoModel,
     band: (f64, f64),
 ) -> Result<(DelayedMimoModel, MimoRepairReport), PassivityError> {
-    let (model, report) = repair_with(&delayed.model, Some(&delayed.delays), band, None)?;
+    let (model, report) = repair_with(
+        &delayed.model,
+        Some(&delayed.delays),
+        band,
+        None,
+        MAX_MIMO_REPAIR_ROUNDS,
+    )?;
     Ok((
         DelayedMimoModel {
             delays: delayed.delays.clone(),
@@ -1431,8 +1417,8 @@ fn repair_with(
     delays: Option<&[f64]>,
     band: (f64, f64),
     max_working_bytes: Option<usize>,
+    max_rounds: usize,
 ) -> Result<(MimoModel, MimoRepairReport), PassivityError> {
-    const MAX_ROUNDS: usize = 12;
     let budget = RepairBudget::new(model, max_working_bytes);
     budget.check(0, 0, 0)?;
     let restore = |m: &MimoModel| DelayedMimoModel {
@@ -1451,7 +1437,7 @@ fn repair_with(
     let base_norm = det::sqrt(base.iter().map(|v| v * v).sum());
     let mut current = model.clone();
     let (mut rows, mut values): (Vec<Vec<f64>>, Vec<f64>) = (Vec::new(), Vec::new());
-    for round in 0..MAX_ROUNDS {
+    for round in 0..=max_rounds {
         let report = check(&current)?;
         if report.passive {
             let x = coords(&current);
@@ -1462,7 +1448,15 @@ fn repair_with(
                     let w = band.0 * det::exp(span * f64::from(i) / 199.0);
                     let (z0, z1) = (eval(model, w), eval(&current, w));
                     let gap: Vec<C64> = z1.iter().zip(&z0).map(|(&a, &b)| a - b).collect();
-                    frobenius(&gap) / frobenius(&z0)
+                    let difference = frobenius(&gap);
+                    let reference = frobenius(&z0);
+                    if difference == 0.0 && reference == 0.0 {
+                        0.0
+                    } else if difference.is_finite() && reference.is_finite() && reference > 0.0 {
+                        difference / reference
+                    } else {
+                        f64::INFINITY
+                    }
                 })
                 .fold(0.0, f64::max);
             return Ok((
@@ -1474,6 +1468,9 @@ fn repair_with(
                     certificate: report,
                 },
             ));
+        }
+        if round == max_rounds {
+            break;
         }
         let mut freqs = report.violation_freqs.clone();
         freqs.extend(&report.crossings);
@@ -1510,7 +1507,7 @@ fn repair_with(
         let x: Vec<f64> = base.iter().zip(&delta).map(|(a, d)| a + d).collect();
         current = with_coords(model, &x);
     }
-    Err(PassivityError::RepairFailed { rounds: MAX_ROUNDS })
+    Err(PassivityError::RepairFailed { rounds: max_rounds })
 }
 
 /// A shared-pole model of the delay-extracted entries:

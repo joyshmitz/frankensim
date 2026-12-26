@@ -290,9 +290,15 @@ if [[ "${#RUN_MAIN}" == "64" ]]; then
   check "JSON twin written next to the ledger"    test -s "${LEDGER_DIR}/${RUN_MAIN}.report.json"
   check "HTML report prints NO-DATA, not numbers, for unmeasured terms" \
     grep -qF 'NO-DATA' "${LEDGER_DIR}/${RUN_MAIN}.report.html"
+  check "HTML report never renders ±NO-DATA" \
+    not_contains "${LEDGER_DIR}/${RUN_MAIN}.report.html" '±NO-DATA'
+  check "HTML report renders Defaults Applied section" \
+    grep -qF '2d. Defaults Applied' "${LEDGER_DIR}/${RUN_MAIN}.report.html"
   check "HTML report carries no fabricated 342.15 literal" \
     not_contains "${LEDGER_DIR}/${RUN_MAIN}.report.html" '342.15'
   check "JSON twin never emits NaN"           not_contains "${LEDGER_DIR}/${RUN_MAIN}.report.json" 'NaN'
+  check "JSON twin carries compact_summary and defaults_applied" \
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("defaults_applied")==[] and all(q.get("compact_summary") and q.get("verdict") for q in d.get("qois",[]))' "${LEDGER_DIR}/${RUN_MAIN}.report.json"
   run_cli package_export 0 -- --json package "${RUN_MAIN}" "${LEDGER}"
   check "package export succeeded"           contains "${ARTIFACT_DIR}/package_export.stdout" '"status":"ok"'
   check "package re-checked by the solver-free checker" contains "${ARTIFACT_DIR}/package_export.stdout" '"checker":"pass"'
@@ -468,6 +474,18 @@ if [[ -n "${RETAIN_RECEIPT}" ]]; then
     else
       BIN_MD5="$(md5 -q "${BINARY}" | cut -c1-16)"
     fi
+    if command -v sha256sum >/dev/null 2>&1; then
+      BIN_SHA256="$(sha256sum "${BINARY}" | awk '{print $1}')"
+    else
+      BIN_SHA256="$(shasum -a 256 "${BINARY}" | awk '{print $1}')"
+    fi
+    XTASK_BIN="${FRANKENSIM_XTASK_BIN:-${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/debug/xtask}"
+    if [[ ! -x "${XTASK_BIN}" ]]; then
+      cargo "${FRANKENSIM_CARGO_BUILD_CMD:-lbuild}" --offline -j "${CARGO_BUILD_JOBS:-4}" -p xtask --bin xtask
+    fi
+    [[ -x "${XTASK_BIN}" ]] || die "missing xtask binary for runtime producer_merkle_root: ${XTASK_BIN}"
+    PRODUCER_MERKLE_JSON="$("${XTASK_BIN}" producer-merkle thermal.conduction-solve)"
+    PRODUCER_MERKLE_ROOT="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); r=d["producer_merkle_root"]; assert len(r)==64, d; print(r)' "${PRODUCER_MERKLE_JSON}")"
     # Per-stage wall-clock comes from the driver's own progress line, which
     # already carries wall_s; the lane used to read those lines only to
     # decide executed-vs-refused and threw the timing away. Recording it
@@ -504,7 +522,7 @@ if [[ -n "${RETAIN_RECEIPT}" ]]; then
     cat > "${RETAIN_RECEIPT}" <<JSON
 {
   "schema": "frankensim-spine-e2e-receipt-v1",
-  "bead": "frankensim-rc-root-q61wp.13",
+  "bead": "frankensim-rc-1109-root-3gc12.29.5",
   "run": {
     "script": "scripts/ci/solve_stage_producers_e2e.sh",
     "profile": "${PROFILE}",
@@ -513,7 +531,9 @@ if [[ -n "${RETAIN_RECEIPT}" ]]; then
     "executed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
     "host_fingerprint": "${HOST_FP}",
     "binary_md5_16": "${BIN_MD5}",
+    "binary_sha256": "${BIN_SHA256}",
     "head_sha": "${HEAD_SHA}",
+    "producer_merkle_root": "${PRODUCER_MERKLE_ROOT}",
     "stage_wall_s_total": ${STAGE_WALL_TOTAL},
     "timing_no_claim": "per-stage solver wall-clock on this host and binary; it is not a user's end-to-end turnaround and does not include import, export, or any human step"
   },
@@ -522,7 +542,7 @@ if [[ -n "${RETAIN_RECEIPT}" ]]; then
   "summary": $(cat "${ARTIFACT_DIR}/summary.json")
 }
 JSON
-    log summary "receipt retained at ${RETAIN_RECEIPT} (HEAD ${HEAD_SHA})"
+    log summary "receipt retained at ${RETAIN_RECEIPT} (HEAD ${HEAD_SHA}, producer_merkle_root ${PRODUCER_MERKLE_ROOT})"
   fi
 fi
 

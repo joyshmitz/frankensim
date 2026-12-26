@@ -14,6 +14,9 @@
 //! 8. Replay Instructions
 
 use fs_blake3::{ContentHash, hash_domain};
+use crate::evidence_scalar::{
+    DominantBudgetTerm, EvidenceScalar, NakedScalarError, NakedScalarViolation, ScalarVerdict,
+};
 use fs_evidence::Color;
 use fs_ladder::ConvergenceResult;
 use fs_uq::{UqResult, UqStatus};
@@ -167,6 +170,51 @@ pub struct ReportProvenance {
     pub mem_budget_bytes: u64,
 }
 
+/// One uncertainty-attribution row derived from `fs_evidence::uncertainty::UncertaintyAttribution`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BudgetAttributionItem {
+    /// Stable human-readable attribution group label.
+    pub group: String,
+    /// `"known"` when a finite conservative half-width is admitted, `"unknown"` otherwise.
+    pub state: String,
+    /// Conservative half-width in the QoI's unit when known.
+    pub half_width: Option<f64>,
+    /// Fraction of the total known budget in `[0, 1]` when known and nonzero.
+    pub share_of_known: Option<f64>,
+    /// Reason recorded for unknown sources (empty for known sources).
+    pub reason: String,
+}
+
+/// One VOI-recommended evidence action for a verdict-flipping unknown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NextActionItem {
+    /// Engineering uncertainty kind keeping the verdict indeterminate.
+    pub unknown: String,
+    /// Minimum adverse magnitude attributed to this unknown by flip analysis.
+    pub required_magnitude: f64,
+    /// Unit shared with the QoI and requirement.
+    pub unit: String,
+    /// Evidence action label or priced action identifier.
+    pub suggested_action: String,
+    /// Named evidence gap retained by the uncertainty budget.
+    pub reason: String,
+}
+
+/// One receipted default surfaced in the report's "Defaults Applied" section
+/// (bead `frankensim-extreal-program-f85xj.17.7`).
+///
+/// An empty `defaults_applied` vector is the goal state for strict
+/// validation-grade runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultAppliedItem {
+    /// Dotted path of the defaulted field.
+    pub field: String,
+    /// Canonical applied value.
+    pub value: String,
+    /// Documented rationale explaining why the default was admissible.
+    pub rationale: String,
+}
+
 /// Comprehensive engineering report data structure.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineeringReport {
@@ -192,6 +240,12 @@ pub struct EngineeringReport {
     pub requirements: Vec<RequirementReportItem>,
     /// Engineering uncertainty budget terms copied from the producer.
     pub budget_terms: Vec<BudgetTermItem>,
+    /// Ranked uncertainty-attribution rows from `fs-evidence`.
+    pub budget_attribution: Vec<BudgetAttributionItem>,
+    /// VOI-recommended next evidence actions from `fs-voi`.
+    pub next_actions: Vec<NextActionItem>,
+    /// Receipted defaults applied during project decode (empty for strict runs).
+    pub defaults_applied: Vec<DefaultAppliedItem>,
     /// Retained stage receipts this report was projected from.
     pub stages: Vec<StageReceiptItem>,
     /// Lineage pointers (project, solution, receipts) by content hash.
@@ -213,6 +267,15 @@ fn html_num(value: f64) -> String {
         format!("{value:.3e}")
     } else {
         format!("{value:.4}")
+    }
+}
+
+/// Format an uncertainty half-width for HTML without producing `±NO-DATA`.
+fn html_plus_minus(value: f64) -> String {
+    if !value.is_finite() {
+        "NO-DATA".to_string()
+    } else {
+        format!("±{}", html_num(value))
     }
 }
 
@@ -253,6 +316,9 @@ impl EngineeringReport {
             replay_command: String::new(),
             requirements: Vec::new(),
             budget_terms: Vec::new(),
+            budget_attribution: Vec::new(),
+            next_actions: Vec::new(),
+            defaults_applied: Vec::new(),
             stages: Vec::new(),
             lineage: Vec::new(),
         }
@@ -283,6 +349,27 @@ impl EngineeringReport {
     #[must_use]
     pub fn with_budget_term(mut self, item: BudgetTermItem) -> Self {
         self.budget_terms.push(item);
+        self
+    }
+
+    /// Add one uncertainty attribution entry.
+    #[must_use]
+    pub fn with_budget_attribution(mut self, item: BudgetAttributionItem) -> Self {
+        self.budget_attribution.push(item);
+        self
+    }
+
+    /// Add one VOI-recommended next evidence action.
+    #[must_use]
+    pub fn with_next_action(mut self, item: NextActionItem) -> Self {
+        self.next_actions.push(item);
+        self
+    }
+
+    /// Add one receipted default applied during project decode.
+    #[must_use]
+    pub fn with_default_applied(mut self, item: DefaultAppliedItem) -> Self {
+        self.defaults_applied.push(item);
         self
     }
 
@@ -379,22 +466,22 @@ impl EngineeringReport {
         let _ = write!(
             html,
             "<tr><td>Code Version</td><td><code>{}</code></td></tr>\n",
-            self.provenance.code_version
+            escape_html(&self.provenance.code_version)
         );
         let _ = write!(
             html,
             "<tr><td>Constellation Lock</td><td><code>{}</code></td></tr>\n",
-            self.provenance.constellation_lock
+            escape_html(&self.provenance.constellation_lock)
         );
         let _ = write!(
             html,
             "<tr><td>Machine Fingerprint</td><td><code>{}</code></td></tr>\n",
-            self.provenance.machine_fingerprint
+            escape_html(&self.provenance.machine_fingerprint)
         );
         let _ = write!(
             html,
             "<tr><td>Units System</td><td>{}</td></tr>\n",
-            self.provenance.units_system
+            escape_html(&self.provenance.units_system)
         );
         let _ = write!(
             html,
@@ -411,25 +498,41 @@ impl EngineeringReport {
 
         // 2. Quantities of Interest & Error Budget
         html.push_str("<h2>2. Quantities of Interest &amp; Error Budget</h2>\n");
-        html.push_str("<table>\n<tr><th>QoI Name</th><th>Nominal Value</th><th>Unit</th><th>Evidence Color</th><th>Discretization</th><th>Uncertainty</th><th>Surrogate</th><th>Total Budget</th></tr>\n");
+        html.push_str("<table>\n<tr><th>QoI Name</th><th>Nominal Value</th><th>Unit</th><th>Evidence Color</th><th>Verdict</th><th>Discretization</th><th>Uncertainty</th><th>Surrogate</th><th>Total Budget</th></tr>\n");
         for q in &self.qois {
             let color_badge = match &q.color {
                 Color::Verified { .. } => "<span class=\"badge badge-verified\">Verified</span>",
                 Color::Validated { .. } => "<span class=\"badge badge-validated\">Validated</span>",
                 Color::Estimated { .. } => "<span class=\"badge badge-estimated\">Estimated</span>",
             };
+            let verdict = self.qoi_verdict(&q.name);
+            let unmeasured = self.qoi_unmeasured_terms(&q.name);
+            let total_cell = if !unmeasured.is_empty() {
+                if q.total_uncertainty_budget.is_finite() && q.total_uncertainty_budget > 0.0 {
+                    format!(
+                        "{} + NO-DATA ({})",
+                        html_plus_minus(q.total_uncertainty_budget),
+                        unmeasured.len()
+                    )
+                } else {
+                    format!("NO-DATA ({} unmeasured)", unmeasured.len())
+                }
+            } else {
+                html_plus_minus(q.total_uncertainty_budget)
+            };
             let _ = write!(
                 html,
-                "<tr><td><strong>{}</strong><br><small>{}</small></td><td>{}</td><td>{}</td><td>{}</td><td>±{}</td><td>±{}</td><td>±{}</td><td><strong>±{}</strong></td></tr>\n",
+                "<tr><td><strong>{}</strong><br><small>{}</small></td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td><strong>{}</strong></td></tr>\n",
                 escape_html(&q.name),
                 escape_html(&q.description),
                 html_num(q.nominal_value),
                 escape_html(&q.unit),
                 color_badge,
-                html_num(q.discretization_error),
-                html_num(q.parameter_uncertainty),
-                html_num(q.surrogate_error),
-                html_num(q.total_uncertainty_budget)
+                verdict.as_str(),
+                html_plus_minus(q.discretization_error),
+                html_plus_minus(q.parameter_uncertainty),
+                html_plus_minus(q.surrogate_error),
+                total_cell
             );
         }
         html.push_str("</table>\n");
@@ -484,6 +587,68 @@ impl EngineeringReport {
                     magnitude,
                     escape_html(&t.reason),
                     escape_html(&t.owner)
+                );
+            }
+            html.push_str("</table>\n");
+        }
+
+        // 2c. Uncertainty Attribution & Recommended Next Actions (VOI)
+        if !self.budget_attribution.is_empty() || !self.next_actions.is_empty() {
+            html.push_str(
+                "<h3>2c. Uncertainty Attribution &amp; Recommended Next Actions (VOI)</h3>\n",
+            );
+            if !self.budget_attribution.is_empty() {
+                html.push_str("<table>\n<tr><th>Source Group</th><th>State</th><th>Conservative Half-Width</th><th>Share of Known</th><th>Notes</th></tr>\n");
+                for a in &self.budget_attribution {
+                    let hw = a.half_width.map_or_else(|| "NO-DATA".to_string(), html_num);
+                    let share = a.share_of_known.map_or_else(
+                        || "—".to_string(),
+                        |s| format!("{:.1}%", s * 100.0),
+                    );
+                    let _ = write!(
+                        html,
+                        "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                        escape_html(&a.group),
+                        escape_html(&a.state),
+                        hw,
+                        share,
+                        escape_html(&a.reason)
+                    );
+                }
+                html.push_str("</table>\n");
+            }
+            if !self.next_actions.is_empty() {
+                html.push_str("<table>\n<tr><th>Flipping Unknown</th><th>Flip Threshold</th><th>Unit</th><th>Suggested Action</th><th>Gap Reason</th></tr>\n");
+                for act in &self.next_actions {
+                    let _ = write!(
+                        html,
+                        "<tr><td><code>{}</code></td><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>\n",
+                        escape_html(&act.unknown),
+                        html_num(act.required_magnitude),
+                        escape_html(&act.unit),
+                        escape_html(&act.suggested_action),
+                        escape_html(&act.reason)
+                    );
+                }
+                html.push_str("</table>\n");
+            }
+        }
+
+        // 2d. Defaults Applied (No-Silent-Defaults Receipt)
+        html.push_str("<h3>2d. Defaults Applied (No-Silent-Defaults Receipt)</h3>\n");
+        if self.defaults_applied.is_empty() {
+            html.push_str(
+                "<p class=\"muted\">None — zero defaults applied (strict validation-grade declaration).</p>\n",
+            );
+        } else {
+            html.push_str("<table>\n<tr><th>Field</th><th>Applied Value</th><th>Rationale</th></tr>\n");
+            for d in &self.defaults_applied {
+                let _ = write!(
+                    html,
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}</td></tr>\n",
+                    escape_html(&d.field),
+                    escape_html(&d.value),
+                    escape_html(&d.rationale)
                 );
             }
             html.push_str("</table>\n");
@@ -682,7 +847,7 @@ impl EngineeringReport {
             json,
             "  \"schema\": \"frankensim.report.engineering.v1\",\n"
         );
-        let _ = write!(json, "  \"run_id\": \"{}\",\n", self.run_id);
+        let _ = write!(json, "  \"run_id\": \"{}\",\n", escape_json(&self.run_id));
         let _ = write!(
             json,
             "  \"project_name\": \"{}\",\n",
@@ -694,22 +859,22 @@ impl EngineeringReport {
         let _ = write!(
             json,
             "    \"code_version\": \"{}\",\n",
-            self.provenance.code_version
+            escape_json(&self.provenance.code_version)
         );
         let _ = write!(
             json,
             "    \"constellation_lock\": \"{}\",\n",
-            self.provenance.constellation_lock
+            escape_json(&self.provenance.constellation_lock)
         );
         let _ = write!(
             json,
             "    \"machine_fingerprint\": \"{}\",\n",
-            self.provenance.machine_fingerprint
+            escape_json(&self.provenance.machine_fingerprint)
         );
         let _ = write!(
             json,
             "    \"units_system\": \"{}\",\n",
-            self.provenance.units_system
+            escape_json(&self.provenance.units_system)
         );
         let _ = write!(json, "    \"rng_seed\": {},\n", self.provenance.rng_seed);
         let _ = write!(
@@ -735,18 +900,25 @@ impl EngineeringReport {
                 Color::Validated { .. } => "Validated",
                 Color::Estimated { .. } => "Estimated",
             };
+            let verdict = self.qoi_verdict(&q.name);
+            let compact = self
+                .qoi_to_evidence_scalar(q)
+                .map(|s| s.render_compact_inline())
+                .unwrap_or_else(|_| "INVALID-SCALAR".to_string());
             let _ = write!(
                 json,
-                "    {{\"name\": \"{}\", \"value\": {}, \"unit\": \"{}\", \"color\": \"{}\", \"discretization_error\": {}, \"parameter_uncertainty\": {}, \"surrogate_error\": {}, \"total_budget\": {}, \"source_root\": \"{}\"}}",
+                "    {{\"name\": \"{}\", \"value\": {}, \"unit\": \"{}\", \"color\": \"{}\", \"verdict\": \"{}\", \"discretization_error\": {}, \"parameter_uncertainty\": {}, \"surrogate_error\": {}, \"total_budget\": {}, \"source_root\": \"{}\", \"compact_summary\": \"{}\"}}",
                 escape_json(&q.name),
                 json_num(q.nominal_value),
                 escape_json(&q.unit),
                 color_str,
+                verdict.as_str(),
                 json_num(q.discretization_error),
                 json_num(q.parameter_uncertainty),
                 json_num(q.surrogate_error),
                 json_num(q.total_uncertainty_budget),
-                escape_json(&q.source_root)
+                escape_json(&q.source_root),
+                escape_json(&compact)
             );
         }
         json.push_str("\n  ],\n");
@@ -797,6 +969,68 @@ impl EngineeringReport {
             );
         }
         json.push_str("\n  ],\n");
+
+        // Uncertainty attribution (omitted when empty for schema backward compatibility)
+        if !self.budget_attribution.is_empty() {
+            json.push_str("  \"budget_attribution\": [\n");
+            for (i, a) in self.budget_attribution.iter().enumerate() {
+                if i > 0 {
+                    json.push_str(",\n");
+                }
+                let hw = a.half_width.map_or_else(|| "null".to_string(), json_num);
+                let share = a.share_of_known.map_or_else(|| "null".to_string(), json_num);
+                let _ = write!(
+                    json,
+                    "    {{\"group\": \"{}\", \"state\": \"{}\", \"half_width\": {}, \"share_of_known\": {}, \"reason\": \"{}\"}}",
+                    escape_json(&a.group),
+                    escape_json(&a.state),
+                    hw,
+                    share,
+                    escape_json(&a.reason)
+                );
+            }
+            json.push_str("\n  ],\n");
+        }
+
+        // VOI-recommended next actions (omitted when empty for schema backward compatibility)
+        if !self.next_actions.is_empty() {
+            json.push_str("  \"next_actions\": [\n");
+            for (i, act) in self.next_actions.iter().enumerate() {
+                if i > 0 {
+                    json.push_str(",\n");
+                }
+                let _ = write!(
+                    json,
+                    "    {{\"unknown\": \"{}\", \"required_magnitude\": {}, \"unit\": \"{}\", \"suggested_action\": \"{}\", \"reason\": \"{}\"}}",
+                    escape_json(&act.unknown),
+                    json_num(act.required_magnitude),
+                    escape_json(&act.unit),
+                    escape_json(&act.suggested_action),
+                    escape_json(&act.reason)
+                );
+            }
+            json.push_str("\n  ],\n");
+        }
+
+        // Receipted defaults applied during decode (always present; empty = strict validation-grade)
+        json.push_str("  \"defaults_applied\": [");
+        if !self.defaults_applied.is_empty() {
+            json.push('\n');
+            for (i, d) in self.defaults_applied.iter().enumerate() {
+                if i > 0 {
+                    json.push_str(",\n");
+                }
+                let _ = write!(
+                    json,
+                    "    {{\"field\": \"{}\", \"value\": \"{}\", \"rationale\": \"{}\"}}",
+                    escape_json(&d.field),
+                    escape_json(&d.value),
+                    escape_json(&d.rationale)
+                );
+            }
+            json.push_str("\n  ");
+        }
+        json.push_str("],\n");
 
         // Stage receipts
         json.push_str("  \"stages\": [\n");
@@ -1020,6 +1254,185 @@ impl EngineeringReport {
         let html = self.render_html();
         hash_domain("org.frankensim.report.engineering.v1", html.as_bytes())
     }
+
+    fn qoi_verdict(&self, qoi_name: &str) -> ScalarVerdict {
+        let mut verdicts = self
+            .requirements
+            .iter()
+            .filter(|r| r.qoi == qoi_name)
+            .map(|r| ScalarVerdict::from_outcome(&r.outcome));
+        let Some(first) = verdicts.next() else {
+            return ScalarVerdict::Unassessed;
+        };
+        // Worst-case composition across requirements targeting the same QoI:
+        // Refused > Fail > Indeterminate > Pass > Unassessed.
+        verdicts.fold(first, |acc, next| match (acc, next) {
+            (ScalarVerdict::Refused, _) | (_, ScalarVerdict::Refused) => ScalarVerdict::Refused,
+            (ScalarVerdict::Fail, _) | (_, ScalarVerdict::Fail) => ScalarVerdict::Fail,
+            (ScalarVerdict::Indeterminate, _) | (_, ScalarVerdict::Indeterminate) => {
+                ScalarVerdict::Indeterminate
+            }
+            (ScalarVerdict::Pass, _) | (_, ScalarVerdict::Pass) => ScalarVerdict::Pass,
+            (ScalarVerdict::Unassessed, ScalarVerdict::Unassessed) => ScalarVerdict::Unassessed,
+        })
+    }
+
+    fn qoi_unmeasured_terms(&self, qoi_name: &str) -> Vec<String> {
+        let mut missing: Vec<String> = self
+            .budget_terms
+            .iter()
+            .filter(|t| t.qoi == qoi_name && (t.state == "no-data" || t.value.is_none()))
+            .map(|t| t.kind.clone())
+            .collect();
+        if missing.is_empty() {
+            for r in self.requirements.iter().filter(|r| r.qoi == qoi_name) {
+                for term in &r.unmeasured_terms {
+                    if !missing.contains(term) {
+                        missing.push(term.clone());
+                    }
+                }
+            }
+        }
+        missing
+    }
+
+    fn qoi_to_evidence_scalar(&self, q: &QoiReportItem) -> Result<EvidenceScalar, NakedScalarError> {
+        let verdict = self.qoi_verdict(&q.name);
+        let unmeasured = self.qoi_unmeasured_terms(&q.name);
+        let dominant = if !unmeasured.is_empty() {
+            let known_sum = [
+                q.discretization_error,
+                q.parameter_uncertainty,
+                q.surrogate_error,
+            ]
+            .into_iter()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .sum::<f64>();
+            let known = if q.total_uncertainty_budget.is_finite() && q.total_uncertainty_budget > 0.0
+            {
+                Some(q.total_uncertainty_budget)
+            } else if known_sum > 0.0 {
+                Some(known_sum)
+            } else {
+                None
+            };
+            DominantBudgetTerm::Unmeasured {
+                missing_terms: unmeasured,
+                known_half_width: known,
+            }
+        } else if q.total_uncertainty_budget.is_finite() && q.total_uncertainty_budget > 0.0 {
+            let mut best_kind = "total";
+            let mut best_val = 0.0_f64;
+            for (kind, v) in [
+                ("discretization", q.discretization_error),
+                ("parameters", q.parameter_uncertainty),
+                ("surrogate", q.surrogate_error),
+            ] {
+                if v.is_finite() && v > best_val {
+                    best_val = v;
+                    best_kind = kind;
+                }
+            }
+            DominantBudgetTerm::Measured {
+                kind: best_kind.to_string(),
+                half_width: q.total_uncertainty_budget,
+            }
+        } else if let Color::Verified { lo, hi } = q.color
+            && lo.is_finite()
+            && hi.is_finite()
+            && hi >= lo
+        {
+            let half = 0.5 * (hi - lo);
+            if half == 0.0 {
+                DominantBudgetTerm::ExactZero
+            } else {
+                DominantBudgetTerm::Measured {
+                    kind: "verified-enclosure".to_string(),
+                    half_width: half,
+                }
+            }
+        } else {
+            DominantBudgetTerm::Unmeasured {
+                missing_terms: vec!["unquantified-budget".to_string()],
+                known_half_width: None,
+            }
+        };
+        EvidenceScalar::try_new(
+            q.name.clone(),
+            q.nominal_value,
+            q.unit.clone(),
+            q.color.clone(),
+            dominant,
+            verdict,
+            q.source_root.clone(),
+        )
+    }
+
+    /// Project every QoI row into a validated compact [`EvidenceScalar`].
+    pub fn evidence_scalars(&self) -> Result<Vec<EvidenceScalar>, NakedScalarError> {
+        self.qois
+            .iter()
+            .map(|q| self.qoi_to_evidence_scalar(q))
+            .collect()
+    }
+
+    /// Fail-closed audit proving that no QoI in this engineering report leaks
+    /// as a naked scalar lacking unit, provenance, uncertainty/NO-DATA status,
+    /// or non-finite values (bead `frankensim-extreal-program-f85xj.8.7`).
+    ///
+    /// # Errors
+    /// Returns every naked-scalar violation found across QoI items.
+    pub fn audit_no_naked_scalars(&self) -> Result<(), Vec<NakedScalarViolation>> {
+        let mut violations = Vec::new();
+        for (idx, q) in self.qois.iter().enumerate() {
+            let surface = format!("engineering_report.qois[{idx}] ({})", q.name);
+            if !q.nominal_value.is_finite() {
+                violations.push(NakedScalarViolation {
+                    surface: surface.clone(),
+                    code: "non-finite-nominal",
+                    detail: "QoI nominal value must be finite".into(),
+                });
+            }
+            if q.unit.trim().is_empty() {
+                violations.push(NakedScalarViolation {
+                    surface: surface.clone(),
+                    code: "blank-unit",
+                    detail: "QoI must declare a physical unit".into(),
+                });
+            }
+            if q.source_root.trim().is_empty() {
+                violations.push(NakedScalarViolation {
+                    surface: surface.clone(),
+                    code: "blank-source-root",
+                    detail: "QoI must carry a non-blank provenance/budget source_root".into(),
+                });
+            }
+            // Reject a zero total budget claimed on an Estimated QoI without unmeasured NO-DATA terms.
+            if matches!(q.color, Color::Estimated { .. })
+                && q.total_uncertainty_budget.is_finite()
+                && q.total_uncertainty_budget == 0.0
+                && self.qoi_unmeasured_terms(&q.name).is_empty()
+            {
+                violations.push(NakedScalarViolation {
+                    surface: surface.clone(),
+                    code: "estimated-zero-budget",
+                    detail: "Estimated QoI claims zero total budget without Verified proof or NO-DATA terms".into(),
+                });
+            }
+            if let Err(err) = self.qoi_to_evidence_scalar(q) {
+                violations.push(NakedScalarViolation {
+                    surface,
+                    code: "invalid-evidence-scalar",
+                    detail: err.to_string(),
+                });
+            }
+        }
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
 }
 
 fn escape_html(input: &str) -> String {
@@ -1046,6 +1459,9 @@ fn escape_json(input: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             _ => out.push(ch),
         }
     }

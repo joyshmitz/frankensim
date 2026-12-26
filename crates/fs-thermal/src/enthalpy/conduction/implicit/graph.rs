@@ -39,8 +39,9 @@ pub(super) enum LinearTopology {
     Graph(ImplicitConductionLinearControls),
 }
 
-/// Branched, cyclic or disconnected fixed-mass thermal networks. All links and
-/// reservoirs must have original geometric/material conduction bindings.
+/// Branched, cyclic or disconnected fixed-mass thermal networks. All links
+/// have original geometric/material conduction bindings. Reservoirs retain
+/// authored total conductance unless explicitly bound to geometric conduction.
 /// Parallel interfaces and asymmetric covered areas retain their original
 /// meaning. No connectivity or cell ordering is inferred from numeric IDs.
 ///
@@ -51,6 +52,28 @@ pub(super) enum LinearTopology {
 /// cyclic graphs use zero-fill ILU. Unsafe factors retain diagonal scaling.
 pub struct ImplicitConductionGraph<'a> {
     inner: ImplicitConductionChain<'a>,
+}
+impl ImplicitConductionGraph<'static> {
+    /// [`Self::new`] for laws the graph keeps alive itself, so a timeline
+    /// on it borrows nothing. Each caloric and conductivity law is matched by
+    /// address: give the `Rc`s the shared simulation and `conduction` hold.
+    /// Contact, link and boundary laws stay borrowed, so `'static` here: a
+    /// shared graph with them needs the shared form of those maps too.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_shared(
+        thermal: &DepositionSimulation<'_>,
+        conduction: &ConductionObserver<'static>,
+        laws: &[(MaterialId, Rc<dyn ImplicitConductionLaw>)],
+        linear: ImplicitConductionLinearControls,
+        checkpoint: impl FnMut() -> Result<(), DepositionError>,
+    ) -> Result<Self, ImplicitConductionError> {
+        let laws = laws
+            .iter()
+            .map(|(id, law)| (*id, LawRef::Shared(Rc::clone(law))));
+        Self::build(thermal, conduction, laws.collect(), linear, checkpoint)
+    }
 }
 impl<'a> ImplicitConductionGraph<'a> {
     /// Conserve each closed component's original stored energy at common T.
@@ -287,6 +310,17 @@ impl<'a> ImplicitConductionGraph<'a> {
         linear: ImplicitConductionLinearControls,
         checkpoint: impl FnMut() -> Result<(), DepositionError>,
     ) -> Result<Self, ImplicitConductionError> {
+        let laws = laws.iter().map(|&(id, law)| (id, LawRef::Borrowed(law)));
+        Self::build(thermal, conduction, laws.collect(), linear, checkpoint)
+    }
+
+    fn build(
+        thermal: &DepositionSimulation<'_>,
+        conduction: &ConductionObserver<'a>,
+        laws: Vec<(MaterialId, LawRef<'a, dyn ImplicitConductionLaw + 'a>)>,
+        linear: ImplicitConductionLinearControls,
+        checkpoint: impl FnMut() -> Result<(), DepositionError>,
+    ) -> Result<Self, ImplicitConductionError> {
         if linear.restart == 0
             || linear.restart > 128
             || linear.maximum_cycles_per_solve == 0
@@ -299,7 +333,7 @@ impl<'a> ImplicitConductionGraph<'a> {
             ));
         }
         Ok(Self {
-            inner: ImplicitConductionChain::prepare(
+            inner: ImplicitConductionChain::bind(
                 thermal,
                 conduction,
                 laws,

@@ -13,7 +13,7 @@
 
 use super::*;
 use fs_material::fluid_acoustics::thermoviscous::ThermoviscousFluidState;
-use fs_phs::{MAX_ZK_DIFFUSIVE_POLES, ZkDiffusive, ZkDiffusiveTerm};
+use fs_phs::{MAX_ZK_DIFFUSIVE_POLES, ZkDiffusive, ZkDiffusiveBasis, ZkDiffusiveTerm};
 
 mod update;
 
@@ -79,8 +79,8 @@ pub struct DgWallAdmission {
 }
 
 #[derive(Debug, Clone)]
-struct WallChannel {
-    field_start: usize,
+pub(in crate::dg) struct WallChannel {
+    pub(in crate::dg) field_start: usize,
     /// Original physical quadrature point and radius identify a fixed section.
     point_m: f64,
     radius_m: f64,
@@ -88,9 +88,9 @@ struct WallChannel {
     /// compliance. The retained dimensionless Jacobi weight is gas-independent.
     storage_root: f64,
     /// sqrt(w*m) M^(-1/2) phi; m is C0 or L0, not a damping fit.
-    projection: Vec<f64>,
-    drag_per_s: f64,
-    terms: Vec<ZkDiffusiveTerm>,
+    pub(in crate::dg) projection: Vec<f64>,
+    pub(in crate::dg) drag_per_s: f64,
+    pub(in crate::dg) terms: Vec<ZkDiffusiveTerm>,
     memory_start: usize,
 }
 
@@ -112,6 +112,10 @@ pub(in crate::dg) struct SpatialViscothermal {
 }
 
 impl SpatialViscothermal {
+    pub(in crate::dg) fn channels(&self) -> &[WallChannel] {
+        &self.channels
+    }
+
     /// Original velocity projections with the first flow coordinate of their
     /// element, drag, series arms and memory offsets: every element's points.
     /// Thermal channels remain separate, including after molecular replacement.
@@ -212,8 +216,8 @@ impl DgDuct {
     }
 
     /// As [`Self::with_spatial_viscothermal`], but `resolution.poles_per_field` is a CEILING:
-    /// every wall quadrature point takes the smallest pole count, at most the ceiling, at which
-    /// its own local radius and gas resolve the declared band to the declared error.
+    /// every wall quadrature point searches for the smallest Jacobi pole count, at most the
+    /// ceiling, at which its own radius and gas resolve the declared band to the declared error.
     ///
     /// A fixed count must be the widest section's need at every point, and a pole's decay rate
     /// grows as the square of its index over the radius squared, so the thin sections then carry
@@ -222,14 +226,16 @@ impl DgDuct {
     /// second at its 0.87 mm reed end; 10 poles resolve that radius). The count is found by
     /// walking from the previous point's count, down while one fewer still resolves and up while
     /// it does not, which is the smallest count when resolution is monotone in the count; every
-    /// law kept is one the exact Bessel owner accepted at its own count. The admission still
+    /// law kept is one the exact Bessel owner accepted at its own count. If the Jacobi search
+    /// cannot admit the band, also try the fitted 19-pole spectrum when the ceiling permits it.
+    /// This keeps its fast decay rates out of otherwise resolved Jacobi points. The admission
     /// reports the supplied ceiling as `resolution` and the actual state as `memory_dofs`.
     ///
     /// The live gas refresh rebuilds with a fixed count and refuses a duct attached this way.
     ///
     /// # Errors
-    /// As [`Self::with_spatial_viscothermal`]; a point the ceiling itself does not resolve refuses
-    /// with the same wall-diffusion error.
+    /// As [`Self::with_spatial_viscothermal`]. If the search finds no admitted law, it reports
+    /// the wall-diffusion error from the ceiling.
     pub fn with_spatial_viscothermal_min_poles(
         self,
         resolution: DgWallResolution,
@@ -258,11 +264,9 @@ impl DgDuct {
     }
 }
 
-/// The smallest count in `1..=ceiling` at which `build` succeeds, found by walking from `start`:
-/// up from `start` until `build` succeeds (the ceiling's own error if it never does), then down
-/// while one fewer still succeeds. Returns the count and the law `build` produced at it.
+/// Walk up to an admitted Jacobi count, then down to the last contiguous count that admits.
 fn smallest_resolving<T, R>(
-    build: impl Fn(usize) -> Result<T, R>,
+    mut build: impl FnMut(usize) -> Result<T, R>,
     start: usize,
     ceiling: usize,
 ) -> Result<(usize, T), R> {
@@ -315,7 +319,10 @@ impl<M: DgMedium> DgDuct<M> {
             );
         }
         if self.viscothermal.is_some() || self.gas.porous_diffusive_model().is_some() {
-            return Err(invalid("DG circular-wall or intrinsic porous diffusion is already attached").into());
+            return Err(invalid(
+                "DG circular-wall or intrinsic porous diffusion is already attached",
+            )
+            .into());
         }
         let local = self.mesh.order + 1;
         if !(1..=MAX_ZK_DIFFUSIVE_POLES).contains(&resolution.poles_per_field)
@@ -342,6 +349,12 @@ impl<M: DgMedium> DgDuct<M> {
         let mut cursor = acoustic_dofs;
         // The walk starts at half the ceiling, then follows the previous point's count.
         let mut last_poles = (resolution.poles_per_field / 2).max(1);
+        // The dimensionless spectra depend only on the pole count. Each distinct
+        // binding still checks its radius and gas over the full frequency band.
+        let mut bases = vec![None; resolution.poles_per_field + 1];
+        // Consecutive points often share a radius and fixed-pole material law.
+        // The band, tolerance and pole count are constant within this attachment.
+        let mut last_fixed_law = None;
         let mut admission = DgWallAdmission {
             resolution,
             memory_dofs: 0,
@@ -360,27 +373,78 @@ impl<M: DgMedium> DgDuct<M> {
                 let area = core::f64::consts::PI * radius * radius;
                 let gas = gas_at(x)?;
                 gas.admit()?;
-                let build = |poles: usize| {
+                let density = gas.density_kg_m3();
+                let viscosity = gas.dynamic_viscosity_pa_s();
+                let gamma = gas.heat_capacity_ratio();
+                let prandtl = gas.prandtl();
+                let law_key = [radius, density, viscosity, gamma, prandtl].map(f64::to_bits);
+                let mut build = |poles: usize, allow_fitted: bool| {
+                    let basis = if gamma > 1.0
+                        && let Some(slot) = bases.get_mut(poles)
+                    {
+                        if slot.is_none() {
+                            *slot = ZkDiffusiveBasis::new(poles).ok();
+                        }
+                        slot.as_ref()
+                    } else {
+                        None
+                    };
+                    if !allow_fitted {
+                        return ZkDiffusive::new_jacobi(
+                            radius,
+                            density,
+                            viscosity,
+                            gamma,
+                            prandtl,
+                            poles,
+                            resolution.band_rad_s,
+                            resolution.maximum_relative_error,
+                            basis,
+                        );
+                    }
+                    if let Some(basis) = basis {
+                        return basis.bind(
+                            radius,
+                            density,
+                            viscosity,
+                            gamma,
+                            prandtl,
+                            resolution.band_rad_s,
+                            resolution.maximum_relative_error,
+                        );
+                    }
+                    // Keep the original refusal order and the viscous-only
+                    // path when the paired basis is unavailable or unnecessary.
                     ZkDiffusive::new(
                         radius,
-                        gas.density_kg_m3(),
-                        gas.dynamic_viscosity_pa_s(),
-                        gas.heat_capacity_ratio(),
-                        gas.prandtl(),
+                        density,
+                        viscosity,
+                        gamma,
+                        prandtl,
                         poles,
                         resolution.band_rad_s,
                         resolution.maximum_relative_error,
                     )
                 };
                 let law = if min_poles {
-                    smallest_resolving(build, last_poles, resolution.poles_per_field).map(
-                        |(poles, law)| {
+                    let ceiling = resolution.poles_per_field;
+                    let fitted = ZkDiffusiveBasis::FITTED_WIDE_BAND_POLES;
+                    smallest_resolving(|poles| build(poles, false), last_poles, ceiling)
+                        .or_else(|reason| {
+                            if fitted > ceiling {
+                                return Err(reason);
+                            }
+                            build(fitted, true).map(|law| (fitted, law)).or(Err(reason))
+                        })
+                        .map(|(poles, law)| {
                             last_poles = poles;
                             law
-                        },
-                    )
+                        })
                 } else {
-                    build(resolution.poles_per_field)
+                    match last_fixed_law.take() {
+                        Some((key, law)) if key == law_key => Ok(law),
+                        _ => build(resolution.poles_per_field, true),
+                    }
                 }
                 .map_err(|reason| DuctError::WallDiffusionUnresolved {
                     reason,
@@ -392,9 +456,8 @@ impl<M: DgMedium> DgDuct<M> {
                 admission.max_real_loss_error =
                     admission.max_real_loss_error.max(law.max_real_loss_error());
                 let phi = self.lgl.eval_basis(xi);
-                let compliance =
-                    area / (gas.density_kg_m3() * gas.sound_speed_m_s() * gas.sound_speed_m_s());
-                let inertance = gas.density_kg_m3() / area;
+                let compliance = area / (density * gas.sound_speed_m_s() * gas.sound_speed_m_s());
+                let inertance = density / area;
                 for (is_pressure, coefficient, drag, terms) in [
                     (true, compliance, 0.0, law.shunt_terms()),
                     (
@@ -425,7 +488,7 @@ impl<M: DgMedium> DgDuct<M> {
                     }
                     let storage_root = det::sqrt(mass)
                         * if is_pressure {
-                            det::sqrt(gas.heat_capacity_ratio() - 1.0)
+                            det::sqrt(gamma - 1.0)
                         } else {
                             1.0
                         };
@@ -461,6 +524,9 @@ impl<M: DgMedium> DgDuct<M> {
                         memory_start: cursor,
                     });
                     cursor = next_cursor;
+                }
+                if !min_poles {
+                    last_fixed_law = Some((law_key, law));
                 }
             }
         }
@@ -655,6 +721,75 @@ impl<M: DgMedium> DgDuct<M> {
         power += porous_viscous + porous_thermal;
         power
     }
+
+    /// Exact physical positive-square dissipation rows for all attached wall,
+    /// compliant-wall, molecular, and porous channels in energy coordinates.
+    pub(in crate::dg) fn push_wall_resistance_rows(&self, n: usize, rows: &mut Vec<f64>) {
+        self.push_compliant_wall_resistance_rows(n, rows);
+        match &self.viscothermal {
+            Some(ViscothermalMemory::Spatial(wall)) => {
+                for channel in &wall.channels {
+                    if self.molecular_replaces_thermal() && channel.field_start < self.field_dofs {
+                        continue;
+                    }
+                    if channel.drag_per_s > 0.0 {
+                        let root = det::sqrt(channel.drag_per_s);
+                        let start = rows.len();
+                        rows.resize(start + n, 0.0);
+                        for (i, &weight) in channel.projection.iter().enumerate() {
+                            rows[start + channel.field_start + i] = root * weight;
+                        }
+                    }
+                    for (arm, term) in channel.terms.iter().enumerate() {
+                        let root_gain = det::sqrt(term.gain_per_s);
+                        let root_rate = det::sqrt(term.rate_per_s);
+                        let start = rows.len();
+                        rows.resize(start + n, 0.0);
+                        for (i, &weight) in channel.projection.iter().enumerate() {
+                            rows[start + channel.field_start + i] = root_gain * weight;
+                        }
+                        rows[start + channel.memory_start + arm] = -root_rate;
+                    }
+                }
+            }
+            Some(ViscothermalMemory::Uniform(model)) => {
+                let m = self.field_dofs;
+                if model.series_drag_per_s() > 0.0 {
+                    let root = det::sqrt(model.series_drag_per_s());
+                    for i in 0..m {
+                        let start = rows.len();
+                        rows.resize(start + n, 0.0);
+                        rows[start + m + i] = root;
+                    }
+                }
+                for (branch, (offset, term)) in model
+                    .series_terms()
+                    .iter()
+                    .map(|t| (m, t))
+                    .chain(
+                        model
+                            .shunt_terms()
+                            .iter()
+                            .filter(|_| !self.molecular_replaces_thermal())
+                            .map(|t| (0, t)),
+                    )
+                    .enumerate()
+                {
+                    let root_gain = det::sqrt(term.gain_per_s);
+                    let root_rate = det::sqrt(term.rate_per_s);
+                    for i in 0..m {
+                        let start = rows.len();
+                        rows.resize(start + n, 0.0);
+                        rows[start + offset + i] = root_gain;
+                        rows[start + 2 * m + branch * m + i] = -root_rate;
+                    }
+                }
+            }
+            None => {}
+        }
+        self.push_molecular_resistance_rows(n, rows);
+        self.push_porous_resistance_rows(n, rows);
+    }
 }
 
 impl DgState {
@@ -671,4 +806,3 @@ impl DgState {
 
 #[cfg(test)]
 mod tests;
-

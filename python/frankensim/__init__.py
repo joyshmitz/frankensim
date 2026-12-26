@@ -17,6 +17,8 @@ from .exceptions import (
     CancellationError,
 )
 from .models import (
+    AssemblyExplanation,
+    AssemblyStage,
     CompareResult,
     Diagnostic,
     EngineeringReport,
@@ -31,9 +33,12 @@ from .models import (
     SolveOutcome,
     SolveStageReceipt,
     StudyOutcome,
+    SystemDiffItem,
+    SystemOutcome,
     ValidationFinding,
     ValidationResult,
 )
+from .study_report import StudyReport
 
 __all__ = [
     "FrankenSimClient",
@@ -44,6 +49,8 @@ __all__ = [
     "UnavailableError",
     "BudgetExceededError",
     "CancellationError",
+    "AssemblyExplanation",
+    "AssemblyStage",
     "CompareResult",
     "Diagnostic",
     "EngineeringReport",
@@ -58,6 +65,9 @@ __all__ = [
     "SolveOutcome",
     "SolveStageReceipt",
     "StudyOutcome",
+    "StudyReport",
+    "SystemDiffItem",
+    "SystemOutcome",
     "ValidationFinding",
     "ValidationResult",
 ]

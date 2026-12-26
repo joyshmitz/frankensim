@@ -180,7 +180,7 @@ fn t1_sphere_caps_match_the_exact_series_within_their_own_ladder_and_n1_fails() 
                     worst = (error, what);
                 }
                 // N1: today's baffled microphone on the same panels and tolerance.
-                let today = baffled(&mesh, &surface, GAS, &traces[si], &[receivers[ri]], omega);
+                let today = baffled(&mesh, &surface, GAS, &traces[si], &[receivers[ri]], omega).unwrap();
                 if ka == 0.1 && s < 0.0 && theta == 0.0 {
                     n1 = Some((rel(today, exact), db(today) - db(exact), 2.0 * ladder));
                 }
@@ -299,7 +299,9 @@ fn t1c_card_drums_match_the_numpy_route_per_line_and_n2_misses() {
         let one = scene(&card, false);
         let s2 = SpherePanels::from_triangles(two.tris.clone()).unwrap();
         let s1 = SpherePanels::from_triangles(one.tris.clone()).unwrap();
-        let image_mic = mirror_point(card.mic, card.floor.0, card.floor.1);
+        let image_mic = RigidImagePlane::new(card.floor.0, card.floor.1)
+            .unwrap()
+            .image_point(card.mic);
         let ids = vec![
             SourceId::StructuralMode("line head motion".into()),
             SourceId::StructuralMode("line head motion, resonant head sign-flipped (N2)".into()),
@@ -315,8 +317,8 @@ fn t1c_card_drums_match_the_numpy_route_per_line_and_n2_misses() {
             };
             let closed = forward(&s2, GAS, &ids, &[motion(&two, 1.0), motion(&two, -1.0)], &[card.mic], omega).unwrap();
             let single = forward(&s1, GAS, &ids[..1], &[motion(&one, 1.0)], &[card.mic, image_mic], omega).unwrap();
-            let now = baffled(&one, &s1, GAS, &motion(&one, 1.0), &[card.mic, image_mic], omega);
-            let now_flipped = baffled(&one, &s1, GAS, &motion(&one, -1.0), &[card.mic, image_mic], omega);
+            let now = baffled(&one, &s1, GAS, &motion(&one, 1.0), &[card.mic, image_mic], omega).unwrap();
+            let now_flipped = baffled(&one, &s1, GAS, &motion(&one, -1.0), &[card.mic, image_mic], omega).unwrap();
             let change = db(closed[0][0]) - db(now);
             let flipped = db(closed[1][0]) - db(now_flipped);
             let dropped = db(single[0][0] + single[0][1]) - db(now);
@@ -340,6 +342,32 @@ fn t1c_card_drums_match_the_numpy_route_per_line_and_n2_misses() {
 }
 
 // ------------------------------------------------------------------ mesh admission
+
+#[test]
+fn pressure_vessel_has_exact_faceted_volume_and_opposite_end_normals() {
+    let (a, length, n) = (0.3, 1.2, 17);
+    let boundary = panels(a, length, n, 4, 1.25).unwrap();
+    let surface = SpherePanels::from_triangles(boundary.iter().map(|p| p.vertices).collect()).unwrap();
+    assert_eq!(GeometryPolicy::new(&surface).unwrap().first_dirichlet_bounds().len(), 1);
+    let mut volume = 0.0;
+    for (i, panel) in boundary.iter().enumerate() {
+        let normal = surface.normals()[i];
+        assert_eq!(normal[2], match panel.region {
+            Region::PositiveCap => 1.0,
+            Region::NegativeCap => -1.0,
+            Region::Wall => 0.0,
+        });
+        volume += dot(surface.centroids()[i], normal) * surface.areas()[i] / 3.0;
+    }
+    let exact = 0.5 * n as f64 * a * a * (TAU / n as f64).sin() * length;
+    assert!((volume - exact).abs() < 2e-14);
+    assert!(panels(a, length, 2, 4, 1.25).is_err());
+    assert!(panels(a, length, usize::MAX, 4, 1.25).is_err());
+    assert!(panels(a, length, n, 4, 1e-20).is_err());
+    assert!(panels(f64::NAN, length, n, 4, 1.25).is_err());
+    assert!(panels(f64::MAX, length, n, 4, 1.25).is_err());
+    assert!(panels(a, length, 4, 20, 1.25).is_err(), "a folded cap must refuse");
+}
 
 #[test]
 fn drum_scenes_are_closed_disjoint_bodies_with_the_kit_band_tops() {

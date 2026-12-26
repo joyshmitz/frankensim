@@ -28,6 +28,9 @@ pub mod d3q19;
 pub mod d3q27;
 pub mod film;
 pub mod freesurface;
+/// Frontier `[F]` 3D Boussinesq buoyant exhaust-hood plume capture benchmark (KM4.4).
+#[cfg(feature = "hood-lbm")]
+pub mod hood_plume;
 /// Instantaneous momentum changes on the original low-Mach fluid populations.
 pub mod impulse;
 /// Cylindrical capillary-jet dispersion and continuous-band growth screening.
@@ -38,9 +41,13 @@ pub mod material;
 pub mod nsf3;
 pub mod perf;
 pub mod refine;
+/// 3-D multi-block 1:2 grid refinement on D3Q27 (M3.2-W2a).
+pub mod refine3;
 pub mod rheology;
 pub mod sgs3;
 pub mod sponge;
+/// 3-D acoustically transparent absorbing/fringe layers and receipts (M3.2-W2b).
+pub mod sponge3;
 pub mod terrain_wind;
 pub mod thermal;
 
@@ -52,7 +59,13 @@ pub use d3q19::{
 };
 pub use freesurface::{ContactModel, FreeSurface};
 pub use refine::RefinedChannel;
+pub use refine3::{BaseSpec, RefineBlock, RefineError3, RefinedGrid3, RefinementSpec, YBoundary};
 pub use rheology::Rheology;
+pub use sponge3::{
+    AbsorbingBox3, BoundaryTransparencyReceipt3, Sponge3, SpongeError3, SpongeFace3, SpongeRamp3,
+    TransparencyRung3, TransparentBoundaryKind3, TransparentOpenGrid3, build_transparency_receipt,
+    verify_transparency_receipt,
+};
 pub use thermal::ThermalLbm;
 
 /// The D2Q9 population count.

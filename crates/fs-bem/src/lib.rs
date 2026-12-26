@@ -276,6 +276,8 @@ impl From<FmmError> for BemError {
     }
 }
 
+pub mod closed_cylinder;
+pub mod exterior_observer;
 pub mod helmholtz;
 /// Closed lathed bodies with named aperture patches, for exterior observation of solved flows.
 pub mod lathed_apertures;
@@ -294,6 +296,10 @@ pub mod radiation_bake;
 pub mod radiation_policy;
 /// Work-conjugate P1/P0 radiation for reciprocal acoustic feedback.
 pub mod reciprocal_radiation;
+/// Exterior loads of a closed surface of revolution, one angular order at a time.
+pub mod revolved_radiation;
+/// Generic coarse 3-D BEM potential-flow screening presets and interference cache.
+pub mod screen;
 pub mod wake2d;
 /// Potential-flow acoustic mass of a window cut through the wall of a cylindrical bore.
 pub mod wall_window;
@@ -302,7 +308,10 @@ pub use panel2d::{
     Airfoil2d, NACA0012_PRESTALL_MAX_ALPHA_RAD, PanelSolution2d, naca4_symmetric,
     solve_naca0012_prestall,
 };
-pub use panel3d::{ExteriorSolution, ExteriorSolveError, SpherePanels, solve_exterior};
+pub use panel3d::{
+    ExteriorHMatrix, ExteriorHMatrixError, ExteriorSolution, ExteriorSolveError,
+    PreparedExteriorFmm, SpherePanels, solve_exterior,
+};
 pub use wake2d::{WakeSim, WakeStep};
 
 /// Crate version, re-exported for provenance stamping.

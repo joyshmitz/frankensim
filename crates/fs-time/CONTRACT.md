@@ -89,6 +89,21 @@ where claimed below.
   reversible symplectic evolution with a tested bounded energy envelope.
   Both APIs allocate nothing, iterate no nonlinear solve, and do not
   renormalize the stored attitude; invalid/non-finite states refuse.
+- `lie::rkmk4_so3_step(R, t, h, omega_body)` and
+  `lie::rkmk4_rigid_body_step(R, ω, I, h)` use the fixed four-stage
+  Runge–Kutta–Munthe-Kaas method for smooth attitude fields and free
+  principal-axis rigid-body dynamics. Each stage integrates a rotation
+  vector using the `fs-ga` right Jacobian inverse. The free-body step advances
+  Euler's equations on the same tableau. The helpers use fixed-size stack
+  values, `fs_math::det` for transcendentals, and one accepted-endpoint
+  quaternion renormalization. The standalone `lie::so3_dexp_inv` reduces
+  angles modulo `2π` into `(-π, π]`. RK stages share one continuous chart
+  anchored at the input attitude, remain smooth at π, and refuse if they
+  reach the first nonzero full turn. The native `fs-ga` inverse supplies
+  its singularity guard for unreduced callers. `tests/rkmk4.rs` checks the
+  G0 inverse and chart boundaries and the G1 orientation order and invariant
+  drift against asymmetric Poinsot motion. Energy and spatial momentum have
+  a finite-step drift envelope for this explicit integrator.
 - `lie::compensated::{rigid_body_momentum_step,
   rigid_body_momentum_step_in_frame}` retains `[Dd; 3]` body momentum through
   the same symmetric split. The latter accepts cached positive principal
@@ -1157,8 +1172,8 @@ where claimed below.
 - Verlet is symplectic ⇒ **bounded** (non-secular) energy error;
   its KDK positions satisfy the discrete Euler–Lagrange recurrence
   q_{k+1} = 2q_k − q_{k−1} + h²F(q_k) (Marsden–West).
-- Exp-map attitude updates keep ‖q‖ = 1 by construction — no
-  renormalization in the SO(3) lane. The SE(3) lane exposes optional,
+- The exponential-map and symmetric-split attitude updates keep ‖q‖ = 1
+  up to roundoff. The RKMK4 lane renormalizes each accepted endpoint. The SE(3) lane exposes optional,
   threshold-controlled motor renormalization only through
   `se3_exp_step_renorm`, with every decision and drift returned in a receipt.
 - Body/right and space/left steps use named entry points and canonical
@@ -1513,3 +1528,130 @@ Four focused tests cover an internal extremum, prefix restriction and invalid
 queries, exact constant ranges, identical original/observed trajectories and RHS
 counts, late observer refusal, and cancellation after observation without
 committing the in-flight step.
+
+## Unified stage contract (`stage`, bead `frankensim-rc-1109-root-3gc12.7.1`)
+
+`stage` defines each supported time-integration scheme's coefficients once in
+the workspace (`SDIRK2_GAMMA`, `SDIRK2_A21`, `SDIRK2_EMBEDDED_B1`,
+`SDIRK2_EMBEDDED_B2`, `SDIRK2_EMBEDDED_DIFF`, `AVF_GAUSS3_NODES`,
+`AVF_GAUSS3_WEIGHTS`, `second_order_galpha_coefficients`,
+`first_order_galpha_coefficients`), reused by `galpha` and `stiff`.
+
+- Plain-data run configuration: `StageScheme`, `StepControlPlan`, and
+  `IntegratorPlan` record scheme and step-control choices as data rather than
+  encoding integrators in module structure.
+- Stage-residual driver: `StageBlock` (plus `FirstOrderStageAdapter`) supports
+  `backward_euler_step_controlled`, `sdirk2_step_controlled`,
+  `stage_step_controlled`, and `sdirk2_adaptive_integrate` with an L-stable
+  2-stage SDIRK2 step and an A-stable 1st-order embedded companion (`R̂(∞) = 1/3`).
+- Exact-energy discrete gradient: `DiscreteGradientBlock`,
+  `DiscreteGradientWorkspace`, `discrete_gradient_step_with_workspace`, and
+  `discrete_gradient_step_controlled` execute 3-point Gauss–Legendre AVF with
+  symmetric Gonzalez energy projection so `H(y_{n+1}) - H(y_n) = W_ext - D_step`
+  closes to Newton/roundoff tolerance for Hamiltonian and port-Hamiltonian
+  systems without per-step workspace allocation.
+- `tests/stage_contract.rs` verifies `fs-mms` `OrderGate` ladders for Backward
+  Euler, SDIRK2, generalized-α, DiscreteGradient, and Lie-group SO(3), 1e6-step
+  Duffing energy exactness, damped-driven PHS First-Law closure, L-stability at
+  `λ h = 1e6`, and atomic cancellation refusal.
+
+## Certified true-flow DAE tubes, multi-guard event capture, R5 fallback, and `fs-ad` saltation bridge (`validated::{dae, certified}`, bead `frankensim-ext-time-validated-step-ow2o`)
+
+- `validated::dae` (`DaeIndex`, `DaeRegularityAssumptions`, `ConsistentInitReceipt`,
+  `ValidatedDaeStep`, `ValidatedDaeTrajectory`, `certify_dae_consistent_init`,
+  `validated_dae_step`): pairs outward-rounded true-flow differential Picard
+  tubes with explicit index/regularity declarations, consistent-initialization
+  receipts (enforcing hidden derivative-constraint checks for Index >= 2), and
+  outward-rounded manifold-residual tubes `g([t0, t1], Y_diff, Z_alg)` that
+  refuse fail-closed (`ManifoldDriftExceeded`) when algebraic drift exceeds
+  `max_manifold_residual`.
+- `validated::certified` (`defect_lipschitz_step`, `ensure_smooth_ode_admissible`,
+  `scan_guards_certified`, `integrate_certified_with_fallback`,
+  `build_hybrid_adjoint_schedule`, `EventCaptureCertificate`,
+  `ClassifiedEventWindow`, `ValidatedStepLogRow`):
+  - refuses `NonsmoothComplementarityInclusion` from smooth ODE certificates
+    (`NonsmoothLaneRequired`), keeping nonsmooth contact on `fs-contact`;
+  - adds outward-rounded defect-plus-Lipschitz Gronwall a-posteriori tubes;
+  - performs complete multi-guard accounting with 1D interval Krawczyk root
+    tightening, `IsolatedUniqueCrossing` certification, explicit
+    `GrazingOrHigherMultiplicity` and `SimultaneousOrOverlapping` classification,
+    and `UnknownBudgetExhausted` / Risk Card R5 `EstimatedFallback` (RK45)
+    receipts with PO-4 per-step structured logs;
+  - emits solver-agnostic L1 `fs_ad::saltation::HybridAdjointSchedule` records
+    beside each step/event (`SmoothVerified` only for isolated transverse
+    crossings; `GeneralizedNoClaim` for grazing/simultaneous/unresolved).
+- `tests/validated_events_dae_saltation.rs` and `crates/fs-ad/tests/saltation.rs`
+  verify tube containment against high-precision RK45 references on stiff and
+  nonstiff fixtures, defect+Lipschitz enclosures, DAE consistent init and
+  injected drift refusal, Krawczyk isolation, grazing and simultaneous
+  classification, R5 RK45 fallback logs, exact JVP/VJP adjoint identities and
+  bouncing-ball FD saltation parity, and fail-closed cancellation.
+
+## Exact 128-bit reduced rational clock and 0-ULP IEEE-754 conversion (`rational_clock`, bead `frankensim-physika-uplift-root-0vyf4.14`)
+
+- `rational_clock::RationalTime` stores a canonical reduced signed fraction
+  `num / den` in SI seconds with invariants `num: i128`,
+  `1 <= den <= MAX_DEN` (`MAX_DEN = 2^127 - 1`), `gcd(|num|, den) == 1`, and
+  `num == 0 => den == 1`. Intermediate arithmetic (`checked_add`,
+  `checked_sub`, `checked_mul`, `checked_div`, `checked_mul_u64`, `divided_by`,
+  `advance_ticks`, `lcm_step`, `gcd_step`, `exact_ticks_of`) runs in a private,
+  pure-Rust, zero-allocation fixed-width `U320([u64; 5])` kernel (`#![deny(unsafe_code)]`,
+  zero external bignum crates). A span prefix `t0 + k * dt` requires at most
+  319 bits before GCD reduction, so intermediate products and sums cannot
+  overflow `U320`; narrowing back to `(i128, 1..2^127)` fails closed with
+  `RationalClockError::Overflow`.
+- Canonical string representation (`Display` / `parse_canonical` / `FromStr`)
+  emits `"n"` when `den == 1` (including `"0"`) and `"n/d"` when `den > 1`.
+  `parse_canonical` strictly refuses whitespace, leading `+`, leading zeros
+  (`"02/4"`, `"-0"`, `"00"`), unreduced fractions (`"2/4"`, `"0/2"`), explicit
+  `"/1"` denominators (`"3/1"`), zero or negative denominators (`"1/0"`,
+  `"1/-4"`), and 128-bit range overflow (`RationalClockError::InvalidFormat`,
+  `NonCanonical`, `ZeroDenominator`, `Overflow`).
+- `rational_clock::{ClockSpan, ClockTick, RationalClock}` provides a
+  piecewise-constant rational tick schedule (`ticks >= 1`, `dt >= 0`) with
+  automatic coalescing of consecutive equal-`dt` spans. At admission (`new` /
+  `uniform` / `push_span`), `check_interior` verifies `lcm(start.den, dt.den) < 2^127`
+  and checks that the unreduced common-denominator numerators at `tick = 1` and
+  `tick = ticks - 1` both lie within `i128` (sufficient by linearity of
+  `N(k) = A + k * B` to prove every interior tick `1 <= k < ticks` fits without
+  overflow), failing closed with `RationalClockError::InteriorOverflow` before
+  tick 0 rather than mid-simulation. `RationalClock::at(k)` locates the active
+  span via `O(log(span_count))` binary search with zero heap allocations,
+  returning `ClockTick { tick: k, time, dt }` where `at(k).time + at(k).dt ==
+  at(k + 1).time` for `0 <= k < total_ticks`, `dt == RationalTime::ZERO` at the
+  terminal tick `k == total_ticks`, and `TickOutOfRange` for `k > total_ticks`.
+- Exact 0-ULP IEEE-754 round-to-nearest-ties-to-even conversions
+  (`RationalTime::to_f64_subdivided`, `to_f32_subdivided`, `to_f64`, `to_f32`)
+  and SI [`fs_qty::Time`] interop (`to_qty_time`, `to_qty_time_subdivided`,
+  `From<RationalTime> for fs_qty::Time`) convert `num / (den * subdivisions)`
+  directly using exact `U320` shifts, `div_rem`, tie-to-even remainder checks,
+  and implicit-bit carry addition (`((e + 1022) << 52) + mant` for `f64`;
+  `((e + 126) << 23) + mant` for `f32`). Because `bit_len(den * subdivisions)
+  <= 159`, shifted numerators stay `<= 212` bits (`f64`) / `<= 183` bits (`f32`)
+  and `2 * rem <= 160` bits inside `U320`. This eliminates double rounding on
+  `>53`-bit / `>24`-bit fractions and guarantees cross-ISA bitwise determinism.
+  Exact zero (`num == 0`) always converts to `+0.0`; every representable
+  `RationalTime` satisfies `|x| <= 2^127 < f32::MAX < f64::MAX` (including
+  `i128::MIN = -2^127`, finite in both `f64` and `f32`), so neither conversion
+  can overflow to infinity; nonzero negative fractions that underflow below
+  half the smallest `f32` subnormal (`2^-150`) preserve IEEE-754 `-0.0_f32`.
+- Multi-rate rational alignment (`RationalTime::{from_hz, lcm_step, gcd_step,
+  lcm_steps, gcd_steps, exact_ticks_of}` and `MultirateAlignment::from_steps`)
+  computes exact rendezvous periods (`lcm(p_i/q_i) = lcm(p_i)/gcd(q_i)`),
+  finest common steps (`gcd(p_i/q_i) = gcd(p_i)/lcm(q_i)`), and exact integer
+  ticks per rendezvous window.
+- Zero-allocation runtime guarantee: `RationalClock::at`, `to_f64_subdivided`,
+  `to_f32_subdivided`, `to_qty_time`, `to_qty_time_subdivided`, and scalar
+  `RationalTime` arithmetic perform zero heap allocations (verified by a
+  counting `GlobalAlloc` in `tests/rational_clock.rs`).
+- Verification and no-claim boundaries: `tests/rational_clock.rs` and unit
+  tests in `src/rational_clock.rs` cover Gauntlet G0–G5 (U320 laws, exact
+  Voronoi-cell IEEE-754 0-ULP oracle across ties/subnormals/carry-outs/
+  double-rounding counterexamples/`i128::MIN`/negative `f32` underflow, `1e9`-tick
+  48 kHz zero-drift, 48 kHz + 60 Hz + 1000 Hz multi-rate LCM rendezvous,
+  span-split metamorphic invariance, admission & overflow refusals, determinism,
+  and 0-alloc proof). Storage remains fixed 128-bit reduced rationals (no
+  unbounded bignum heap growth), and `check_interior` is conservatively
+  fail-closed when `lcm(start.den, dt.den) >= 2^127` or an unreduced interior
+  common-denominator numerator leaves `i128`. Wiring into `fs-system::MultiratePlan`
+  is outside this crate's boundary.

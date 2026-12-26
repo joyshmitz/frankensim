@@ -18,6 +18,7 @@
 //! - `check-obs-events` — committed *.events.jsonl fixtures are schema-valid fs-obs lines (bead huq.16).
 //! - `check-casual-print` — core libraries cannot create untyped stdout/stderr truth paths (bead i94v.7.3.3).
 //! - `check-terminology` — enforce the repository's sole-branch vocabulary policy.
+//! - `check-standalone-locks` — resolve every tracked nested Cargo.lock with locked metadata.
 //! - `check-goldens`  — golden hashes declare upstream couplings; drift re-freezes deliberately (bead y4pt).
 //! - `check-identities` — identity schemas classify fields and link mutation coverage (bead iu5l).
 //! - `check-state-charters` — workspace solver-state charter collision check (bead sj31i.52.5.2.1).
@@ -36,6 +37,9 @@
 //! - `check-claims`   — README hashes/crates/sentinels must exist in code (bead 06yc).
 //! - `check-closures` — closed bug beads must cite regression evidence or a disposition (bead hx4p).
 //! - `check-citable-producers` — exhaustively inventory authority-gated `citation_eligible` sinks.
+//! - `check-kitchen-claims` — validate `kitchen-claims.json` and `data/vv-corpus/kitchen/kitchen-v1.tsv` (D21, D25, RULE 1.1, determinism ceilings, evidence/corpus resolution; bead `frankensim-kdt-root-pgmp3.9.1`).
+//! - `check-apps`     — enforce app/wasm dependency, hidden-integrator, allowlist-bead, and README origin-table policy (bead `frankensim-rc-1109-root-3gc12.13.5`).
+//! - `render-app-origins` — generate a Markdown subsystem origin table for an app from `app-lint-allowlist.json` and an optional lowering receipt.
 //! - `check-all`      — all of the above; non-zero exit on any violation.
 //!                      `--only <a,b>` restricts the verdict/exit code to named checks.
 //! - `lock-constellation` / `check-constellation` — pin/verify the Franken library states.
@@ -51,30 +55,37 @@
 //! It fails loudly on shapes it does not understand rather than guessing — these are
 //! our files, and the conventions are enforced, not inferred.
 
-mod bootstrap_provenance;
+mod app_lint;
 mod claim_integrity_gate;
 mod claims;
+mod cli_provenance;
 mod closures;
 mod compatibility;
 mod consolidation;
 pub mod constellation_admission;
 mod constellation_assessment;
+mod constellation_bundle;
 mod constellation_cleanliness;
 mod constellation_drift;
 mod contract_layout;
 mod critical_path;
 mod depgraph;
+mod doctrine_guards;
 mod enumeration;
 mod identities;
 mod instrument_claims;
+mod kitchen_claims;
+mod manifest_cycle_gate;
 mod manifest_fixture;
 mod matdb_pack;
 mod maturity;
 mod moonshot_policy;
 mod oracle_determinism;
 mod portfolio_candidate;
+mod producer_merkle;
 mod program_metrics;
 mod schemas;
+mod sheaf_coherence;
 mod source_manifest;
 mod spine_metrics;
 mod spine_ratchet;
@@ -82,14 +93,27 @@ mod state_charters;
 mod suite_receipt;
 mod tropical_path;
 mod vv_scorecard;
+mod wasm_matrix;
 
-use bootstrap_provenance::{
-    BootstrapProvenanceRow, bootstrap_provenance_support_preflight, provenance_path_text,
-    write_bootstrap_provenance,
-};
 use constellation_cleanliness::{
     is_redirecting_entry, pinned_repository_worktree_status, repository_worktree_status,
     sanitized_git_command, verify_two_complete_passes,
+};
+#[cfg(test)]
+use frankensim_constellation_writers::bootstrap_provenance;
+use frankensim_constellation_writers::bootstrap_provenance::{
+    BootstrapProvenanceRow, bootstrap_provenance_support_preflight, provenance_path_text,
+    write_bootstrap_provenance,
+};
+use frankensim_constellation_writers::constellation_lock_writer::{
+    CONSTELLATION_LOCK_IDENTITY_DOMAIN, CONSTELLATION_LOCK_IDENTITY_VERSION,
+    CONSTELLATION_LOCK_NOTE, CONSTELLATION_LOCK_SCHEMA, ConstellationEntry, LockRow,
+    render_lock_rows, write_constellation_lock,
+};
+#[cfg(test)]
+use frankensim_constellation_writers::constellation_lock_writer::{
+    CONSTELLATION_LOCK_WRITER_IDENTITY_DOMAIN, CONSTELLATION_LOCK_WRITER_IDENTITY_VERSION,
+    render_lockfile,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,9 +121,6 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_CONSTELLATION_LOCK_TEMP_SUFFIX: AtomicU64 = AtomicU64::new(0);
 
 /// Layers, in the plan's order. `Util` crates (fs-qty, fs-obs) are usable by every
 /// layer; `Tool` crates (xtask) are outside the shipped dependency graph entirely.
@@ -490,15 +511,6 @@ fn dev_dep_notes(manifests: &[Manifest]) -> Vec<(String, String)> {
 // every ledger op's Five Explicits once fs-ledger lands (plan §12).
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct ConstellationEntry {
-    lib: String,
-    dir: PathBuf,
-    version: String,
-    git_head: String,
-    remote: String,
-}
-
 /// FNV-1a 64 (mirrors fs-obs::fnv1a64; duplicated here because TOOL crates
 /// keep zero workspace deps so policy tooling never blocks on library builds).
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -556,134 +568,6 @@ fn lock_identity(entries: &[ConstellationEntry]) -> String {
         let _ = writeln!(s, "{}={}@{}", e.lib, e.version, e.git_head);
     }
     s
-}
-
-fn render_lock_rows(rows: &[LockRow], lock_hash: &str) -> String {
-    let mut s = String::new();
-    s.push_str("{\n  \"schema\": \"");
-    s.push_str(CONSTELLATION_LOCK_SCHEMA);
-    s.push_str("\",\n  \"identity_domain\": \"");
-    s.push_str(CONSTELLATION_LOCK_IDENTITY_DOMAIN);
-    let _ = write!(
-        s,
-        "\",\n  \"identity_version\": {CONSTELLATION_LOCK_IDENTITY_VERSION}"
-    );
-    s.push_str(",\n  \"lock_hash\": \"");
-    s.push_str(lock_hash);
-    s.push_str("\",\n  \"note\": \"");
-    s.push_str(&json_escape(CONSTELLATION_LOCK_NOTE));
-    s.push_str("\",\n");
-    s.push_str("  \"libraries\": [\n");
-    for (index, row) in rows.iter().enumerate() {
-        let comma = if index + 1 == rows.len() { "" } else { "," };
-        let _ = writeln!(
-            s,
-            "    {{\"lib\": \"{}\", \"version\": \"{}\", \"git_head\": \"{}\", \"remote\": \"{}\", \"path\": \"{}\"}}{comma}",
-            json_escape(&row.lib),
-            json_escape(&row.version),
-            json_escape(&row.git_head),
-            json_escape(&row.remote),
-            json_escape(&row.path),
-        );
-    }
-    s.push_str("  ]\n}\n");
-    s
-}
-
-fn render_lockfile(entries: &[ConstellationEntry], hash: u64) -> String {
-    let rows = entries
-        .iter()
-        .map(|entry| LockRow {
-            lib: entry.lib.clone(),
-            version: entry.version.clone(),
-            git_head: entry.git_head.clone(),
-            remote: entry.remote.clone(),
-            path: entry.dir.display().to_string(),
-        })
-        .collect::<Vec<_>>();
-    render_lock_rows(&rows, &format!("{hash:016x}"))
-}
-
-fn write_constellation_lock(
-    path: &Path,
-    entries: &[ConstellationEntry],
-    hash: u64,
-) -> std::io::Result<()> {
-    let identity_domain = CONSTELLATION_LOCK_WRITER_IDENTITY_DOMAIN;
-    let identity_version = CONSTELLATION_LOCK_WRITER_IDENTITY_VERSION;
-    let document = render_lockfile(entries, hash);
-    debug_assert!(!document.contains(&format!("\"identity_domain\": \"{identity_domain}\"")));
-    let file_name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "constellation lock path has no file name",
-        )
-    })?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let (temporary, mut staging) = (0..128)
-        .find_map(|_| {
-            let suffix = NEXT_CONSTELLATION_LOCK_TEMP_SUFFIX.fetch_add(1, Ordering::Relaxed);
-            let mut temporary_name = file_name.to_os_string();
-            temporary_name.push(format!(".tmp.{}.{suffix}", std::process::id()));
-            let temporary = parent.join(temporary_name);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)
-            {
-                Ok(file) => Some(Ok((temporary, file))),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .transpose()?
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "constellation lock writer {identity_domain}@{identity_version} could not reserve a staging file beside {}",
-                    path.display()
-                ),
-            )
-        })?;
-    staging.write_all(document.as_bytes()).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!(
-                "constellation lock writer {identity_domain}@{identity_version} could not stage {} in retained file {}: {error}",
-                path.display(),
-                temporary.display()
-            ),
-        )
-    })?;
-    staging.sync_all().map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!(
-                "constellation lock writer {identity_domain}@{identity_version} could not make retained staging file {} durable for {}: {error}",
-                temporary.display(),
-                path.display()
-            ),
-        )
-    })?;
-    drop(staging);
-    std::fs::rename(&temporary, path).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!(
-                "constellation lock writer {identity_domain}@{identity_version} could not atomically replace {} from retained staging file {}: {error}",
-                path.display(),
-                temporary.display()
-            ),
-        )
-    })?;
-    if let Ok(directory) = std::fs::File::open(parent) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
 }
 
 /// `lock-constellation` writes the lockfile; `check-constellation` verifies
@@ -1108,7 +992,14 @@ fn check_powi(root: &Path) -> Vec<Violation> {
 /// by ≥1 ULP across ISAs/libm versions); crates claiming only same-ISA
 /// determinism are exempt and are NOT listed here. Grow this list as crates
 /// are audited — adding a name turns the doctrine on for it.
-const LIBM_DOCTRINE_CRATES: &[&str] = &["fs-geocon", "fs-toleralloc", "fs-tribo", "fs-uq"];
+const LIBM_DOCTRINE_CRATES: &[&str] = &[
+    "fs-geocon",
+    "fs-multiphase",
+    "fs-porous",
+    "fs-toleralloc",
+    "fs-tribo",
+    "fs-uq",
+];
 
 /// Method-call transcendentals that platform libm implements without a
 /// correct-rounding guarantee. `sqrt` is deliberately absent (IEEE-754
@@ -1655,6 +1546,89 @@ fn terminology_scans_path(path: &str) -> bool {
                     | "yml"
             )
         })
+}
+
+const STANDALONE_LOCKS: &str = "standalone-locks";
+
+fn standalone_locks(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if root.join(".git").try_exists().map_err(|e| e.to_string())? {
+        let paths = git_out(root, &["ls-files", "-z", "--", "*/Cargo.lock"])?;
+        return Ok(paths.split_terminator('\0').map(PathBuf::from).collect());
+    }
+
+    // A clean source export has no index. Walk the exported directories,
+    // excluding local build products, without following sibling symlinks.
+    let mut dirs = vec![PathBuf::new()];
+    let mut locks = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(root.join(&dir))
+            .map_err(|e| format!("cannot inventory {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            if kind.is_dir() && name != "target" && name != "node_modules" && name != ".git" {
+                dirs.push(dir.join(name));
+            } else if kind.is_file() && name == "Cargo.lock" && !dir.as_os_str().is_empty() {
+                locks.push(dir.join(name));
+            }
+        }
+    }
+    locks.sort();
+    Ok(locks)
+}
+
+fn check_standalone_locks(root: &Path, notes: &mut Vec<PolicyNote>) -> Vec<Violation> {
+    let violation = |path: &Path, detail| Violation {
+        check: STANDALONE_LOCKS,
+        crate_name: path.display().to_string(),
+        detail,
+    };
+    let locks = match standalone_locks(root) {
+        Ok(locks) if locks.is_empty() => {
+            return vec![violation(root, "no standalone locks found".to_string())];
+        }
+        Ok(locks) => locks,
+        Err(error) => return vec![violation(root, error)],
+    };
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut violations = Vec::new();
+    for lock in &locks {
+        // --no-deps skips lock resolution and misses changed transitive path edges.
+        let result = std::process::Command::new(&cargo)
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--locked",
+                "--manifest-path",
+            ])
+            .arg(lock.with_file_name("Cargo.toml"))
+            .stdout(std::process::Stdio::null())
+            .output();
+        let detail = match result {
+            Ok(output) if output.status.success() => continue,
+            Ok(output) => format!(
+                "cargo metadata --locked exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => format!("cannot run cargo metadata --locked: {error}"),
+        };
+        violations.push(violation(lock, detail));
+    }
+    notes.push(PolicyNote {
+        check: STANDALONE_LOCKS,
+        crate_name: "<repo>".to_string(),
+        verdict: "note",
+        detail: format!(
+            "{} of {} locks resolved",
+            locks.len() - violations.len(),
+            locks.len()
+        ),
+    });
+    violations
 }
 
 fn tracked_terminology_sources(root: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -2607,6 +2581,13 @@ fn audit_citable_producer_sources(sources: &BTreeMap<String, String>) -> Vec<Vio
 /// does not ask Git for a file list: a newly-created source file enters the
 /// inventory immediately, before it can be staged or committed.
 fn workspace_rust_sources(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    workspace_inventory_sources(root, &["rs"])
+}
+
+fn workspace_inventory_sources(
+    root: &Path,
+    extensions: &[&str],
+) -> Result<BTreeMap<String, String>, String> {
     let roots = ["crates", "tools", "xtask"].map(|directory| root.join(directory));
     let mut stack = Vec::from(roots);
     let mut paths = Vec::new();
@@ -2656,7 +2637,12 @@ fn workspace_rust_sources(root: &Path) -> Result<BTreeMap<String, String>, Strin
                     "Rust-source inventory directory",
                 )?;
                 stack.push(path);
-            } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            } else if file_type.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| extensions.contains(&ext))
+            {
                 if paths.len() == CASUAL_MAX_SOURCE_FILES {
                     return Err(format!(
                         "Rust-source inventory exceeds the {CASUAL_MAX_SOURCE_FILES}-file audit cap"
@@ -2791,15 +2777,15 @@ fn check_citable_producers(root: &Path) -> Vec<Violation> {
 // ---------------------------------------------------------------------------
 
 const CASUAL_PRINT_CHECK: &str = "casual-print";
-const CASUAL_MAX_SOURCE_FILES: usize = 8_192;
-const CASUAL_MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
+const CASUAL_MAX_SOURCE_FILES: usize = 65_536;
+const CASUAL_MAX_SOURCE_BYTES: usize = 1024 * 1024 * 1024;
 const CASUAL_MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-const CASUAL_MAX_INVENTORY_DIRECTORIES: usize = 32_768;
-const CASUAL_MAX_INVENTORY_ENTRIES: usize = 131_072;
+const CASUAL_MAX_INVENTORY_DIRECTORIES: usize = 65_536;
+const CASUAL_MAX_INVENTORY_ENTRIES: usize = 524_288;
 const CASUAL_MAX_PACKAGE_ENTRIES: usize = 16_384;
 const CASUAL_MAX_TOKENS_PER_SOURCE: usize = 2_000_000;
-const CASUAL_MAX_TOTAL_TOKENS: usize = 32_000_000;
-const CASUAL_MAX_REACHABLE_SOURCES: usize = 16_384;
+const CASUAL_MAX_TOTAL_TOKENS: usize = 128_000_000;
+const CASUAL_MAX_REACHABLE_SOURCES: usize = 65_536;
 const CASUAL_MAX_MODULE_EDGES: usize = 65_536;
 const CASUAL_MAX_MODULE_DEPTH: usize = 1_024;
 const CASUAL_MAX_PORTABLE_PATH_BYTES: usize = 16 * 1_024;
@@ -3574,6 +3560,21 @@ fn casual_cfg_test_spans(
                             .ok_or_else(|| "unpaired cfg(test) item body".to_string())?;
                     }
                     ";" => break cursor,
+                    ")" | "]" | "}"
+                        if cursor > item_start
+                            && containers[index]
+                                .is_some_and(|open| pairs[open] == Some(cursor)) =>
+                    {
+                        // The last node of a delimited list (a final struct or
+                        // struct-expression field, enum variant, parameter, or
+                        // match arm) needs no trailing comma: it ends at its own
+                        // container's closing delimiter. Stopping there keeps the
+                        // span inside the container, so a test-only last node
+                        // neither aborts the scan nor absorbs whatever follows the
+                        // container, such as the body of a function whose final
+                        // parameter is cfg(test).
+                        break cursor - 1;
+                    }
                     "}" => {
                         return Err(format!(
                             "#[cfg(test)] at byte {} is not attached to a complete item",
@@ -4147,9 +4148,10 @@ fn casual_module_edges(
             let target = casual_normalized_inclusion(path, &literal).map_err(|error| {
                 format!("cannot resolve production {include_alias}! in {path}: {error}")
             })?;
-            if !target.ends_with(".rs") || !casual_path_is_inside(&target, package_root) {
+            let supported_include = target.ends_with(".rs") || target.ends_with(".in");
+            if !supported_include || !casual_path_is_inside(&target, package_root) {
                 return Err(format!(
-                    "production {include_alias}! in {path} resolves outside package root {package_root} or to unsupported non-.rs input: {target}"
+                    "production {include_alias}! in {path} resolves outside package root {package_root} or to unsupported non-.rs/.in input: {target}"
                 ));
             }
             if !sources.contains_key(&target) {
@@ -4674,7 +4676,7 @@ fn casual_manifest_finish_statement(
 /// Inline tables, comments, and every string family are tracked explicitly;
 /// malformed delimiter state and every resource cap refuse before semantic
 /// package authority is derived.
-fn casual_manifest_statements(manifest: &str) -> Result<Vec<CasualManifestStatement>, String> {
+fn toml_statements(manifest: &str) -> Result<Vec<CasualManifestStatement>, String> {
     if manifest.len() > CASUAL_MAX_MANIFEST_BYTES {
         return Err(format!(
             "manifest exceeds the {CASUAL_MAX_MANIFEST_BYTES}-byte TOML audit cap"
@@ -4851,6 +4853,22 @@ fn casual_manifest_statements(manifest: &str) -> Result<Vec<CasualManifestStatem
     Ok(statements)
 }
 
+fn casual_manifest_statements(manifest: &str) -> Result<Vec<CasualManifestStatement>, String> {
+    let statements = toml_statements(manifest)?;
+    for statement in &statements {
+        if let CasualManifestStatement::Table {
+            path, array: true, ..
+        } = statement
+            && path
+                .first()
+                .is_some_and(|key| matches!(key.as_str(), "package" | "lib"))
+        {
+            return Err("package/lib must be TOML tables, not arrays of tables".to_string());
+        }
+    }
+    Ok(statements)
+}
+
 fn casual_manifest_string(value: &str) -> Result<String, String> {
     let value = value.trim();
     let Some(delimiter) = value.as_bytes().first().copied() else {
@@ -5014,26 +5032,18 @@ fn casual_manifest_table_path(line: &str) -> Result<Option<Vec<String>>, String>
     if !header.starts_with('[') {
         return Ok(None);
     }
-    let (inner, array) = if header.starts_with("[[") {
+    let inner = if header.starts_with("[[") {
         if !header.ends_with("]]") {
             return Err("unterminated TOML array-table header".to_string());
         }
-        (&header[2..header.len() - 2], true)
+        &header[2..header.len() - 2]
     } else {
         if !header.ends_with(']') {
             return Err("unterminated TOML table header".to_string());
         }
-        (&header[1..header.len() - 1], false)
+        &header[1..header.len() - 1]
     };
-    let path = casual_manifest_key_path(inner)?;
-    if array
-        && path
-            .first()
-            .is_some_and(|key| matches!(key.as_str(), "package" | "lib"))
-    {
-        return Err("package/lib must be TOML tables, not arrays of tables".to_string());
-    }
-    Ok(Some(path))
+    casual_manifest_key_path(inner).map(Some)
 }
 
 fn casual_manifest_assignment(line: &str) -> Result<Option<(Vec<String>, &str)>, String> {
@@ -7054,7 +7064,7 @@ fn audit_casual_print_sources(sources: &BTreeMap<String, String>) -> Vec<Violati
 }
 
 fn check_casual_print(root: &Path) -> Vec<Violation> {
-    let sources = match workspace_rust_sources(root) {
+    let sources = match workspace_inventory_sources(root, &["rs", "in"]) {
         Ok(sources) => sources,
         Err(detail) => {
             return vec![Violation {
@@ -7267,7 +7277,11 @@ fn check_goldens(root: &Path) -> Vec<Violation> {
     let mut surface_versions: Vec<(String, u32)> = Vec::new();
     let mut in_surfaces = false;
     let mut in_goldens = false;
-    let mut goldens: Vec<(String, String, String, String)> = Vec::new();
+    enum GoldenLocation<'a> {
+        RustConst(&'a str),
+        JsonKey(&'a str),
+    }
+    let mut goldens = Vec::new();
     for line in registry.lines() {
         if line.starts_with("\"surfaces\"") {
             in_surfaces = true;
@@ -7393,14 +7407,23 @@ fn check_goldens(root: &Path) -> Vec<Violation> {
         }
         if in_goldens && line.trim_start().starts_with('{') {
             seen_golden_rows += 1;
-            let (Some(g), Some(file), Some(name), Some(deps)) = (
+            let (Some(g), Some(file), Some(deps)) = (
                 field(line, "golden"),
                 field(line, "file"),
-                field(line, "const"),
                 field(line, "depends_on"),
             ) else {
                 violations.push(bail(format!("malformed golden row: {line}")));
                 continue;
+            };
+            let location = match (field(line, "const"), field(line, "json_key")) {
+                (Some(name), None) if !name.is_empty() => GoldenLocation::RustConst(name),
+                (None, Some(key)) if !key.is_empty() => GoldenLocation::JsonKey(key),
+                _ => {
+                    violations.push(bail(format!(
+                        "golden {g}: declare exactly one of const or json_key"
+                    )));
+                    continue;
+                }
             };
             if field(line, "justification").is_none_or(|j| j.len() < 20) {
                 violations.push(bail(format!(
@@ -7408,12 +7431,7 @@ fn check_goldens(root: &Path) -> Vec<Violation> {
                      committed-tree, two-mode evidence trail)"
                 )));
             }
-            goldens.push((
-                g.to_string(),
-                file.to_string(),
-                name.to_string(),
-                deps.to_string(),
-            ));
+            goldens.push((g, file, location, deps));
         }
     }
     // The reader must have SEEN every row the file declares. A shortfall means
@@ -7438,13 +7456,32 @@ fn check_goldens(root: &Path) -> Vec<Violation> {
             }
         }
     }
-    for (g, file, name, deps) in &goldens {
+    for (g, file, location, deps) in goldens {
         let src = std::fs::read_to_string(root.join(file)).unwrap_or_default();
-        if !src.contains(&format!("const {name}")) {
-            violations.push(bail(format!(
-                "golden {g}: {file} no longer declares `const {name}` — update or retire \
-                 the registry row"
-            )));
+        match location {
+            GoldenLocation::RustConst(name) if !src.contains(&format!("const {name}")) => {
+                violations.push(bail(format!(
+                    "golden {g}: {file} no longer declares `const {name}` — update or retire \
+                     the registry row"
+                )));
+            }
+            GoldenLocation::JsonKey(key) => {
+                let valid_hash = match depgraph::JsonParser::new(&src).finish() {
+                    Ok(depgraph::JsonValue::Object(fields)) => matches!(
+                        fields.get(key),
+                        Some(depgraph::JsonValue::String(hash))
+                            if hash.len() == 64
+                                && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    ),
+                    _ => false,
+                };
+                if !valid_hash {
+                    violations.push(bail(format!(
+                        "golden {g}: {file} must declare a 64-digit lowercase hexadecimal hash at {key:?}"
+                    )));
+                }
+            }
+            GoldenLocation::RustConst(_) => {}
         }
         for pair in deps.split(',') {
             let Some((sid, pinned)) = pair.split_once('=') else {
@@ -7481,22 +7518,6 @@ fn check_goldens(root: &Path) -> Vec<Violation> {
 // diagnostics.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LockRow {
-    lib: String,
-    version: String,
-    git_head: String,
-    remote: String,
-    path: String,
-}
-
-const CONSTELLATION_LOCK_SCHEMA: &str = "frankensim-constellation-lock-v2";
-const CONSTELLATION_LOCK_IDENTITY_VERSION: u32 = 1;
-const CONSTELLATION_LOCK_IDENTITY_DOMAIN: &str = "org.frankensim.xtask.constellation-lock.v1";
-const CONSTELLATION_LOCK_WRITER_IDENTITY_VERSION: u32 = 2;
-const CONSTELLATION_LOCK_WRITER_IDENTITY_DOMAIN: &str =
-    "org.frankensim.xtask.constellation-lock-writer.v2";
-const CONSTELLATION_LOCK_NOTE: &str = "lock_hash covers (lib, version, git_head) only — paths are per-machine; remote is transport for bootstrap-constellation (content identity is the git head)";
 const MAX_CONSTELLATION_LOCK_BYTES: usize = 1_048_576;
 
 fn decode_constellation_lock(bytes: Vec<u8>) -> Result<String, String> {
@@ -8117,7 +8138,64 @@ fn verify_pinned_clean(row: &LockRow, target: &Path) -> Result<(), String> {
     })
 }
 
+/// Count package tables, including same-version packages from different sources.
+/// Dependency references and unused patches do not represent resolved packages.
+fn verify_runtime_identity(cargo_lock: &str, pinned: &str) -> Result<(), String> {
+    let statements =
+        toml_statements(cargo_lock).map_err(|error| format!("cannot parse Cargo.lock: {error}"))?;
+    let mut versions = Vec::new();
+    for table in
+        statements.chunk_by(|_, next| matches!(next, CasualManifestStatement::Assignment { .. }))
+    {
+        let Some((
+            CasualManifestStatement::Table {
+                path, array: true, ..
+            },
+            fields,
+        )) = table.split_first()
+        else {
+            continue;
+        };
+        if !casual_manifest_key_is(path, &["package"]) {
+            continue;
+        }
+        let field = |name| {
+            fields
+                .iter()
+                .find_map(|field| match field {
+                    CasualManifestStatement::Assignment { key, value, .. }
+                        if casual_manifest_key_is(key, &[name]) =>
+                    {
+                        Some(casual_manifest_string(value))
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| format!("Cargo.lock package missing {name}"))?
+        };
+        if field("name")? == "asupersync" {
+            versions.push(field("version")?);
+        }
+    }
+    match versions.as_slice() {
+        [version] if version == pinned => Ok(()),
+        [version] => Err(format!(
+            "Cargo.lock resolves asupersync {version}, constellation.lock pins {pinned}"
+        )),
+        _ => Err(format!(
+            "Cargo.lock must resolve exactly one asupersync package; found {}: {versions:?}",
+            versions.len()
+        )),
+    }
+}
+
 fn verify_constellation_rows(root: &Path, rows: &[LockRow]) -> Result<(), String> {
+    let runtime = rows
+        .iter()
+        .find(|row| row.lib == "asupersync")
+        .ok_or("constellation.lock is missing the asupersync pin")?;
+    let lock = std::fs::read_to_string(root.join("Cargo.lock"))
+        .map_err(|error| format!("Cargo.lock unreadable: {error}"))?;
+    verify_runtime_identity(&lock, &runtime.version)?;
     if rows.len() != CONSTELLATION_REPOS.len() {
         return Err(format!(
             "lock declares {} libraries, expected {}",
@@ -8370,6 +8448,177 @@ fn cmd_bootstrap(root: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    for path in children {
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "target" | ".git" | "node_modules" | "dist") {
+                continue;
+            }
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn resolve_rustfmt() -> PathBuf {
+    if let Ok(output) = std::process::Command::new("rustup")
+        .args(["which", "rustfmt"])
+        .output()
+        && output.status.success()
+    {
+        let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !resolved.is_empty() {
+            return PathBuf::from(resolved);
+        }
+    }
+    PathBuf::from("rustfmt")
+}
+
+/// Batched rustfmt checker (`xtask check-fmt [crate-or-path ...]`) that avoids
+/// macOS `ARG_MAX` (`os error 7`) encountered by `cargo fmt --all --check` on
+/// 22,000+ tracked `.rs` files while using the pinned `rust-toolchain.toml`
+/// `rustfmt` binary.
+fn cmd_check_fmt(root: &Path, filters: &[String]) -> ExitCode {
+    let rustfmt = resolve_rustfmt();
+    let version = std::process::Command::new(&rustfmt)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let Some(version) = version else {
+        eprintln!(
+            "error: pinned rustfmt unavailable at {}; install the rustfmt component for rust-toolchain.toml",
+            rustfmt.display()
+        );
+        return ExitCode::FAILURE;
+    };
+
+    let mut targets: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    if filters.is_empty() {
+        let manifests = match load_workspace(root) {
+            Ok(m) => m,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        for m in manifests {
+            let mut files = Vec::new();
+            collect_rs_files(&m.dir, &mut files);
+            if !files.is_empty() {
+                targets.push((m.name, files));
+            }
+        }
+        let xtask_dir = root.join("xtask");
+        let mut xtask_files = Vec::new();
+        collect_rs_files(&xtask_dir, &mut xtask_files);
+        if !xtask_files.is_empty() {
+            targets.push(("xtask".to_string(), xtask_files));
+        }
+    } else {
+        for filter in filters {
+            let candidate_path = root.join(filter);
+            let crate_dir = root.join("crates").join(filter);
+            let resolved = if candidate_path.exists() {
+                candidate_path
+            } else if crate_dir.is_dir() {
+                crate_dir
+            } else {
+                eprintln!("error: unknown crate or path for check-fmt: {filter}");
+                return ExitCode::FAILURE;
+            };
+            let mut files = Vec::new();
+            if resolved.is_file() {
+                files.push(resolved);
+            } else {
+                collect_rs_files(&resolved, &mut files);
+            }
+            targets.push((filter.clone(), files));
+        }
+    }
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+    const BATCH_SIZE: usize = 128;
+    let mut files_checked = 0usize;
+    let mut unformatted_files = 0usize;
+    let mut unformatted_crates = 0usize;
+    let mut tool_errors = 0usize;
+
+    for (label, files) in &targets {
+        let mut crate_diffs = Vec::new();
+        for batch in files.chunks(BATCH_SIZE) {
+            files_checked += batch.len();
+            let output = match std::process::Command::new(&rustfmt)
+                .arg("--edition")
+                .arg("2024")
+                .arg("--check")
+                .arg("--files-with-diff")
+                .args(batch)
+                .current_dir(root)
+                .output()
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    eprintln!("error: failed to spawn {}: {error}", rustfmt.display());
+                    tool_errors += 1;
+                    continue;
+                }
+            };
+            if !output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let mut found_paths = 0usize;
+                for line in stdout.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        crate_diffs.push(trimmed.to_string());
+                        found_paths += 1;
+                    }
+                }
+                if found_paths == 0 {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    eprintln!("rustfmt error on {label}: {}", stderr.trim());
+                    tool_errors += 1;
+                }
+            }
+        }
+        if !crate_diffs.is_empty() {
+            unformatted_crates += 1;
+            unformatted_files += crate_diffs.len();
+            println!(
+                "{{\"check\":\"rustfmt\",\"crate\":\"{}\",\"verdict\":\"violation\",\"unformatted_files\":{}}}",
+                json_escape(label),
+                crate_diffs.len()
+            );
+        }
+    }
+
+    println!(
+        "{{\"check\":\"rustfmt\",\"verdict\":\"summary\",\"rustfmt\":\"{}\",\"crates_checked\":{},\"files_checked\":{},\"unformatted_crates\":{},\"unformatted_files\":{},\"tool_errors\":{}}}",
+        json_escape(&version),
+        targets.len(),
+        files_checked,
+        unformatted_crates,
+        unformatted_files,
+        tool_errors
+    );
+    if unformatted_files == 0 && tool_errors == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let cmd = std::env::args()
         .nth(1)
@@ -8432,6 +8681,32 @@ fn main() -> ExitCode {
             return match source_manifest::generate(&root, &scope) {
                 Ok(()) => {
                     eprintln!("structural source manifest and SPDX 2.3 rendering regenerated");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        "bundle-constellation" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return match constellation_bundle::run_bundle_cli(&root, &args) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        "verify-constellation-bundle" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return match constellation_bundle::run_verify_cli(&args) {
+                Ok(json) => {
+                    println!("{json}");
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
@@ -8579,6 +8854,72 @@ fn main() -> ExitCode {
                 }
             };
         }
+        "render-app-origins" => {
+            let rest: Vec<String> = std::env::args().skip(2).collect();
+            return match app_lint::render_command(&root, &rest) {
+                Ok(table) => {
+                    print!("{table}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        "check-sheaf-coherence" => {
+            let (violations, policy_notes) = sheaf_coherence::check(&root);
+            let lane = LaneFilter::from_args();
+            let (violations, policy_notes, checks) =
+                lane.apply(violations, policy_notes, vec![sheaf_coherence::CHECK]);
+            return emit(&violations, &[], &policy_notes, &checks, 0);
+        }
+        "producer-merkle" => {
+            let mut target: Option<String> = None;
+            let mut commit: Option<String> = None;
+            let mut args = std::env::args().skip(2);
+            while let Some(arg) = args.next() {
+                if arg == "--commit" {
+                    let Some(sha) = args.next() else {
+                        eprintln!("error: --commit requires a git commit SHA");
+                        return ExitCode::FAILURE;
+                    };
+                    commit = Some(sha);
+                } else if let Some(sha) = arg.strip_prefix("--commit=") {
+                    commit = Some(sha.to_string());
+                } else if target.is_none() {
+                    target = Some(arg);
+                } else {
+                    eprintln!("error: unexpected argument {arg:?} to producer-merkle");
+                    return ExitCode::FAILURE;
+                }
+            }
+            return match maturity::print_producer_merkle(
+                &root,
+                target.as_deref(),
+                commit.as_deref(),
+            ) {
+                Ok(out) => {
+                    print!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        "check-fmt" => {
+            let filters: Vec<String> = std::env::args().skip(2).collect();
+            return cmd_check_fmt(&root, &filters);
+        }
+        "check-known-red" => {
+            let (violations, policy_notes) = suite_receipt::check_known_red(&root);
+            let lane = LaneFilter::from_args();
+            let (violations, policy_notes, checks) =
+                lane.apply(violations, policy_notes, vec!["known-red"]);
+            return emit(&violations, &[], &policy_notes, &checks, 0);
+        }
         _ => {}
     }
     let manifests = match load_workspace(&root) {
@@ -8603,6 +8944,10 @@ fn main() -> ExitCode {
     let (violations, checks): (Vec<Violation>, Vec<&str>) = match cmd.as_str() {
         "check-layers" => (check_layers(&manifests), vec!["layers"]),
         "check-deps" => (check_deps(&manifests), vec!["dependency-policy"]),
+        "check-standalone-locks" => (
+            check_standalone_locks(&root, &mut policy_notes),
+            vec![STANDALONE_LOCKS],
+        ),
         "check-contracts" => {
             let mut v = check_contracts(&manifests);
             let (layout, notes) =
@@ -8639,6 +8984,131 @@ fn main() -> ExitCode {
             let report = manifest_fixture::check_manifest_fixture(&root);
             policy_notes = report.decisions;
             (report.violations, vec!["manifest-fixture"])
+        }
+        "check-manifest-cycle-gate" => {
+            let pos_path = root.join("tests/fixtures/manifest_cycle_gate/positive_dag.v2.json");
+            let neg_path = root.join("tests/fixtures/manifest_cycle_gate/hostile_cycle.v2.json");
+            let v1_path = root.join("tests/fixtures/manifest_cycle_gate/legacy_positive.v1.json");
+            let mut violations = Vec::new();
+            let pos_opts = manifest_cycle_gate::GateOptions {
+                stage_id: "positive_dag".to_string(),
+                ..manifest_cycle_gate::GateOptions::default()
+            };
+            let neg_opts = manifest_cycle_gate::GateOptions {
+                stage_id: "hostile_cycle".to_string(),
+                ..manifest_cycle_gate::GateOptions::default()
+            };
+            let mut pos_hash = None;
+            match std::fs::read(&pos_path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| {
+                    let g = manifest_cycle_gate::parse_manifest_graph_v2(&b)
+                        .map_err(|e| e.to_string())?;
+                    let rcpt = manifest_cycle_gate::evaluate_manifest_graph(
+                        &g,
+                        &pos_opts,
+                        &mut || false,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    manifest_cycle_gate::verify_retained_receipt(&b, &rcpt, &pos_opts)
+                        .map_err(|e| e.to_string())?;
+                    Ok(rcpt)
+                }) {
+                Ok(rcpt) => {
+                    pos_hash = Some(rcpt.graph_content_id.clone());
+                    policy_notes.push(PolicyNote {
+                        check: "manifest-cycle-gate",
+                        crate_name: "<positive_dag>".to_string(),
+                        verdict: "admit",
+                        detail: format!(
+                            "nodes={} edges={} blake3={}",
+                            rcpt.node_count,
+                            rcpt.edge_count,
+                            &rcpt.graph_content_id[..16]
+                        ),
+                    });
+                }
+                Err(detail) => violations.push(Violation {
+                    check: "manifest-cycle-gate",
+                    crate_name: "<positive_dag>".to_string(),
+                    detail,
+                }),
+            }
+            match std::fs::read(&v1_path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| {
+                    let g = manifest_cycle_gate::migrate_v1_to_v2(&b)
+                        .map_err(|e| e.to_string())?;
+                    manifest_cycle_gate::evaluate_manifest_graph(&g, &pos_opts, &mut || false)
+                        .map_err(|e| e.to_string())
+                }) {
+                Ok(rcpt) if pos_hash.as_deref() == Some(rcpt.graph_content_id.as_str()) => {
+                    policy_notes.push(PolicyNote {
+                        check: "manifest-cycle-gate",
+                        crate_name: "<legacy_v1_migration>".to_string(),
+                        verdict: "admit",
+                        detail: format!("migrated_v1_to_v2 blake3={}", &rcpt.graph_content_id[..16]),
+                    });
+                }
+                Ok(rcpt) => violations.push(Violation {
+                    check: "manifest-cycle-gate",
+                    crate_name: "<legacy_v1_migration>".to_string(),
+                    detail: format!(
+                        "v1->v2 migration digest {} diverged from positive_dag",
+                        rcpt.graph_content_id
+                    ),
+                }),
+                Err(detail) => violations.push(Violation {
+                    check: "manifest-cycle-gate",
+                    crate_name: "<legacy_v1_migration>".to_string(),
+                    detail,
+                }),
+            }
+            match std::fs::read(&neg_path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| {
+                    let g = manifest_cycle_gate::parse_manifest_graph_v2(&b)
+                        .map_err(|e| e.to_string())?;
+                    let (rcpt, err) = manifest_cycle_gate::evaluate_manifest_graph_with_refusal_receipt(
+                        &g,
+                        &neg_opts,
+                        &mut || false,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    manifest_cycle_gate::verify_retained_receipt(&b, &rcpt, &neg_opts)
+                        .map_err(|e| e.to_string())?;
+                    Ok((rcpt, err))
+                }) {
+                Ok((rcpt, Some(manifest_cycle_gate::ManifestGateError::DirectedCycle { .. }))) => {
+                    policy_notes.push(PolicyNote {
+                        check: "manifest-cycle-gate",
+                        crate_name: "<hostile_cycle>".to_string(),
+                        verdict: "admit",
+                        detail: format!(
+                            "hostile_refused={} witness={}",
+                            rcpt.reason_code,
+                            rcpt.cycle_witness
+                                .as_deref()
+                                .map(|w| w.join("->"))
+                                .unwrap_or_default()
+                        ),
+                    });
+                }
+                Ok((rcpt, _)) => violations.push(Violation {
+                    check: "manifest-cycle-gate",
+                    crate_name: "<hostile_cycle>".to_string(),
+                    detail: format!(
+                        "hostile fixture failed to refuse with DirectedCycle (got {})",
+                        rcpt.reason_code
+                    ),
+                }),
+                Err(detail) => violations.push(Violation {
+                    check: "manifest-cycle-gate",
+                    crate_name: "<hostile_cycle>".to_string(),
+                    detail,
+                }),
+            }
+            (violations, vec!["manifest-cycle-gate"])
         }
         "check-constellation-assessment" => (
             constellation_assessment::check(&root),
@@ -8677,6 +9147,11 @@ fn main() -> ExitCode {
             let report = instrument_claims::check(&root);
             policy_notes = report.decisions;
             (report.violations, vec![instrument_claims::CHECK])
+        }
+        "check-kitchen-claims" => {
+            let report = kitchen_claims::check(&root);
+            policy_notes = report.decisions;
+            (report.violations, vec![kitchen_claims::CHECK])
         }
         "check-critical-path" => {
             let report = critical_path::check_critical_path(&root);
@@ -8727,6 +9202,21 @@ fn main() -> ExitCode {
         }
         "check-spine-ratchet" => (spine_ratchet::check(&root), vec![spine_ratchet::CHECK]),
         "check-enumeration" => (enumeration::check(&root), vec![enumeration::CHECK]),
+        "check-apps" => (app_lint::check(&root), vec![app_lint::CHECK]),
+        "check-wasm-freshness" => (wasm_matrix::check(&root), vec![wasm_matrix::CHECK]),
+        "check-cli-provenance" => (cli_provenance::check(&root), vec![cli_provenance::CHECK]),
+        "check-doctrine-guards" => (
+            doctrine_guards::check(&root),
+            vec![
+                doctrine_guards::CHECK_DEFAULTS,
+                doctrine_guards::CHECK_NAKED_SCALARS,
+            ],
+        ),
+        "check-sheaf-coherence" => {
+            let (violations, notes) = sheaf_coherence::check(&root);
+            policy_notes = notes;
+            (violations, vec![sheaf_coherence::CHECK])
+        }
         "check-citable-producers" => (check_citable_producers(&root), vec![CITABLE_PRODUCER_CHECK]),
         "check-all" => {
             let mut v = check_layers(&manifests);
@@ -8752,6 +9242,7 @@ fn main() -> ExitCode {
             let manifest_report = manifest_fixture::check_manifest_fixture(&root);
             v.extend(manifest_report.violations);
             policy_notes = manifest_report.decisions;
+            v.extend(check_standalone_locks(&root, &mut policy_notes));
             let docs_report = claims::check_docs(&root);
             v.extend(docs_report.violations);
             policy_notes.extend(docs_report.decisions);
@@ -8761,6 +9252,9 @@ fn main() -> ExitCode {
             let instrument_claims_report = instrument_claims::check(&root);
             v.extend(instrument_claims_report.violations);
             policy_notes.extend(instrument_claims_report.decisions);
+            let kitchen_claims_report = kitchen_claims::check(&root);
+            v.extend(kitchen_claims_report.violations);
+            policy_notes.extend(kitchen_claims_report.decisions);
             let critical_path_report = critical_path::check_critical_path(&root);
             v.extend(critical_path_report.violations);
             policy_notes.extend(critical_path_report.decisions);
@@ -8781,6 +9275,12 @@ fn main() -> ExitCode {
             v.extend(closures::check_closures(&root));
             v.extend(spine_ratchet::check(&root));
             v.extend(enumeration::check(&root));
+            v.extend(app_lint::check(&root));
+            v.extend(cli_provenance::check(&root));
+            v.extend(doctrine_guards::check(&root));
+            let sheaf_report = sheaf_coherence::check(&root);
+            v.extend(sheaf_report.0);
+            policy_notes.extend(sheaf_report.1);
             let spine_metrics_report = spine_metrics::check(&root);
             v.extend(spine_metrics_report.0);
             policy_notes.extend(spine_metrics_report.1);
@@ -8801,6 +9301,7 @@ fn main() -> ExitCode {
                 vec![
                     "layers",
                     "dependency-policy",
+                    STANDALONE_LOCKS,
                     "contracts",
                     contract_layout::PARTS_CHECK,
                     contract_layout::SHRINK_CHECK,
@@ -8825,6 +9326,7 @@ fn main() -> ExitCode {
                     "capability-matrix",
                     "capability-maturity",
                     instrument_claims::CHECK,
+                    kitchen_claims::CHECK,
                     critical_path::CHECK,
                     moonshot_policy::CHECK,
                     "claim-integrity-gate",
@@ -8835,6 +9337,11 @@ fn main() -> ExitCode {
                     "closure-evidence",
                     spine_ratchet::CHECK,
                     enumeration::CHECK,
+                    app_lint::CHECK,
+                    cli_provenance::CHECK,
+                    doctrine_guards::CHECK_DEFAULTS,
+                    doctrine_guards::CHECK_NAKED_SCALARS,
+                    sheaf_coherence::CHECK,
                     spine_metrics::CHECK,
                     tropical_path::CHECK,
                     suite_receipt::CHECK,
@@ -8844,12 +9351,12 @@ fn main() -> ExitCode {
         }
         other => {
             eprintln!(
-                "unknown command {other:?}; use check-layers|check-deps|check-contracts|\
+                "unknown command {other:?}; use check-layers|check-deps|check-standalone-locks|check-contracts|\
                  check-unsafe|check-powi|check-obs-events|check-casual-print|check-terminology|\
-                 check-goldens|check-docs|check-claims|check-closures|check-maturity|check-instrument-claims|check-critical-path|check-moonshots|check-claim-integrity|check-schemas|check-consolidation|check-program-metrics|\
-                 check-identities|check-state-charters|check-manifest-fixture|check-constellation-assessment|check-constellation-drift|check-oracle-determinism|check-source-manifest|check-vv-scorecard|check-color-admission|check-no-promotion|check-citable-producers|\
+                 check-goldens|check-docs|check-claims|check-closures|check-maturity|check-instrument-claims|check-kitchen-claims|check-critical-path|check-moonshots|check-claim-integrity|check-schemas|check-consolidation|check-program-metrics|\
+                 check-identities|check-state-charters|check-manifest-fixture|check-constellation-assessment|check-constellation-drift|check-oracle-determinism|check-source-manifest|check-vv-scorecard|check-color-admission|check-no-promotion|check-citable-producers|check-apps|check-wasm-freshness|check-cli-provenance|check-doctrine-guards|check-sheaf-coherence|\
                  check-all|generate-identities|generate-constellation-assessment|generate-source-manifest|generate-vv-scorecard|generate-program-metrics|generate-spine-metrics|generate-tropical-path|generate-suite-receipt|record-program-metrics|compatibility-report|lock-constellation|\
-                 check-constellation|check-spine-metrics|check-tropical-path|check-suite-receipt|depgraph-receipt|matdb-pack|matdb-catalog"
+                 check-constellation|bundle-constellation|verify-constellation-bundle|check-spine-metrics|check-tropical-path|check-suite-receipt|check-fmt|producer-merkle|depgraph-receipt|matdb-pack|matdb-catalog|render-app-origins"
             );
             return ExitCode::FAILURE;
         }
@@ -10066,6 +10573,67 @@ mod tests {
     }
 
     #[test]
+    fn casual_print_cfg_test_last_list_node_ends_at_its_container_close() {
+        // A cfg(test) final node without a trailing comma: struct field,
+        // struct-expression field (fs-render polarization.rs on 2026-12-18),
+        // enum variant, and match arm. Each must resolve, and the production
+        // function after it must stay visible.
+        let last_nodes = [(
+            "crates/fs-new/src/lib.rs".to_string(),
+            concat!(
+                "pub struct S { a: u8, #[cfg(test)] b: u8 }\n",
+                "pub fn build() -> S { S { a: 1, #[cfg(test)] b: 2 } }\n",
+                "pub enum Mode { Production, #[cfg(test)] TestOnly }\n",
+                "pub fn pick(x: u8) -> u8 { match x { #[cfg(not(test))] _ => 1, #[cfg(test)] _ => 2 } }\n",
+                "pub fn leak() { println!(\"production\"); }\n",
+            )
+            .to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let last_node_violations = audit_casual_print_sources(&last_nodes);
+        assert_eq!(last_node_violations.len(), 1, "{last_node_violations:?}");
+        assert!(
+            last_node_violations[0]
+                .detail
+                .contains("println! in fn leak"),
+            "{last_node_violations:?}"
+        );
+
+        // A cfg(test) final parameter must not mark its function's body test-only.
+        let last_parameter = [(
+            "crates/fs-new/src/lib.rs".to_string(),
+            "pub fn leak(a: u8, #[cfg(test)] b: u8) { println!(\"production {a}\"); }\n"
+                .to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let parameter_violations = audit_casual_print_sources(&last_parameter);
+        assert_eq!(parameter_violations.len(), 1, "{parameter_violations:?}");
+        assert!(
+            parameter_violations[0]
+                .detail
+                .contains("println! in fn leak"),
+            "{parameter_violations:?}"
+        );
+
+        // An attribute with no node before the close still refuses.
+        let dangling = [(
+            "crates/fs-new/src/lib.rs".to_string(),
+            "pub struct S { a: u8, #[cfg(test)] }\n".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let dangling_violations = audit_casual_print_sources(&dangling);
+        assert!(
+            dangling_violations.iter().any(|violation| violation
+                .detail
+                .contains("is not attached to a complete item")),
+            "{dangling_violations:?}"
+        );
+    }
+
+    #[test]
     fn casual_print_cfg_braced_macro_items_do_not_hide_following_production_items() {
         let following_function = [(
             "crates/fs-new/src/lib.rs".to_string(),
@@ -10186,6 +10754,81 @@ mod tests {
         .map(|(path, source)| (path.to_string(), source.to_string()))
         .collect();
         assert!(audit_casual_print_sources(&test_only).is_empty());
+    }
+
+    #[test]
+    fn casual_print_include_scans_in_package_dot_in_tables_fail_closed() {
+        let clean = [
+            (
+                "crates/fs-new/src/lib.rs",
+                "const TABLE: [[f64; 2]; 2] = include!(\"../data/table.in\");\n",
+            ),
+            (
+                "crates/fs-new/data/table.in",
+                "// SPDX-License-Identifier: CC-BY-SA-4.0\n[[1.0, 2.0], [3.0, 4.0]]\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, source)| (path.to_string(), source.to_string()))
+        .collect();
+        assert!(audit_casual_print_sources(&clean).is_empty());
+
+        let leaky = [
+            (
+                "crates/fs-new/src/lib.rs",
+                "fn run() { let _ = include!(\"../data/table.in\"); }\n",
+            ),
+            (
+                "crates/fs-new/data/table.in",
+                "{ println!(\"hidden inside .in\"); 1.0 }\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, source)| (path.to_string(), source.to_string()))
+        .collect();
+        let leaky_violations = audit_casual_print_sources(&leaky);
+        assert_eq!(leaky_violations.len(), 1, "{leaky_violations:?}");
+        assert!(leaky_violations[0].detail.contains("data/table.in"));
+
+        let outside = [
+            (
+                "crates/fs-new/src/lib.rs",
+                "const TABLE: [f64; 1] = include!(\"../../../outside.in\");\n",
+            ),
+            ("outside.in", "[1.0]\n"),
+        ]
+        .into_iter()
+        .map(|(path, source)| (path.to_string(), source.to_string()))
+        .collect();
+        let outside_violations = audit_casual_print_sources(&outside);
+        assert_eq!(outside_violations.len(), 1, "{outside_violations:?}");
+        assert!(
+            outside_violations[0]
+                .detail
+                .contains("outside package root")
+        );
+
+        let unsupported_ext = [
+            (
+                "crates/fs-new/src/lib.rs",
+                "const TABLE: [f64; 1] = include!(\"../data/table.txt\");\n",
+            ),
+            ("crates/fs-new/data/table.txt", "[1.0]\n"),
+        ]
+        .into_iter()
+        .map(|(path, source)| (path.to_string(), source.to_string()))
+        .collect();
+        let unsupported_violations = audit_casual_print_sources(&unsupported_ext);
+        assert_eq!(
+            unsupported_violations.len(),
+            1,
+            "{unsupported_violations:?}"
+        );
+        assert!(
+            unsupported_violations[0]
+                .detail
+                .contains("unsupported non-.rs/.in input")
+        );
     }
 
     #[test]
@@ -12339,10 +12982,187 @@ path = "src/h\u0069dden.rs"
     }
 
     #[test]
+    fn cargo_lock_requires_one_asupersync_package_matching_the_pin() {
+        let path = "[[package]]\nname = \"asupersync\"\nversion = \"0.6.2\"\n";
+        let registry =
+            format!("{path}source = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
+        let other = "[[package]]\nname = \"fs-exec\"\nversion = \"0.0.1\"\ndependencies = [\n \"asupersync\",\n]\n";
+        let unused = "[[patch.unused]]\nname = \"asupersync\"\nversion = \"0.5.0\"\n";
+        assert!(verify_runtime_identity(&format!("{other}{path}{unused}"), "0.6.2").is_ok());
+        assert!(
+            verify_runtime_identity(&format!("{other}{unused}"), "0.6.2")
+                .unwrap_err()
+                .contains("found 0")
+        );
+        for second in [registry.clone(), registry.replace("0.6.2", "0.4.11")] {
+            assert!(
+                verify_runtime_identity(&format!("{path}{second}"), "0.6.2")
+                    .unwrap_err()
+                    .contains("found 2")
+            );
+        }
+        assert!(
+            verify_runtime_identity(path, "0.7.0")
+                .unwrap_err()
+                .contains("constellation.lock pins 0.7.0")
+        );
+    }
+
+    /// Verify that the tracked `constellation.lock` `asupersync` entry matches
+    /// the single `asupersync` package resolved in `Cargo.lock` in both version
+    /// and revision (NFp4-01 / FD-ASUP-01).
+    ///
+    /// Revision resolution policy:
+    /// - When `Cargo.lock` carries a `git+...#<sha>` source for `asupersync`,
+    ///   compare `<sha>` directly against `constellation.lock`'s `git_head`.
+    /// - When `Cargo.lock` resolves `asupersync` by path (`../asupersync`, no
+    ///   `source` field in `Cargo.lock`), verify that `../asupersync/Cargo.toml`
+    ///   declares the same version and, whenever `../asupersync/.git` is
+    ///   present, that the release tag `v<version>` peels to `git_head` and
+    ///   `git show <git_head>:Cargo.toml` declares `<version>`. (Comparing the
+    ///   tagged release commit rather than live `HEAD` keeps the test valid as
+    ///   sibling development advances on `../asupersync` `main`.)
+    #[test]
+    fn constellation_asupersync_matches_cargo_lock() {
+        let tracked_constellation = include_str!("../../constellation.lock");
+        let tracked_cargo_lock = include_str!("../../Cargo.lock");
+
+        let (recorded_hash, rows) =
+            parse_lock_rows(tracked_constellation).expect("tracked constellation.lock is valid");
+        let computed_hash = format!(
+            "{:016x}",
+            fnv1a64(
+                lock_rows_identity(&rows)
+                    .expect("tracked constellation.lock rows are unique")
+                    .as_bytes()
+            )
+        );
+        assert_eq!(recorded_hash, computed_hash);
+
+        let asup_row = rows
+            .iter()
+            .find(|row| row.lib == "asupersync")
+            .expect("constellation.lock must contain an asupersync row");
+        assert_eq!(
+            asup_row.git_head.len(),
+            40,
+            "asupersync git_head must be a 40-hex commit SHA, got {}",
+            asup_row.git_head
+        );
+        assert!(
+            asup_row
+                .git_head
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "asupersync git_head must be lowercase hex, got {}",
+            asup_row.git_head
+        );
+
+        // 1. Version match: Cargo.lock resolves exactly one asupersync matching constellation.lock.
+        assert_eq!(
+            verify_runtime_identity(tracked_cargo_lock, &asup_row.version),
+            Ok(()),
+            "Cargo.lock asupersync must match constellation.lock"
+        );
+
+        // 2. Revision match: inspect optional Cargo.lock `source` and sibling `../asupersync`.
+        let statements = toml_statements(tracked_cargo_lock).expect("parse tracked Cargo.lock");
+        let mut asup_sources: Vec<Option<String>> = Vec::new();
+        for table in statements
+            .chunk_by(|_, next| matches!(next, CasualManifestStatement::Assignment { .. }))
+        {
+            let Some((
+                CasualManifestStatement::Table {
+                    path, array: true, ..
+                },
+                fields,
+            )) = table.split_first()
+            else {
+                continue;
+            };
+            if !casual_manifest_key_is(path, &["package"]) {
+                continue;
+            }
+            let get_str = |key_name: &str| {
+                fields.iter().find_map(|field| match field {
+                    CasualManifestStatement::Assignment { key, value, .. }
+                        if casual_manifest_key_is(key, &[key_name]) =>
+                    {
+                        casual_manifest_string(value).ok()
+                    }
+                    _ => None,
+                })
+            };
+            if get_str("name").as_deref() == Some("asupersync") {
+                asup_sources.push(get_str("source"));
+            }
+        }
+        assert_eq!(
+            asup_sources.len(),
+            1,
+            "expected exactly one asupersync package in Cargo.lock"
+        );
+        if let Some(src) = &asup_sources[0] {
+            if let Some(rev) = src
+                .strip_prefix("git+")
+                .and_then(|rest| rest.rsplit_once('#'))
+                .map(|(_, r)| r)
+            {
+                assert_eq!(
+                    rev, asup_row.git_head,
+                    "Cargo.lock git revision must match constellation.lock git_head"
+                );
+            }
+        } else {
+            let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("xtask sits directly under workspace root");
+            let asup_dir = ws_root
+                .parent()
+                .expect("workspace sits beside sibling directories")
+                .join("asupersync");
+            let sibling_manifest = std::fs::read_to_string(asup_dir.join("Cargo.toml"))
+                .expect("sibling ../asupersync/Cargo.toml must be readable");
+            assert_eq!(
+                first_version_in(&sibling_manifest).as_deref(),
+                Some(asup_row.version.as_str()),
+                "sibling ../asupersync/Cargo.toml version must match constellation.lock"
+            );
+            if asup_dir.join(".git").exists() {
+                let tag_spec = format!("v{}^{{commit}}", asup_row.version);
+                let tag_commit = git_out(&asup_dir, &["rev-parse", &tag_spec])
+                    .expect("release tag v<version> must resolve in ../asupersync");
+                assert_eq!(
+                    tag_commit, asup_row.git_head,
+                    "tag {tag_spec} in ../asupersync must point to constellation.lock git_head"
+                );
+                let pinned_spec = format!("{}:Cargo.toml", asup_row.git_head);
+                let pinned_manifest = git_out(&asup_dir, &["show", &pinned_spec])
+                    .expect("Cargo.toml at constellation.lock git_head must be readable");
+                assert_eq!(
+                    first_version_in(&pinned_manifest).as_deref(),
+                    Some(asup_row.version.as_str()),
+                    "Cargo.toml at constellation.lock git_head must declare {}",
+                    asup_row.version
+                );
+            }
+        }
+
+        // 3. Negative control: historical pre-change mismatch (0.5.0 pin vs 0.6.2 lock) fails.
+        let pre_change_lock = "[[package]]\nname = \"asupersync\"\nversion = \"0.6.2\"\n";
+        let err = verify_runtime_identity(pre_change_lock, "0.5.0")
+            .expect_err("0.5.0 constellation pin against 0.6.2 Cargo.lock must disagree");
+        assert!(
+            err.contains("0.6.2") && err.contains("0.5.0"),
+            "disagreement error must name both versions, got: {err}"
+        );
+    }
+
+    #[test]
     fn tracked_constellation_lock_is_self_consistent_and_schema_bound() {
         let tracked = include_str!("../../constellation.lock");
         assert_eq!(CONSTELLATION_LOCK_IDENTITY_VERSION, 1);
-        assert_eq!(CONSTELLATION_LOCK_WRITER_IDENTITY_VERSION, 2);
+        assert_eq!(CONSTELLATION_LOCK_WRITER_IDENTITY_VERSION, 3);
         assert_ne!(
             CONSTELLATION_LOCK_IDENTITY_DOMAIN,
             CONSTELLATION_LOCK_WRITER_IDENTITY_DOMAIN

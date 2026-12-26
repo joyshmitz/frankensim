@@ -10,6 +10,7 @@ function recording() {
     constructor(...args) { calls.push(['legacy', ...args]); }
     static supportsStringStretching() { return true; }
     static supportsDamperSpecification() { return true; }
+    static plainSteelWavesSpec() { return 'frankensim-piano-string-stretching-v1\nlinear,21\nwaves,57,166505,0.2,10000,8,0.01,0.01\n'; }
     static withBoard(...args) { calls.push(['board', ...args]); return { kind: 'board' }; }
     static withOversampling(...args) { calls.push(['rate', ...args]); return { kind: 'rate' }; }
     static withBoardOversampling(...args) { calls.push(['board-rate', ...args]); return { kind: 'board-rate' }; }
@@ -155,6 +156,24 @@ test('nonlinear strings refuse invalid input, old bindings and owner failures wi
   Engine.withPreparation = () => { throw refusal; };
   assert.throws(() => createPianoEngine(Engine, 48000, { stringStretching }), error => error === refusal);
   assert.equal(calls.length, 0);
+});
+
+test('plainSteelWaves resolves the built-in Rust waves spec and refuses stale bindings or conflicts', () => {
+  const { Engine, calls } = recording();
+  const expected = Engine.plainSteelWavesSpec();
+  assert.equal(createPianoEngine(Engine, 48000, { plainSteelWaves: true }).kind, 'prepared');
+  assert.equal(calls.at(-1).at(-1), expected);
+  createPianoEngine(Engine, 48000, { plainSteelWaves: false });
+  assert.equal(calls.at(-1)[0], 'legacy');
+  for (const bad of [1, 'yes', null, {}]) {
+    assert.throws(() => createPianoEngine(Engine, 48000, { plainSteelWaves: bad }), /plainSteelWaves/);
+  }
+  assert.throws(() => createPianoEngine(Engine, 48000, {
+    plainSteelWaves: true,
+    stringStretching: 'frankensim-piano-string-stretching-v1\nlinear,57\n',
+  }), /cannot both be supplied/);
+  Engine.plainSteelWavesSpec = undefined;
+  assert.throws(() => createPianoEngine(Engine, 48000, { plainSteelWaves: true }), /rebuilding.*WASM/);
 });
 
 test('source gas and solid data reach the same physical constructor at every board and clock', () => {
@@ -456,4 +475,28 @@ test('text allowance is UTF-8 bytes and typed weights are transported numericall
   assert.deepEqual(calls[0].at(-1), new Float64Array([440,1,2,3,4,1,0,0,0,0]));
   assert.throws(() => createPianoEngine(Engine, 48000, { scaleCsv: exact + 'x' }), /256 KiB/);
   assert.equal(calls.length, 1);
+});
+
+test('a supplied soundboard keeps its exact bytes across native preparation and clock choices', () => {
+  const { Engine, calls } = recording();
+  const whole = new Uint8Array([1, 2, 3, 4]);
+  for (const boardBytes of [whole.buffer, whole.subarray(1, 3)]) {
+    const expected = Array.from(new Uint8Array(boardBytes));
+    for (const [preparation, method] of [[{}, 'board'], [{ substeps: 2 }, 'board-rate'],
+      [{ scaleCsv: scale }, 'prepared'], [{ gas: '293.15 101325 0' }, 'atmosphere']]) {
+      createPianoEngine(Engine, 48000, { boardBytes, ...preparation });
+      const [kind, , bytes] = calls.at(-1);
+      assert.equal(kind, method);
+      assert.deepEqual(Array.from(bytes), expected);
+    }
+  }
+  const before = calls.length;
+  for (const options of [{ boardBytes: null }, { boardBytes: new Uint8Array() },
+    { boardBytes: whole, boardCoordinates: 'auto' }, { boardBytes: whole, boardCoordinates: 16 },
+    { boardBytes: new Uint8Array(64 * 1024 * 1024 + 1) }]) {
+    assert.throws(() => createPianoEngine(Engine, 48000, options), /boardBytes/);
+  }
+  assert.equal(calls.length, before);
+  Engine.withBoard = () => { throw new Error('not a live-piano board file'); };
+  assert.throws(() => createPianoEngine(Engine, 48000, { boardBytes: whole }), /not a live-piano board/);
 });

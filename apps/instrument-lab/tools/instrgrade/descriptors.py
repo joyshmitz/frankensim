@@ -265,6 +265,40 @@ def erb_matrix_distance_db(a: Iterable, b: Iterable) -> float:
     return float(np.sqrt(np.mean((aa - bb) ** 2)))
 
 
+def _fft_convolve_same(z: np.ndarray, ker: np.ndarray, k_fft: np.ndarray | None = None) -> np.ndarray:
+    """Exact mode='same' linear convolution via FFT when kernel is long (matches np.convolve to <1e-13)."""
+    nz, nk = len(z), len(ker)
+    if nz == 0 or nk == 0:
+        return np.convolve(z, ker, mode="same")
+    if nk < 64 or nz * nk < 65536:
+        return np.convolve(z, ker, mode="same")
+    n_full = nz + nk - 1
+    n_fft = 1 << int(math.ceil(math.log2(n_full)))
+    start = (nk - 1) // 2
+    if np.iscomplexobj(z) or np.iscomplexobj(ker):
+        kf = k_fft if (k_fft is not None and len(k_fft) == n_fft) else np.fft.fft(ker, n_fft)
+        full = np.fft.ifft(np.fft.fft(z, n_fft) * kf)
+        return full[start : start + nz]
+    kf = np.fft.rfft(ker, n_fft)
+    full = np.fft.irfft(np.fft.rfft(z, n_fft) * kf, n_fft)
+    return full[start : start + nz]
+
+
+# Precomputed 4097-point table for normalized Kaiser window I0(8.6 * sqrt(1 - s^2)) / I0(8.6),
+# s in [0, 1]. Linear interpolation over 4096 intervals has max error < 2e-7 (well below -130 dB
+# stopband floor) and avoids evaluating scalar Bessel I0 on millions of samples per call.
+_KAISER_LUT_N = 4096
+_KAISER_LUT_S = np.linspace(0.0, 1.0, _KAISER_LUT_N + 1)
+_KAISER_LUT = np.i0(8.6 * np.sqrt(np.maximum(0.0, 1.0 - _KAISER_LUT_S * _KAISER_LUT_S))) / float(np.i0(8.6))
+
+
+def _kaiser_beta86_unit(s: np.ndarray) -> np.ndarray:
+    t = np.clip(np.abs(s), 0.0, 1.0) * _KAISER_LUT_N
+    i = np.minimum(t.astype(np.int64), _KAISER_LUT_N - 1)
+    frac = t - i
+    return _KAISER_LUT[i] + frac * (_KAISER_LUT[i + 1] - _KAISER_LUT[i])
+
+
 def _parabolic_peak(freqs: np.ndarray, log_power: np.ndarray, idx: int) -> float:
     if 1 <= idx < len(freqs) - 1:
         y0, y1, y2 = float(log_power[idx - 1]), float(log_power[idx]), float(log_power[idx + 1])
@@ -398,12 +432,16 @@ def track_partials(
     nfft_stft = max(4096, n_stft * 2)
     f_stft = np.fft.rfftfreq(nfft_stft, 1.0 / sr)
     df_stft = float(f_stft[1] - f_stft[0])
-    stft_pow = np.zeros((len(starts), len(f_stft)), dtype=np.float64)
-    for i_st, s0 in enumerate(starts):
-        chunk = x[s0 : s0 + n_stft]
-        if len(chunk) < n_stft:
-            chunk = np.pad(chunk, (0, n_stft - len(chunk)))
-        stft_pow[i_st] = (np.abs(np.fft.rfft(chunk * w_stft, nfft_stft)) ** 2) / w_stft_norm
+    if len(x) >= n_stft:
+        frames = np.lib.stride_tricks.sliding_window_view(x, n_stft)[::hop_stft]
+        if len(frames) < len(starts):
+            frames = np.vstack([frames, np.pad(x[starts[-1] :], (0, n_stft - len(x[starts[-1] :])))[None, :]])
+        else:
+            frames = frames[: len(starts)]
+    else:
+        frames = np.pad(x, (0, n_stft - len(x)))[None, :]
+    stft_spec = np.fft.rfft(frames * w_stft[None, :], nfft_stft, axis=1)
+    stft_pow = (stft_spec.real * stft_spec.real + stft_spec.imag * stft_spec.imag) / w_stft_norm
     stft_log = np.log(stft_pow + 1e-30)
 
     # Narrowband heterodyne onset detector on the first 0.5 s for sub-ms onset resolution
@@ -414,26 +452,40 @@ def track_partials(
         ker_len += 1
     ker = np.hanning(ker_len)
     ker /= np.sum(ker)
+    n_onset_fft = 1 << int(math.ceil(math.log2(max(2, n_onset + ker_len - 1))))
+    ker_fft = np.fft.fft(ker, n_onset_fft)
+    x_onset = x[:n_onset]
+    n_f_stft = len(f_stft)
 
     partials: list[Partial] = []
     for k, fk, mean_lvl in zip(found_k, found_f, found_lvl):
         bw = max(3.5 * df_stft, 0.015 * fk)
-        sel = np.where((f_stft >= fk - bw) & (f_stft <= fk + bw))[0]
-        if len(sel) == 0:
+        i_lo = int(np.searchsorted(f_stft, fk - bw, side="left"))
+        i_hi = int(np.searchsorted(f_stft, fk + bw, side="right"))
+        if i_hi <= i_lo:
             f_traj = np.full(len(starts), fk, dtype=np.float64)
             lvl_traj = np.full(len(starts), mean_lvl, dtype=np.float64)
         else:
-            f_traj = np.zeros(len(starts), dtype=np.float64)
-            lvl_traj = np.zeros(len(starts), dtype=np.float64)
-            for i_st in range(len(starts)):
-                row = stft_pow[i_st]
-                loc = int(sel[int(np.argmax(row[sel]))])
-                f_traj[i_st] = _parabolic_peak(f_stft, stft_log[i_st], loc)
-                lvl_traj[i_st] = 10.0 * math.log10(float(row[sel].sum()) + 1e-30)
+            sub_pow = stft_pow[:, i_lo:i_hi]
+            locs = i_lo + np.argmax(sub_pow, axis=1)
+            lvl_traj = 10.0 * np.log10(np.sum(sub_pow, axis=1) + 1e-30)
+            f_traj = f_stft[locs].copy()
+            mid = (locs >= 1) & (locs < n_f_stft - 1)
+            if np.any(mid):
+                rows_m = np.nonzero(mid)[0]
+                lm = locs[mid]
+                y0 = stft_log[rows_m, lm - 1]
+                y1 = stft_log[rows_m, lm]
+                y2 = stft_log[rows_m, lm + 1]
+                den = y0 - 2.0 * y1 + y2
+                good = np.abs(den) > 1e-12
+                safe_den = np.where(good, den, 1.0)
+                delta = np.where(good, np.clip(0.5 * (y0 - y2) / safe_den, -0.5, 0.5), 0.0)
+                f_traj[mid] += delta * df_stft
 
         # Heterodyne demodulation at fk for accurate onset_s
-        demod = x[:n_onset] * np.exp(-2j * math.pi * fk * t_onset)
-        env_k = np.abs(np.convolve(demod, ker, mode="same"))
+        demod = x_onset * np.exp((-2j * math.pi * fk) * t_onset)
+        env_k = np.abs(_fft_convolve_same(demod, ker, k_fft=ker_fft))
         pk_env = float(np.max(env_k)) if len(env_k) else 0.0
         if pk_env > 1e-12:
             idx_on = int(np.argmax(env_k >= 0.20 * pk_env))
@@ -463,7 +515,7 @@ def _pitch_reference(partials: list[Partial] | list[tuple[int, float]]) -> Parti
 def _hann_smooth(z: np.ndarray, n: float) -> tuple[np.ndarray, int]:
     n_odd = max(3, int(n) | 1)
     ker = np.hanning(n_odd + 2)[1:-1]
-    return np.convolve(z, ker / ker.sum(), mode="same"), n_odd // 2
+    return _fft_convolve_same(z, ker / ker.sum()), n_odd // 2
 
 
 def flatten_pitch(
@@ -503,7 +555,7 @@ def flatten_pitch(
         pos = src[a : a + 32768]
         i0 = np.floor(pos).astype(np.int64)
         u = taps[None, :] - (pos - i0)[:, None]
-        h = 0.94 * np.sinc(0.94 * u) * np.i0(8.6 * np.sqrt(np.clip(1.0 - (u / 16.0) ** 2, 0.0, None))) / np.i0(8.6)
+        h = 0.94 * np.sinc(0.94 * u) * _kaiser_beta86_unit(u / 16.0)
         idx = i0[:, None] + taps[None, :]
         inside = (idx >= 0) & (idx < len(x))
         out[a : a + 32768] = np.sum(np.where(inside, x[np.clip(idx, 0, len(x) - 1)], 0.0) * h, axis=1)
@@ -932,12 +984,56 @@ def band_split_statistics(
     )
 
 
+def low_harmonics(desc: dict) -> np.ndarray | None:
+    """H2–H5 in dB relative to H1. Preserve the individual even and odd lines.
+
+    In the chalumeau register the closed bore favours H3 and H5. H2 and H4
+    also change with blowing pressure. See UNSW's clarinet acoustics and
+    Almeida et al. (2025), doi:10.1080/09298215.2025.2539102. The signed
+    contrasts here are our diagnostic, independent of spec_db and Q2 Alive.
+    """
+    h = np.asarray(desc.get("harm_db", []), dtype=float)
+    # Use the spectral ruler's activity threshold for the denominator.
+    # A weak overtone is evidence, so retain it down to -60 dB re H1.
+    if h.ndim != 1 or h.size < 5 or not np.isfinite(h[:5]).all() or h[0] <= -50.0:
+        return None
+    return np.maximum(h[1:5] - h[0], -60.0)
+
+
+def _harmonic_comparison(target, candidate, dynamics, tones):
+    ref = low_harmonics(target)
+    if ref is None:
+        return None
+
+    def error(desc):
+        levels = low_harmonics(desc)
+        return None if levels is None else float(np.mean(np.abs(levels - ref)))
+
+    measured = low_harmonics(candidate)
+    delta = None if measured is None else measured - ref
+    # The nearest real dynamic can differ from the one nearest in spec_db.
+    other = [(d, e["dyn"], e["file"]) for e in dynamics if (d := error(e["desc"])) is not None]
+    nearest = min(other) if other else None
+    nulls = {name: error(desc) for name, desc in tones.items()}
+    return dict(
+        reference_db=ref.tolist(),
+        candidate_minus_reference_db=None if delta is None else delta.tolist(),
+        candidate_mae_db=None if delta is None else float(np.mean(np.abs(delta))),
+        nearest_dynamic=None if nearest is None else dict(mae_db=nearest[0], dyn=nearest[1], file=nearest[2]),
+        null_mae_db=nulls,
+        null_minus_dynamic_db={name: d - nearest[0] if nearest and d is not None else None
+                               for name, d in nulls.items()},
+    )
+
+
 def null_baselines(
     target_desc: dict,
     *,
     cand_spec_db: float | None = None,
     dyn_ruler_db: float | None = None,
     sr: int = SR,
+    harmonic_candidate: dict | None = None,
+    other_dynamics: Iterable[dict] = (),
 ) -> dict:
     import instrgrade as ig
 
@@ -950,9 +1046,11 @@ def null_baselines(
         "odd_1/n": sum(np.sin(2.0 * math.pi * k * f0 * t) / k for k in range(1, kmax + 1, 2)),
         "1/n2": sum(np.sin(2.0 * math.pi * k * f0 * t) / (k * k) for k in range(1, kmax + 1)),
     }
+    tones = {}
     distances_db: dict[str, float] = {}
     for name, wav in waveforms.items():
         d_null = ig.describe(wav, kind="sustained", f0_hint=f0, noise_floor_db=-90.0, _skip_q3_heavy=True)
+        tones[name] = d_null
         distances_db[name] = float(ig.distance(d_null, target_desc)["spec_db"])
     ordering = sorted(distances_db.keys(), key=lambda k: distances_db[k])
     margins_vs_cand = {
@@ -963,10 +1061,13 @@ def null_baselines(
         name: (float(dist - dyn_ruler_db) if dyn_ruler_db is not None and math.isfinite(dyn_ruler_db) else None)
         for name, dist in distances_db.items()
     }
-    return dict(
+    result = dict(
         unit="dB",
         distances_db=distances_db,
         ordering=ordering,
         margins_vs_candidate_db=margins_vs_cand,
         margins_vs_dynamic_ruler_db=margins_vs_dyn,
     )
+    if harmonic_candidate is not None:
+        result["h2_to_h5_re_h1"] = _harmonic_comparison(target_desc, harmonic_candidate, other_dynamics, tones)
+    return result

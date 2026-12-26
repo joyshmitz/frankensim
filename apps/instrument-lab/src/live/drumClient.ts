@@ -41,13 +41,24 @@ export interface DrumParams {
   /** Mechanical steps per 48 kHz frame: 16 (768 kHz, the offline rate), 8, 4, 2 or 1. */
   substeps: 1 | 2 | 4 | 8 | 16;
   /** Shared material declaration: T[K] P[Pa] RH or mixture T P mole|mass N species fraction… */
-  gas: string;
+  gas?: string;
+  /** Bindings predating the material declaration take the two resolved coefficients. */
+  gas_density_kg_m3?: number;
+  gas_sound_speed_m_s?: number;
   /** Microphone above the batter head: head-centred x, y and height z >= 0.05 [m]. */
   mic_batter_m: [number, number, number];
   /** Microphone below the resonant head: x, y and distance below it z >= 0.05 [m]. */
   mic_resonant_m: [number, number, number];
   /** Pressure that maps to sample value 1.0 [Pa]. Fixed; never adaptive. */
   full_scale_pa: number;
+  /** Alternating axial positions and radii [m] along the rigid impactor. */
+  striker_profile_m?: number[];
+  striker_density_kg_m3?: number;
+  striker_pivot_m?: number;
+  striker_contact_m?: number;
+  tip_radius_m?: number;
+  tip_effective_modulus_pa?: number;
+  launch_gap_m: number;
   /** Hunt-Crossley contact loss chi [s/m]; 0 = the reference's elastic Hertz tip. */
   contact_loss_s_m: number;
   /** Separation at which the departing stick is caught [m]. */
@@ -63,17 +74,17 @@ export interface DrumParams {
 export type DrumParamPatch = Partial<DrumParams> & { damping_ratio?: number };
 
 /**
- * Mesh / eigen-window presets. Only those four numbers differ; everything
- * else is the same declared drum. Measured in headless Chrome 155 on an Apple
- * M4 with the hardware-FMA build (auto-calibrated rate, 20 Hz roll scenario).
+ * Head models: mesh, eigen-window and mechanical rate; everything else is the same declared drum.
+ * Every computer plays the rate declared here; a visitor may choose another. In headless Chrome 155 on
+ * an Apple M4 with the hardware-FMA build a 20 Hz roll ran at the real-time factors given below.
  */
 export const DRUM_PRESETS = {
-  /** The offline reference's own head cards: 5 x 32 mesh, 80-500 Hz, 6 + 3 modes. Calibrated to 384 kHz (2.3x). */
-  reference: { radial_intervals: 5, azimuths: 32, band_low_hz: 80, band_high_hz: 500 },
-  /** 10 x 48 mesh, 60-800 Hz: 17 + 10 modes. Calibrated to 192 kHz (1.8x); 110 ms rebuilds. */
-  wide: { radial_intervals: 10, azimuths: 48, band_low_hz: 60, band_high_hz: 800 },
-  /** 12 x 64 mesh, 60-1000 Hz: 30 + 17 modes. Calibrated to 96 kHz (2.0x); 0.4 s rebuilds. */
-  wider: { radial_intervals: 12, azimuths: 64, band_low_hz: 60, band_high_hz: 1000 },
+  /** The offline reference's own head cards: 5 x 32 mesh, 80-500 Hz, 6 + 3 modes, 384 kHz (2.3x). */
+  reference: { radial_intervals: 5, azimuths: 32, band_low_hz: 80, band_high_hz: 500, substeps: 8 },
+  /** 10 x 48 mesh, 60-800 Hz: 17 + 10 modes, 192 kHz (1.8x); 110 ms rebuilds. */
+  wide: { radial_intervals: 10, azimuths: 48, band_low_hz: 60, band_high_hz: 800, substeps: 4 },
+  /** 12 x 64 mesh, 60-1000 Hz: 30 + 17 modes, 96 kHz (2.0x); 0.4 s rebuilds. */
+  wider: { radial_intervals: 12, azimuths: 64, band_low_hz: 60, band_high_hz: 1000, substeps: 2 },
 } as const satisfies Record<string, DrumParamPatch>;
 
 export interface DrumHeadInfo {
@@ -97,7 +108,7 @@ export interface DrumInfo {
   mechanical_rate_hz: number;
   params: DrumParams;
   /** Coefficients resolved by fs-material from params.gas, shared by cavity and receivers. */
-  atmosphere: { temperature_k: number; pressure_pa: number; density_kg_m3: number; sound_speed_m_s: number; gamma: number };
+  atmosphere?: { temperature_k: number; pressure_pa: number; density_kg_m3: number; sound_speed_m_s: number; gamma: number };
   heads: [DrumHeadInfo, DrumHeadInfo];
   /** Small-signal frequencies of both heads joined by the sealed-air spring [Hz]. */
   coupled_frequencies_hz: number[];
@@ -128,7 +139,8 @@ export interface DrumInfo {
   no_claim: string;
 }
 
-export interface DrumCalibrationResult {
+/** How fast this computer runs one mechanical rate. */
+export interface DrumTimingResult {
   substeps: number;
   measured: boolean;
   /** Audio seconds per wall second for the scenario; >= 1 is real time. */
@@ -145,19 +157,16 @@ export interface DrumCalibrationResult {
   refused?: string;
 }
 
-export interface DrumCalibration {
-  results: DrumCalibrationResult[];
-  /** Highest substeps whose measured factor met `minFactor` (lowest candidate if none did). */
-  chosen: number | null;
+/** Reported only: the drum plays the rate its parameters declare, whatever is measured here. */
+export interface DrumTiming {
+  results: DrumTimingResult[];
+  /** Highest substeps whose measured factor met `minFactor`; null when none did. */
+  holds: number | null;
   minFactor: number;
-  /** False when no candidate met `minFactor`: expect underruns. */
-  sustained: boolean;
-  /** False for `bench()` (measure only). */
-  applied?: boolean;
   scenario?: { frames: number; strikeIntervalFrames: number; x: number; y: number; speed: number };
 }
 
-export interface DrumCalibrationOptions {
+export interface DrumTimingOptions {
   /** Default [16, 8, 4, 2, 1]. */
   candidates?: number[];
   /** Required real-time factor (default 1.6). */
@@ -186,7 +195,7 @@ export interface DrumReady {
   eigenSolved: boolean;
   /** True for every rebuild: the stream restarted at rest and silent. */
   rebuilt: boolean;
-  calibration?: DrumCalibration | null;
+  timing?: DrumTiming | null;
   engineVariant?: 'relaxed-simd' | 'baseline';
 }
 
@@ -271,14 +280,15 @@ export interface DrumStats {
 /** Which microphone signal goes to the speakers. `sum` is a unit-gain sum of both. */
 export type DrumMonitor = 'batter' | 'resonant' | 'split' | 'sum';
 
+export { resolveDrumEngineMode, type DrumEngineBackend } from './assemblyRuntime.mjs';
+
 export interface LiveDrumOptions {
   /** Initial parameters overlaid on the reference defaults. */
   params?: DrumParamPatch;
   /** Defaults to LIVE_BASE_URL (`live/<hash>/` in a build). */
   baseUrl?: string;
-  /** Pick the highest mechanical rate sustaining `calibration.minFactor` at start (default true). */
-  autoCalibrate?: boolean;
-  calibration?: DrumCalibrationOptions;
+  /** What to time at start for `ready.timing`; false skips it (default: every rate). */
+  timing?: false | DrumTimingOptions;
   /** Audio kept queued ahead of the sink [ms] (default 12; lower = less latency, more underrun risk). */
   targetMs?: number;
   /** Raise the queue target 4 ms at a time (max 40 ms) when underruns occur (default true). */
@@ -353,7 +363,6 @@ export class LiveDrumClient {
   private readonly statsListeners = new Set<(stats: DrumStats) => void>();
   private readonly readyListeners = new Set<(ready: DrumReady) => void>();
   private readonly errorListeners = new Set<(error: LiveRefusal) => void>();
-  private readonly calibrationListeners = new Set<(calibration: DrumCalibration) => void>();
   private readonly syncSnapshots: boolean;
   private nextId = 1;
   private lastStats: DrumStats | null = null;
@@ -368,8 +377,8 @@ export class LiveDrumClient {
   }
 
   /**
-   * Load the WebAssembly engine, build the drum from geometry, optionally
-   * calibrate the mechanical rate to this device, and start the (silent) stream.
+   * Load the WebAssembly engine, build the drum from geometry, time the mechanical
+   * rates on this computer (for `ready.timing`), and start the (silent) stream.
    * `audioContext` must run at 48 kHz (see `createLiveAudioContext`).
    */
   static async create(audioContext: AudioContext, options: LiveDrumOptions = {}): Promise<LiveDrumClient> {
@@ -391,8 +400,7 @@ export class LiveDrumClient {
         sampleRate: audioContext.sampleRate,
         port,
         params: options.params ?? {},
-        autoCalibrate: options.autoCalibrate ?? true,
-        calibration: options.calibration,
+        timing: options.timing,
         targetMs: options.targetMs,
         adaptiveTarget: options.adaptiveTarget,
         snapshotHz: options.snapshotHz,
@@ -445,17 +453,9 @@ export class LiveDrumClient {
     return this.request<DrumReady>('setSubsteps', { substeps }, 'ready');
   }
 
-  /**
-   * Measure this device and switch to the highest mechanical rate that sustains
-   * `minFactor` (default 1.6x real time). Blocks audio while measuring.
-   */
-  calibrate(options: DrumCalibrationOptions = {}): Promise<DrumCalibration> {
-    return this.request<DrumCalibration>('calibrate', options, 'calibration');
-  }
-
-  /** Measure every candidate rate without changing anything. Blocks audio while measuring. */
-  bench(options: DrumCalibrationOptions = {}): Promise<DrumCalibration> {
-    return this.request<DrumCalibration>('bench', { minFactor: 0, ...options }, 'calibration');
+  /** Time every mechanical rate on this computer without changing anything. Blocks audio while it runs. */
+  bench(options: DrumTimingOptions = {}): Promise<DrumTiming> {
+    return this.request<DrumTiming>('bench', options, 'timing');
   }
 
   /** Same instrument, at rest and silent. Also clears a halted voice. */
@@ -486,7 +486,7 @@ export class LiveDrumClient {
     return () => this.statsListeners.delete(listener);
   }
 
-  /** Fires after every successful rebuild (configure, setSubsteps, calibrate). */
+  /** Fires after every successful rebuild (configure, setSubsteps). */
   onReady(listener: (ready: DrumReady) => void): () => void {
     this.readyListeners.add(listener);
     return () => this.readyListeners.delete(listener);
@@ -496,11 +496,6 @@ export class LiveDrumClient {
   onError(listener: (error: LiveRefusal) => void): () => void {
     this.errorListeners.add(listener);
     return () => this.errorListeners.delete(listener);
-  }
-
-  onCalibration(listener: (calibration: DrumCalibration) => void): () => void {
-    this.calibrationListeners.add(listener);
-    return () => this.calibrationListeners.delete(listener);
   }
 
   /**
@@ -528,7 +523,6 @@ export class LiveDrumClient {
     this.statsListeners.clear();
     this.readyListeners.clear();
     this.errorListeners.clear();
-    this.calibrationListeners.clear();
   }
 
   private antiAliasMs(): number {
@@ -582,12 +576,9 @@ export class LiveDrumClient {
         this.settle(message.id, 'ready', this.ready);
         break;
       }
-      case 'calibration': {
-        const calibration = message as unknown as DrumCalibration;
-        for (const listener of this.calibrationListeners) listener(calibration);
-        this.settle(message.id, 'calibration', calibration);
+      case 'timing':
+        this.settle(message.id, 'timing', message as unknown as DrumTiming);
         break;
-      }
       case 'strike':
         this.settle(message.id, 'strike', message);
         break;

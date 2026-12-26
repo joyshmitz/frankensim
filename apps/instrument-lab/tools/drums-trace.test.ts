@@ -1,0 +1,405 @@
+import {test} from "bun:test";
+import assert from "node:assert/strict";
+import {Group,MeshBasicMaterial,Quaternion,Vector3 as V} from "three";
+import {PadPlane,balance,layFingers,leanFor,playingArm} from "../src/anatomy/strikingHand";
+import adult from "../../../data/anatomy/human/arm.json";
+import {Motion,patternPeak,patterns,RATE,type Meta,type Stroke,type Take} from "../src/drums/trace";
+import {RINGS,SPOKES,type DrumSet} from "../src/drums/set";
+import {Lingering,airTones} from "../src/drums/air";
+import {Sticks} from "../src/drums/sticks";
+import {compareLoads,matchedBands,mismatch,toneOf} from "../src/drums/tone";
+import {between,brightness,peaks,transform} from "../src/drums/plots";
+import {LiveSet,padPlace,pads,type Hit} from "../src/drums/live";
+
+test("faster cymbals changes only ride and hat spacing and preserves the playing controls",()=>{
+  const noop=()=>{},kit=new LiveSet("kit",noop,noop,noop);
+  const grids=()=>Object.fromEntries(kit.timing().map(({piece})=>[piece,kit.spacing(piece)]));
+  const before=grids();
+  kit.wires(false);kit.press(12);
+  kit.fastCymbals=true;
+  assert.deepEqual(grids(),{...before,hihat:6.5,ride:4.875});
+  assert.ok(kit.spacing("hihat")>before.hihat!&&kit.spacing("ride")>before.ride!);
+  kit.fastCymbals=false;
+  assert.deepEqual(grids(),before);
+  assert.equal(kit.panel.wires,false);
+  assert.equal(kit.manual,12);
+});
+
+test("kit tuning changes one head, survives snare and metal switches, and clears at the original settings",()=>{
+  const noop=()=>{},kit=new LiveSet("kit",noop,noop,noop);
+  for(const [p,b,n,d] of [["kick",375.5,253,358],["snare",1646,2080,1330],
+    ["tom-12",1530,950,1270],["tom-14",478,175,330]] as const)
+    assert.deepEqual(kit.tensions(p),[b,b*n/d]);
+  kit.tuneHeads("snare",120,100);kit.wires(false);
+  assert.throws(()=>kit.tuneHeads("snare",99,NaN),/tensions/);
+  const heavy=new LiveSet("kit",noop,noop,noop,1,true);
+  heavy.inherit(kit);
+  assert.deepEqual(heavy.tensions("snare"),[1646*1.2,1646*2080/1330]);
+  assert.deepEqual(heavy.dials("tom-12"),[100,100]);
+  assert.equal(heavy.tensions("ride"),undefined);
+  heavy.hits.push({piece:"snare",x:0,y:.02,v:3,frame:0} as Hit);
+  const off=heavy.phrase().live.tracks[0]!;
+  assert.equal(off.piece,"snare-off");
+  assert.deepEqual(heavy.phrase().finer.tracks[0],{...off,scale:4,reduction:undefined});
+  assert.deepEqual(off.cards!.headTensions,heavy.tensions("snare"));
+  assert.equal(off.cards!.solid![2],13600);
+  heavy.tuneHeads("snare",100,100);
+  assert.equal(heavy.phrase().live.tracks[0]!.cards!.headTensions,undefined);
+  assert.deepEqual(kit.dials("snare"),[120,100]);
+});
+
+test("the resting hand displayed on either bongo matches the deck sent for replay",()=>{
+  const noop=()=>{},light=new LiveSet("bongos",noop,noop,noop);
+  const gold=new LiveSet("bongos",noop,noop,noop,2,true);
+  gold.inherit(light);
+  for(const rig of [light,gold]){
+    assert.ok(rig.wholeHand);
+    for(const piece of ["bongo-macho","bongo-hembra"] as const)
+      rig.hits.push({piece,x:0,y:0,v:1,frame:0} as Hit);
+    for(const track of rig.phrase().live.tracks){
+      const p=rig.handPlaces[track.piece as "bongo-macho"|"bongo-hembra"];
+      assert.equal(p.padRadius,.05);
+      assert.deepEqual(/^pad\.place\t([^\t]+)/m.exec(track.description!)![1]!.split(",").map(Number),[p.x,p.y]);
+      assert.match(track.description!,/^pad.mass\t0.15\t/m);
+      assert.match(track.description!,/^pad.contact\t1.73e8,2.368,1.5\t/m);
+    }
+    const whole=new Map(rig.phrase().live.tracks.map(t=>[t.piece,t.description!]));
+    rig.wholeHand=false;
+    assert.equal(rig.handPlaces["bongo-macho"].padRadius,.022);
+    // The button has to change what is solved, and nothing but the hand.
+    const other=(deck:string)=>deck.split("\n").filter(row=>!/^pad\.(mass|place|radius|contact)\t/.test(row));
+    for(const {piece,description} of rig.phrase().live.tracks){
+      assert.match(description!,/^pad.mass\t0.06\t/m);
+      assert.match(description!,/^pad.radius\t0.022\t/m);
+      assert.deepEqual(other(description!),other(whole.get(piece)!));
+    }
+  }
+});
+
+test("bongo sweeps require both engines, survive a rebuild and repeat all three bearings as one stroke",()=>{
+  const noop=()=>{},set=new LiveSet("bongos",noop,noop,noop);
+  const piece="bongo-macho",ready={radius:.08763,strikers:["index","tip","thumb"]};
+  let now=0;
+  const lane={strike:noop,pedal:noop};
+  const lanes=new Map([[piece,{ready,lane}]]);
+  Object.assign(set,{lanes,mix:{frame:()=>now}});
+  set.toggleSweep();
+  assert.equal(set.three,false);
+  lanes.set("bongo-hembra",{ready:{...ready,radius:.10541},lane});
+  set.toggleSweep();
+  const heavy=new LiveSet("bongos",noop,noop,noop,1,true);
+  heavy.inherit(set);
+  assert.ok(heavy.three);
+  const press=(key:string)=>{
+    assert.ok(set.strike(key,pads.bongos.find(p=>p.key===key)!));
+    now+=2400;
+    set.release(key);
+    return set.latest!;
+  };
+  const h=press("j"),phrase=set.phrase();
+  assert.equal(h.striker,"tip");
+  assert.equal(phrase.count,1);
+  const events=phrase.live.tracks[0]!.events;
+  assert.deepEqual(phrase.finer.tracks[0],{...phrase.live.tracks[0],scale:1.2,reduction:undefined});
+  assert.deepEqual(events.map(e=>e.frame),[0,2,5]);
+  assert.deepEqual(events.map(e=>"speed" in e&&e.speed),[h.v,...h.launch.end.flankSpeed!]);
+  assert.equal(press("s").launch.kind,"pair");
+  assert.equal(press("a").launch.kind,"thumb");
+  assert.equal(press("d").launch.kind,"triple");
+  set.toggleSweep();
+  assert.equal(press("j").launch.kind,"finger");
+  set.again(h);now+=2400;
+  assert.equal(mismatch({hit:h,load:0},{hit:set.latest!,load:0}),"");
+  assert.equal(set.three,false);
+});
+
+test("a foot alone can close the hi-hat, even after the last stick's replay would have ended",()=>{
+  const noop=()=>{},kit=new LiveSet("kit",noop,noop,noop);
+  let now=0;
+  Object.assign(kit,{mix:{frame:()=>now}});
+  kit.press(0);
+  assert.throws(()=>kit.phrase(),/pedal/);
+  now=33850;kit.press(80);
+  assert.equal(kit.phrase().live.frames,24000,"ignore the queued closure");
+  now=43850;
+  const {live,finer,trial,count}=kit.phrase(),hat=live.tracks[0]!;
+  assert.equal(count,0);
+  assert.equal(live.tracks.length,1);
+  assert.equal(live.frames,33850+24000);
+  assert.equal(hat.hihatPedal!.initialForceN,80);
+  assert.deepEqual(hat.events.map(e=>[e.frame,"pedalForceN" in e&&e.pedalForceN]),[[0,0],[33850,80]]);
+  assert.equal(trial!.at,33850,"measure the closing motion");
+  assert.deepEqual(trial!.request.tracks[0]!.events,hat.events);
+  assert.deepEqual(finer.tracks[0]!.events,hat.events);
+  kit.hits.push({piece:"snare",frame:2550,x:0,y:0,v:3} as Hit);
+  assert.deepEqual(kit.phrase().live.tracks.find(t=>t.piece==="hihat"),hat);
+  now=140000;kit.press(0);now+=8000;
+  assert.equal(kit.phrase().count,0);
+  assert.equal(kit.phrase().live.frames,24000);
+});
+
+test("a shorter cymbal time step keeps the heard attacks, grids and initial pedal pressure",()=>{
+  const noop=()=>{},kit=new LiveSet("kit",noop,noop,noop);
+  kit.fastCymbals=true;
+  Object.defineProperty(kit,"soundingFrame",{value:900});
+  const hit=(piece:Hit["piece"],frame:number)=>({piece,frame,x:.04,y:0,v:2} as Hit);
+  kit.hits.push(hit("snare",100),hit("crash",210),hit("splash",280),hit("ride",950));
+  assert.equal(kit.phrase().trial,undefined,"a queued ride must not offer a trial");
+  kit.hits.splice(3,0,hit("hihat",495),hit("ride",800));
+  const {live,finer,trial,count}=kit.phrase();
+  assert.equal(count,5);
+  assert.equal(trial!.at,395);
+  assert.deepEqual(live.tracks.map(t=>t.reduction.slowestClockHz),[16000,24000,48000,48000,24000]);
+  assert.equal(live.tracks[1]!.hihatPedal!.initialForceN,80);
+  assert.deepEqual(finer,{...live,tracks:live.tracks.map(t=>({...t,scale:t.piece==="snare"?4:2,reduction:undefined}))});
+  assert.deepEqual(trial!.request,{...live,tracks:live.tracks.map(t=>
+    t.piece==="snare"?t:{...t,reduction:{...t.reduction,slowestClockHz:48000}})});
+});
+
+test("full-rate snare and cymbals switch independently and can compare in reverse",()=>{
+  const noop=()=>{},kit=new LiveSet("kit",noop,noop,noop);
+  kit.fastCymbals=true;kit.wireLoad=.16;kit.press(12);
+  for(const piece of ["kick","snare","ride","hihat"] as const)
+    kit.hits.push({piece,frame:0,x:.04,y:0,v:2} as Hit);
+  const initial=kit.phrase().live;
+  kit.toggleRate("snare");
+  const snare=kit.phrase().live;
+  assert.deepEqual(snare.tracks,initial.tracks.map(t=>t.piece==="snare"?
+    {...t,reduction:{slowestClockHz:48000,airReach:9}}:t));
+  kit.toggleRate("cymbals");
+  const {trial,live}=kit.phrase();
+  assert.deepEqual(live.tracks.map(t=>t.reduction.slowestClockHz),[12000,48000,48000,48000]);
+  assert.deepEqual([trial!.from,trial!.to],[48000,24000]);
+  assert.deepEqual(trial!.request,snare);
+  const other=new LiveSet("kit",noop,noop,noop,1,true);
+  other.inherit(kit);other.wires(false);
+  assert.equal(other.minimumRate("snare"),48000);
+  assert.equal(other.minimumRate("ride"),48000);
+  other.toggleRate("snare");assert.equal(other.minimumRate("snare"),16000);
+  assert.equal(kit.minimumRate("snare"),48000);
+  const a={wire:.16,hz:16000},b={...a,hz:48000};
+  const prior=(next:typeof a)=>compareLoads([a],next,t=>t.wire,undefined,undefined,t=>t.hz);
+  assert.equal(prior(b),a);assert.equal(prior({...b,wire:0}),undefined);
+});
+
+test("omitting cymbal peak searches leaves every plotted bin unchanged",()=>{
+  const pulse=new Float32Array(RATE/2);
+  pulse[3250]=1;pulse[3276]=-.7;
+  const full=toneOf(pulse,200,16000,240);
+  assert.ok(full.peaks.length);
+  assert.deepEqual(toneOf(pulse,200,16000,240,RATE,false),{...full,peaks:[]});
+});
+
+test("the attack window keeps pressure power ratios, the centroid and the independent view transform",()=>{
+  const samples=Float32Array.from({length:RATE/2},(_,i)=>i>=RATE/4?5:
+    [300,2100,6000].reduce((p,hz,k)=>p+(3-k)*Math.cos(2*Math.PI*hz*i/RATE),0));
+  const original=transform(samples),b=brightness(samples)!;
+  assert.ok(Math.abs(b.centroid-(300*9+2100*4+6000)/14)<.01);
+  assert.ok(Math.abs(b.above1-500/14)<.001&&Math.abs(b.above4-100/14)<.001);
+  assert.equal(brightness(new Float32Array(RATE/4)),undefined);
+  assert.deepEqual(transform(samples),original);
+});
+
+test("the pedal comparison holds the strike fixed as the foot load changes",()=>{
+  const hit={x:.15,y:0,v:2.5,limb:"right",frame:0},open={load:0,hit},closed={load:80,hit},moving={load:undefined,hit};
+  const past=[open];
+  assert.equal(compareLoads(past,moving,t=>t.load),undefined);
+  assert.equal(compareLoads(past,closed,t=>t.load),open);
+  assert.equal(compareLoads(past,closed,t=>t.load),open);
+  assert.equal(compareLoads(past,open,t=>t.load),closed);
+  assert.equal(mismatch(closed,open,"pedal"),"");
+  assert.ok(mismatch(closed,{...open,hit:{...hit,v:1}},"pedal"));
+});
+
+test("a repeat after changing strainer load keeps the other strike, including wires off",()=>{
+  const on={load:0,wire:.09},tight={load:0,wire:.25},off={load:0,wire:0},past=[on];
+  for(const now of [tight,tight])assert.equal(compareLoads(past,now,t=>t.wire),on);
+  assert.equal(compareLoads(past,off,t=>t.wire),tight);
+  assert.equal(compareLoads(past,tight,t=>t.wire),off);
+  assert.deepEqual(past,[tight,off]);
+});
+
+test("the live comparison skips failing bass bands and preserves holes between matching octaves",()=>{
+  assert.equal(matchedBands({125:6.5,250:7.3,500:-2.1,1000:.5,2000:-1.5,4000:-5.7}),"500–2000");
+  assert.equal(matchedBands({63:-4,125:4,250:5.4,500:1,1000:2,4000:-2}),"63–125, 500–1000, 4000");
+  assert.equal(matchedBands({250:-4.1}),"—");
+});
+
+test("angular patterns keep rotated lobes, radial nodes and the centre",()=>{
+  const field=new Float32Array(RINGS*SPOKES+1);
+  const part=(m:number,i:number)=>Math.cos(2*Math.PI*m*i/SPOKES-.83*m)*(Math.floor(i/SPOKES)-6);
+  for(let i=0;i<field.length-1;i++)field[i]=part(0,i)+part(1,i)+part(2,i)+part(3,i);
+  field[field.length-1]=5;
+  for(const p of patterns){
+    const out=field.slice();p.isolate(out);
+    for(let i=0;i<out.length-1;i++)assert.ok(Math.abs(out[i]!-part(p.order,i))<1e-5);
+    assert.equal(out[out.length-1],p.order?0:5);
+  }
+});
+
+test("the motion peak follows the selected pattern at the picture clock",()=>{
+  const points=RINGS*SPOKES+1,pictures=400,angle=.4;
+  const shapes=Int16Array.from({length:2*points},(_,i)=>{
+    const j=i%points,m=i<points?1:2;
+    return j===points-1?0:Math.round(10000*Math.cos(m*(2*Math.PI*j/SPOKES-angle)));
+  });
+  const motion=Int16Array.from({length:2*pictures},(_,i)=>
+    Math.round((i%2?300:2000)*Math.cos(2*Math.PI*(i%2?207:116)*Math.floor(i/2)/1200)));
+  const m={shapes,motion,meta:{picture_frames:40},head:{rank:2,points,pictures,surfaces:["film"],scale:{shapes:[1,1],motion:[1,1]}}} as Motion;
+  const hit={t:.02,x:Math.cos(angle),y:Math.sin(angle)} as Stroke;
+  for(const [i,hz] of [[1,116],[2,207]] as const){
+    assert.ok(Math.abs(patternPeak(m,hit,patterns[i]!)!-hz)<.1);
+  }
+  motion.fill(0);
+  assert.equal(patternPeak(m,hit,patterns[1]!),undefined);
+});
+
+// Two independent shapes. Each moves exactly one point of the surface.
+function trace(strokes=[{n:0,t:200/RATE},{n:1,t:240/RATE}] as Stroke[],surfaces=["film"]){
+  const values:number[]=[];
+  const block=(a:number[])=>{const start=2*values.length;values.push(...a);return [start,a.length,1,0];};
+  const shapes=block([1,0,0,1]),motion=block(Array.from({length:180},(_,i)=>i%2?i*i:-i));
+  const close=block([1,9,2,7,3,5,4,3, 9,1,5,3,1,5,-3,7]);
+  const touch=block([0,0,7,1,7,3,2,4, 1,7,2,9,6,8,0,1]),empty=block([]);
+  const head={piece:strokes[0]!.piece,rank:2,points:2/surfaces.length,surfaces,pictures:90,air:{rank:0,waves:[]},
+    at:{shapes,motion,close,touch,slow:empty,airShapes:empty,airMotion:empty,airClose:empty},
+    scale:{shapes:[1,1],motion:[1,1],close:[1,1],touch:[.5,1]}} as Meta["pieces"][number];
+  const meta={picture_frames:48,samples:4320,close_up_frames:4,touch_frames:4} as Meta;
+  return new Motion(head,Int16Array.from(values),meta,strokes);
+}
+
+test("The struck hi-hat is the top shell whichever probe was packed first",()=>{
+  const hits=[{n:0,t:200/RATE,piece:"hihat"},{n:1,t:240/RATE,piece:"hihat"}] as Stroke[];
+  const bottom="hi-hat bottom 14",top="hi-hat top 14";
+  for(const names of [[bottom,top],[top,bottom]]){
+    const m=trace(hits,names),i=names.indexOf(top);
+    assert.deepEqual(m.displacement(200).map(s=>s[0]),i?[9,1]:[1,9]);
+    assert.equal(m.velocity(241)[0]![0],(i?2:-4)*RATE);
+    assert.ok(m.shape(i)[0]![0]!>0);
+  }
+});
+
+test("the spectrum names separate partials, the strongest first, and not the shoulders of one line",()=>{
+  // Three tones, and beside the loudest two more 3 % away and 12 dB down, as a room leaves them.
+  const tones=[[200,.1],[300,.4],[1000,1],[1030,.25],[970,.25]] as const;
+  const bins=transform(Float32Array.from({length:16384},(_,i)=>tones.reduce((sum,[hz,pa],k)=>sum+pa*Math.sin(2*Math.PI*hz*i/RATE+k),0)));
+  const found=peaks(bins,4).filter(p=>p.pa>.01);
+  assert.deepEqual(found.map(p=>Math.round(p.hz)),[1000,300,200]);
+  for(const [i,pa] of [1,.4,.1].entries())assert.ok(Math.abs(20*Math.log10(found[i]!.pa/pa))<1.5,`${found[i]!.hz} Hz reads ${found[i]!.pa} Pa`);
+  // Two humps a third of an octave apart are one line when the dip between them is 3 dB, and two when it is 9 dB.
+  for(const [dip,lines] of [[.7,1],[.3,2]] as const){
+    const humps=new Float32Array(8192).fill(1e-4);
+    for(let j=60;j<=120;j++)humps[j]=j<=80?.5+.5*(j-60)/20:j<=90?1-(1-dip)*(j-80)/10:j<=100?dip+(.9-dip)*(j-90)/10:.9*(1-(j-100)/21);
+    assert.equal(peaks(humps,4).filter(p=>p.pa>.01).length,lines);
+    // The drawn curve passes through the bins.
+    for(const j of [61,80,90,100])assert.ok(Math.abs(between(humps,j*RATE/16384)-20*Math.log10(humps[j]!+1e-9))<1e-6);
+  }
+});
+
+test("Isolating one shape also isolates its velocity about the held position",()=>{
+  const m=trace(),sample=2028;
+  const a=m.displacement(sample-24,1,1)[0]![1]!,b=m.displacement(sample+24,1,1)[0]![1]!;
+  const v=m.velocity(sample,1)[0]!;
+  assert.equal(v[0],0);
+  assert.ok(Math.abs(v[1]!-(b-a)*1000)<.1);
+  assert.deepEqual([...m.velocity(241)[0]!],[-4*RATE,2*RATE]);
+  // At 216 the forward endpoint is exactly the next strike, in its own close-up.
+  assert.equal(m.velocity(216)[0]![0],(9-(-8))*1000);
+});
+
+test("Show peak selects the first maximum in the right strike, ignoring the position column",()=>{
+  const m=trace();
+  assert.equal(m.peakFrame(0),201);assert.equal(m.peakForce(0),3.5);
+  assert.equal(m.peakFrame(1),242);assert.equal(m.peakForce(1),3);
+});
+
+test("Staggered fingertips share a force graph and peak but keep both landing samples",()=>{
+  const first={n:0,t:200/RATE,limb:"left",piece:"bongo-macho"} as Stroke;
+  const second={...first,n:1,t:202/RATE};
+  const m=trace([first,second]);
+  assert.deepEqual(m.impact(1,201),{first,second,start:200,force:3.5,peak:3.5,peakFrame:201});
+  assert.deepEqual(m.impact(0,202),m.impact(1,202));
+  assert.equal(m.last(201),0);assert.equal(m.last(202),1);
+  assert.equal(trace([first,{...second,limb:"right"}]).impact(1,202).start,202);
+  assert.equal(trace([first,{...second,t:240/RATE}]).impact(1,240).start,240);
+});
+
+test("Three fingers make one gesture even if the middle one arrives first",()=>{
+  const first={n:0,t:200/RATE,limb:"left",piece:"bongo-macho",x:-.047} as Stroke;
+  const second={...first,n:1,t:202/RATE,x:-.029},third={...first,n:2,t:203/RATE,x:-.065};
+  const m=trace([first,second,third]);
+  assert.deepEqual(m.impact(2,201),{first,second,third,start:200,force:3.5,peak:3.5,peakFrame:201});
+  assert.equal(m.gestures[0],m.gestures[2]);
+  assert.equal(m.last(202),1);assert.equal(m.last(203),2);
+  assert.equal(trace([first,second,{...third,t:204/RATE}]).impact(2,204).start,204);
+  assert.equal(trace([first,second,{...third,limb:"thumb"}]).impact(2,203).start,203);
+});
+
+test("Leaning for a far strike keeps both arm lengths and the hip pivot",()=>{
+  const hip=new V(0,0,0),shoulder=new V(190,510,0),wrist=new V(480,290,-635);
+  const turn=leanFor(hip,shoulder,wrist,525,Math.PI/3);
+  const socket=shoulder.clone().applyQuaternion(turn);
+  assert.ok(Math.abs(socket.distanceTo(wrist)-525)<1e-8);
+  assert.ok(Math.abs(socket.distanceTo(hip)-shoulder.distanceTo(hip))<1e-8);
+  const arm=playingArm(wrist,socket,new Quaternion(),new V(430,0,80),.65);
+  assert.ok(arm.shoulder.equals(socket));
+  assert.ok(Math.abs(arm.elbow.distanceTo(wrist)-adult.forearm_fraction*adult.stature_mm)<1e-7);
+  assert.ok(Math.abs(arm.elbow.distanceTo(socket)-adult.upper_arm_fraction*adult.stature_mm)<1e-7);
+});
+
+test("Both landing pads and an opposed thumb meet the moving surface",()=>{
+  const a=new V(-16,10,-3),b=new V(2,10,-4),thumb=new V(26,-49,-.5),down=new V(0,0,-1);
+  const plane=PadPlane.through(down,a,[b,thumb],7);
+  for(const p of [a,b,thumb])assert.ok(Math.abs(plane.distance(p))<1e-9);
+  assert.ok(plane.distance(new V(0,0,4))>0);
+  const line=PadPlane.through(down,a,[b,b.clone()],7);
+  assert.ok(Math.abs(line.distance(b))<1e-9);
+  assert.equal(line.down.y,0);
+});
+
+test("a kettle damper follows the packed contact on its moving film, falling back for older takes",()=>{
+  const noop=()=>{},m=new MeshBasicMaterial(),face={radius:.365,mesh:new Group(),height:()=>0,lift:(x:number)=>x*.01};
+  const hands=new Sticks({g:new Group(),m:{hickory:m,leather:m},faces:{snare:face,"kettle-low":face,"kettle-high":face},
+    pedal:{swing:noop},footOnHat:noop} as unknown as DrumSet);
+  const piece="kettle-low",head={pad_m:[.21,-.15,.035]} as Meta["pieces"][number];
+  const take={motions:new Map([[piece,{head}]]),meta:{touch_frames:4,forces:[{piece,t:0,n:5,ramp:.1}]}} as unknown as Take;
+  hands.station="timpani";
+  const contact=()=>{
+    hands.show(take,RATE,true);
+    const hand=hands.hands.left;
+    assert.ok(hand?.tool==="mallet"&&hand.damper);
+    return hand.damper.at;
+  };
+  assert.ok(contact().distanceTo(new V(.21,.0021,.15))<1e-10);
+  head.pad_m=undefined;
+  const {x,y}=padPlace[piece];
+  assert.ok(contact().distanceTo(new V(x,x*.01,-y))<1e-10);
+});
+
+test("Damping lays three fingers on the tilted skin while thumb and index hold the mallet",()=>{
+  const hand=balance(7),down=new V(.02,-.05,-1).normalize();
+  const {grasp}=layFingers(hand,false,1,down);
+  assert.equal(hand.shaft,grasp.shaft);
+  for(const [i,r] of grasp.rays.entries()){
+    const before=hand.rays[i]!;
+    if(i<2)assert.equal(r,before);
+    else assert.ok(Math.abs(grasp.solid!.distance(r.joints[3])-r.pad)<1e-6);
+    for(let j=1;j<4;j++){
+      const distance=(p:typeof r)=>p.joints[j]!.distanceTo(p.joints[j-1]!);
+      assert.ok(Math.abs(distance(r)-distance(before))<1e-6);
+    }
+  }
+});
+
+test("a colour's strength fades while a take plays, and a stopped picture shows its own moment",()=>{
+  const l=new Lingering(1),at=(ms:number,x:number,playing=true)=>{l.begin(playing,ms);return l.share(0,x);};
+  assert.ok(Math.abs(at(1000,.8)-.8)<1e-6);
+  // The sign is this moment's; the strength is what is left of the last picture's.
+  assert.ok(Math.abs(at(1050,-.1)+.8/Math.E)<1e-6);
+  assert.ok(Math.abs(at(1066,3)-1)<1e-6);
+  assert.ok(Math.abs(at(1082,.1,false)-.1)<1e-6);
+  // Opposite pressures of one size are equally far from white, and rest is white itself.
+  const rest=airTones.of(0),far=(x:number)=>{const c=airTones.of(x);return Math.hypot(c.r-rest.r,c.g-rest.g,c.b-rest.b);};
+  assert.equal(far(0),0);
+  assert.ok(far(.01)>0&&far(.1)>far(.01)&&far(1)>far(.1)&&far(-1)>far(-.1));
+});

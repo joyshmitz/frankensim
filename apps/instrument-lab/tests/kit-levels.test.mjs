@@ -1,6 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { levelFix, PEAK_CEILING } from '../public/live/kit/levels.js';
+import { pressureGain, PRESSURE_FULL_SCALE_PA, levelFix, PEAK_CEILING } from '../public/live/kit/levels.js';
+
+test('receiver transfer preserves pressure ratios, sign, silence and superposition', () => {
+  const gain = pressureGain();
+  assert.equal(PRESSURE_FULL_SCALE_PA, 200);
+  for (const pa of [-200, -50, 0, 25, 50, 200]) {
+    assert.equal(pa * gain, pa / 200);
+    assert.equal((pa + 50) * gain, pa * gain + 50 * gain);
+  }
+});
+
+test('only explicit finite nonnegative receiver sensitivity overrides the default', () => {
+  assert.equal(pressureGain(0), 0);
+  assert.equal(pressureGain(1), 1);
+  for (const value of [NaN, Infinity, -1, null, '1']) assert.throws(() => pressureGain(value), RangeError);
+});
 
 const table = rows => ({ reference: 5, pieces: { hihat: rows } });
 
@@ -17,6 +32,14 @@ test('a loudness cut also respects the actual peak instead of stopping at unity 
   assert.equal(fix, PEAK_CEILING / 3);
   assert(fix < .5, 'the relative loudness cut alone still exceeds the ceiling');
   assert(Math.abs(gain * fix * measured.pieces.hihat[4].peak - PEAK_CEILING) <= Number.EPSILON);
+});
+
+test('a refused physical stroke never gets a correction interpolated from nearby meshes', () => {
+  const measured = table({ 3: { level: .25, peak: 1 }, 5: { level: 1, peak: 1 } });
+  assert.equal(levelFix(measured, 'hihat', 4, .1), 2);
+  measured.refused = { hihat: { 4: 'surface step refused: joint contact' } };
+  assert.equal(levelFix(measured, 'hihat', 4, .1), 1);
+  assert.equal(levelFix(measured, 'hihat', 3, .1), 4);
 });
 
 test('safe boosts and unavailable peak measurements retain their declared loudness behavior', () => {

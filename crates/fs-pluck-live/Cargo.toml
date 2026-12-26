@@ -1,0 +1,37 @@
+[package]
+name = "fs-pluck-live"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Interactive two-register plucked strings and condensed bridge ports"
+
+[package.metadata.frankensim]
+layer = "L3"
+
+[workspace]
+
+[dependencies]
+fs-biomech = { path = "../fs-biomech" }
+# The shared fs-modal linear step uses deterministic trigonometry.
+fs-math = { path = "../fs-math" }
+fs-alloc = { path = "../fs-alloc", optional = true }
+fs-exec = { path = "../fs-exec", optional = true }
+fs-ports = { path = "../fs-ports", optional = true }
+fs-system = { path = "../fs-system", optional = true }
+
+[features]
+soundbox = []
+# The public worklet stays small. The shared runtime opts into the same
+# packet reader, contact law and modal transitions on the composition kernel.
+kernel = ["dep:fs-alloc", "dep:fs-exec", "dep:fs-ports", "dep:fs-system"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+strip = true
+
+[lints.rust]
+unsafe_code = "deny"

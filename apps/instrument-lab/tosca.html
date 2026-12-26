@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Puccini · E lucevan le stelle — Clarinet | FrankenSim</title>
+<link rel="icon" href="data:,">
+</head>
+<body>
+<main>
+<header>
+  <div><div class="eyebrow"><a href="https://frankensim.org/#studios" title="All the instruments" style="color:inherit">FrankenSim</a> <i>✦</i> Puccini <i>✦</i> Tosca <i>·</i> Act III</div>
+    <h1>E lucevan le stelle</h1>
+    <a id="performLive" href="?play">Play the clarinet <span>Live synth · keyboard · mouse · touch</span></a></div>
+  <div class="experiments">
+  <button id="gold" aria-pressed="false" disabled aria-controls="alloy">
+    <span class="seal" aria-hidden="true">14K</span>
+    <span><small>Material experiment</small><b>What if the entire clarinet were made of 14K gold?</b></span>
+    <em aria-hidden="true">⇄</em>
+  </button>
+  <button id="vent" aria-pressed="false" disabled><svg viewBox="0 0 48 48" fill="none" stroke="currentColor"><circle cx="24" cy="24" r="20"/><circle cx="24" cy="24" r="13"/><circle cx="24" cy="24" r="9" stroke-width="3"/><path d="M24 3v8M42 24h-5M6 24h5M24 45v-8"/></svg><span><small>Experiment  /  Register key</small><b>What if the vent stayed shut?</b></span><em>⇄</em></button>
+  </div>
+</header>
+<section id="studio" hidden aria-label="Play live">
+ <div>
+  <div id="ranges" role="group" aria-label="Keyboard layout">
+   <button aria-pressed="true" aria-keyshortcuts="0">Tosca</button>
+   <button aria-pressed="false" aria-keyshortcuts="1">Low</button>
+   <button aria-pressed="false" aria-keyshortcuts="2">Middle</button>
+   <button aria-pressed="false" aria-keyshortcuts="3">High</button>
+   <span id="extent"></span>
+  </div>
+  <div id="keybed" role="group" aria-label="Concert pitches"></div>
+  <div id="articulation" role="group" aria-label="Articulation">
+   <button data-stroke="legato" aria-pressed="true" aria-keyshortcuts="4" title="Overlap keys to slur. Tap Space to tongue a held note."><kbd>4</kbd>Legato</button>
+   <button data-stroke="portato" aria-pressed="false" aria-keyshortcuts="5" title="Brush the reed between notes on one breath."><kbd>5</kbd>Portato</button>
+   <button data-stroke="staccato" aria-pressed="false" aria-keyshortcuts="6" title="Release a key to stop the reed with the tongue."><kbd>6</kbd>Staccato</button>
+   <span id="strokeHint">Overlap keys to slur. Tap Space to tongue a held note.</span>
+  </div>
+  <div class="ariaLive"><button id="performScore" disabled aria-pressed="false">Play Tosca live</button>
+   <span>82 s · Shape the grip and lip as the solo plays. Play a key to take over.</span></div>
+  <p id="keyGuide">Hold or slide to play. Try <strong>A H Q W R W Q H</strong> for the opening.</p>
+  <div id="handStudy">
+   <select id="digit" aria-label="Inspect a finger or roll"></select>
+   <span id="loadNow"></span>
+   <span id="pulpNow"></span>
+   <span id="rimStudy"><canvas width="104" height="104" id="rimChart" aria-hidden="true"></canvas>
+    <span id="rimNow"></span></span>
+   <details id="padSection">
+    <summary>Inspect the seal <span id="closedSectors"></span></summary>
+    <div class="padControls">
+     <button id="firstLoad" disabled>First load</button>
+     <button id="loadBack" aria-label="Previous captured pose" disabled>−</button>
+     <span id="loadTime">Live</span>
+     <button id="loadNext" aria-label="Next captured pose" disabled>+</button>
+     <button id="loadLive" disabled>Live</button>
+    </div>
+    <div id="padLegend"><span>Fat pad</span><span>Skin</span><span>Air gap</span><span>Seat</span></div>
+    <div id="padColumns" role="group" aria-label="Eight points around the pad, clockwise from the right"></div>
+    <div id="padDetails"></div>
+    <p>Filled dots mark contact. The pad lands at an angle, so one edge can carry weight while the opposite edge is still open. Pick a column to inspect the layers, clockwise from the right.</p>
+    <p>Play a note, then press First load to freeze this finger as its force passes 1 mN. Step by 2.67 ms. The sound continues.</p>
+   </details>
+  </div>
+  <p id="touchGuide">Hold a low note and ease off the grip. A light touch can leave a key open. Choose Anatomy to see the tendons or replay a touch while the music continues.</p>
+ </div>
+ <div class="breathPanel">
+  <div><b id="fingering">—</b><span id="liveStatus" role="status">Opening the instrument…</span><a id="latency" hidden></a></div>
+  <label>Breath <input type="range" min="2100" max="3000" step="25" value="2400" id="breath"><output id="breathValue">2.40 kPa</output></label>
+  <label>Grip <input type="range" min="0" max="100" value="75" id="grip"><output id="gripValue">75%</output></label>
+  <label>Rest gap <input type="range" min="-30" max="30" step="2" value="0" id="lipTrim" aria-label="Lower lip adjustment to the resting reed gap in micrometres"><output id="lipValue">0 µm</output></label>
+  <label>Room <input type="range" min="0" max="100" value="45" id="room"><output id="roomValue">45%</output></label>
+  <div><button id="retouch" aria-keyshortcuts="Space">Tongue · Space</button><button id="vibrato" aria-pressed="false" aria-keyshortcuts="V">Vibrato · V</button><button id="midi" hidden aria-pressed="false">MIDI</button><button id="midiArm" hidden>Start MIDI</button></div>
+  <span id="reedNow">Reed at rest</span>
+  <div id="strokeReport">
+   <button id="lastTongue" disabled>Replay tongue ×⅛</button>
+   <button id="tonguePeak" title="Freeze the strongest complete pose at 375 Hz" disabled>Peak pose</button>
+   <span id="tongueContact" title="Peak force and time in contact, measured at 48 kHz. The reed may lift off and return during a stroke."></span>
+  </div>
+  <figure id="strokePlot" class="idle">
+   <figcaption><span id="forceScale">Tongue force</span><span id="gapScale">Reed gap</span></figcaption>
+   <canvas width="800" height="144" id="strokeTrace" aria-label="Tongue force and range of reed opening over time"></canvas>
+   <div id="strokeAxis" aria-hidden="true"><span>−120</span><span>0</span><span>+120</span><span>+240 ms</span></div>
+   <div id="traceNote">Play a note. Watch the reed begin to swing as the tongue lifts.</div>
+  </figure>
+  <span id="midiStatus" role="status" hidden></span>
+  <details id="midiHelp" hidden>
+   <summary>MIDI &amp; MPE · Concert D3–B♭5</summary>
+   <p>Play notes 50–82. Overlap notes in Legato to slur. Velocity shapes grip, breath and tongue. Pressure adds air and release speed shapes the ending. A breath controller (CC2 or 11) takes over the air supply.</p>
+   <p>Sliders set the starting values. The numbers show what reaches the player.</p>
+   <p>Use the wheel (CC1) for vibrato. Bend and slide (CC74) move the lower lip. The reed sets the pitch. Hold the legato pedal (CC68) to slur across keys. Sustain holds the last note, sostenuto catches held keys and soft eases the breath. Esc releases all notes.</p>
+  </details>
+ </div>
+</section>
+<section class="player" aria-label="Listen to the performance">
+ <div class="transport"><button id="play" aria-label="Play" disabled><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3L21 12L6 21Z"/></svg></button>
+  <button id="home" aria-label="Return to start"><svg viewBox="0 0 24 24"><path d="M4 5H6V19H4ZM19 4V20L7 12Z"/></svg></button>
+<button id="loop" title="Repeat the selected phrase" aria-pressed="false">Loop</button></div>
+  <div class="timeline">
+    <canvas id="roll" aria-hidden="true"></canvas>
+    <input type="range" aria-label="Seek through the score" id="seek" min="0" max="82.4" step="0.001" value="0">
+  </div>
+  <time><b id="time">0:00</b><small>of 1:22</small></time>
+</section>
+<div class="phrasing"><button id="prev" aria-label="Previous note">‹</button><button id="next" aria-label="Next note">›</button><div id="phrases" aria-label="Jump to a phrase"></div></div>
+<div class="partstrip">
+  <div><small>A clarinet · treble</small><select id="bar" aria-label="Jump to a bar in the solo" disabled></select></div>
+  <canvas id="staff" aria-label="Written pitches in this bar. Select a note to seek."></canvas>
+  <div class="reading"><small id="stroke"></small><span id="transpose"></span></div>
+</div>
+<div class="options">
+  <label>Listen <select id="mic">
+    <option value="salon">Salon · stereo</option><option value="broad">Side · direct</option>
+    <option value="axis">On axis · direct</option><option value="moving">Stand · player in motion</option>
+    <option value="bell">Bell alone · side</option><option value="holes">Holes alone · side</option>
+  </select></label>
+  <div><small>Bore air</small><button data-air="0" aria-pressed="true">Warm breath</button><button data-air="1" aria-pressed="false">Dry · 20 °C</button></div>
+  <button id="tour" aria-pressed="false" disabled>Guided performance</button>
+  <button id="blade" aria-haspopup="dialog" disabled>Reed microscope <small>48 kHz</small></button>
+  <button id="wide" aria-pressed="false">Wide stage</button>
+  <label>Speed <select id="speed"><option value="1">1×</option><option value=".5">½× · pitch drops</option><option value=".125">⅛× · pitch drops</option></select></label>
+  <a id="compareCuts" hidden href="#alloy">Compare three reeds ↓</a>
+  <span id="status" role="status">Opening the performance…</span>
+</div>
+<div class="workbench">
+ <section class="scene" aria-label="Clarinet studio">
+  <nav aria-label="Select a view">
+    <button data-view="body" aria-pressed="true">Clarinet</button><button data-view="keys">Keywork</button>
+    <button data-view="tip">Reed</button><button data-view="section">Air column</button>
+    <button data-view="flow">Outlets</button><button data-view="wave">Wavefront</button>
+    <button data-view="response">Resonance</button><button data-view="spectrum">Spectrum</button><button data-view="player">Airway</button><button data-view="work">Power</button>
+  </nav>
+  <div class="stage" data-lens="body">
+    <canvas id="house" aria-hidden="true"></canvas>
+    <div id="viewport" tabindex="0" aria-label="Clarinet. Arrow keys turn, Shift and arrows pan, plus and minus zoom. Home resets."></div>
+    <canvas id="map" aria-hidden="true"></canvas>
+    <canvas id="lab" hidden></canvas>
+    <div class="zoom"><button aria-label="Zoom in" id="in">+</button><button aria-label="Zoom out" id="out">−</button><button id="reset" aria-label="Reset camera">↺</button></div>
+    <div class="note"><small id="noteType">Concert score</small><b id="concert">—</b><span id="actual"></span></div>
+    <div class="caption"><small id="renderer" role="status">Opening instrument…</small><span id="guide">Drag to turn · scroll to zoom</span></div>
+  </div>
+  <div id="tools"></div>
+  <div id="movement" hidden>
+    <button id="strokeReplay" aria-pressed="false" disabled>Last touch ×⅛</button>
+    <input hidden id="strokeSample" type="range" min="0" step="1" aria-label="Inspect a captured finger or tongue movement">
+    <span id="strokeClock" hidden></span>
+    <span id="airNow"></span>
+    <span id="biteNow" title="Angle from the neutral grip. Lip and incisor loads come from the bite model."></span>
+  </div>
+  <p id="hint"></p>
+<section id="alloy" hidden aria-label="14K gold experiment">
+ <div class="choices">
+  <div class="cuts" role="group" aria-label="Gold reed cut">
+   <button data-cut="3">Hollow</button><button data-cut="4">Original thickness</button><button data-cut="5">Thin solid</button>
+  </div>
+  <div class="sectionDrawing"><div id="cross" aria-hidden="true"></div><small>Tip section · enlarged</small></div>
+ </div>
+ <div class="explanation"><p id="cutDescription"></p>
+ <p>Every solid is 14K. Warm air, same room and gain. Wall motion is a one-way estimate. Key travel is prescribed.</p></div>
+ <div class="readout">
+  <div><small>Tip</small><output id="gauge"></output></div><div><small>Free span</small><output id="bladeMass"></output></div>
+  <div><small>Free mode</small><output id="freeMode"></output></div><div><small>Wall peak</small><output id="wall"></output></div>
+ </div>
+ <button id="compare">▶ High A <small>0:18</small></button>
+</section>
+ </section>
+ <aside>
+  <div class="sideHead"><small id="part">Solo clarinet</small><small id="notation"></small></div>
+  <h2 id="question">A breath becomes a line</h2>
+  <p id="answer"></p>
+  <div class="gauge"><div><span id="label0"></span><output id="value0"></output></div><canvas id="sensor0"></canvas></div>
+  <div class="gauge"><div><span id="label1"></span><output id="value1"></output></div><canvas id="sensor1"></canvas></div>
+  <div class="gauge"><div><span id="label2"></span><output id="value2"></output></div><canvas id="sensor2"></canvas></div>
+ </aside>
+</div>
+<section id="micro">
+ <label>Inspect <select id="moment" aria-label="Choose a moment"></select></label>
+ <button id="slow" aria-pressed="false" disabled>Slow motion</button>
+ <button id="hold" hidden>Freeze</button>
+ <input type="range" id="phase" aria-label="Step through the pressure samples" min="0" max="179" value="0" hidden>
+ <span id="info">Follow 30 milliseconds of the performance at 1/200 speed, in silence.</span>
+</section>
+<section id="lessons"><div><small>Guided listening</small><h2>Ten ways to hear the solo</h2></div><div id="chapters"></div></section>
+<details><summary>Can a clarinet made entirely of 14K gold sing?</summary>
+<div class="columns">
+<div><h3>The first obstacle is the reed</h3>
+<p>The tip is only 95 µm thick. Keep its shape in gold and the player can barely bend it. Even the closest stable lip setting moves from 400 to 425 µm. Over the full performance the stereo RMS pressure is 54.8 dB lower. Keep the volume fixed when switching back.</p>
+<p>The predicted lip load reaches 60 N with this blade. The player is idealized and might never achieve that preload. The mouthpiece, fittings, pads, body, keys, bell and reed all change to yellow gold. The air stays warm. The key mechanism follows the same prescribed lifts with ideal seals. The solver does not calculate the effort of holding the instrument or moving those keys.</p></div>
+<div><h3>Cut once, then hollow it</h3>
+<p>Bending stiffness scales with the cube of thickness. Match the original stiffness by cutting the solid gold tip to 38.9 µm. At 0:22 it slips into a different register. Its free span weighs 2.02 g, compared with 0.41 g for the synthetic blade.</p>
+<p>The hollow cut puts more metal near the two surfaces. Each skin occupies 8% of the depth. Ribs occupy 4% of the width between the skins. The 51.5 µm tip recovers the upper line. The drawing exaggerates the depth and web spacing. Perfect bonding is assumed. Buckling, fatigue and fabrication are open questions.</p></div>
+<div><h3>Why the body matters less here</h3>
+<p>Follow the largest radial displacement along the bore, in picometres. The pressure drives an estimate for open-ended rings with a 7 mm wall. The sound calculation treats the wall as rigid. Wall resonances, joint motion and surface radiation are omitted.</p>
+<p>The <a href="https://pxgroup.com/sites/default/files/0314.pdf">PX 0314</a> card gives a density of 13,600 kg/m³. Elasticity is estimated at 80 GPa and internal loss at 0.001. Each reed drives a fresh solve from rest. The free mode is the blade vibrating without a lip or air pressure. It is independent of the note you hear.</p></div>
+</div></details>
+<details><summary>Three things to listen for</summary>
+<div class="columns">
+<div><h3>Can you hear the key open?</h3>
+<p>In bar 1 the written A rises to E. A clarinet in A sounds a minor third below its part, so the listener hears F♯ and C♯. Compare the two play buttons in Resonance. With the vent sealed, the fingers lengthen the air column and the pitch actually falls. Open the vent and the third resonance takes over.</p>
+<p>The treble staff groups attacks by printed bar starting at rehearsal 11. Smaller heads are ornaments. The roll above carries the performed timing, including pauses.</p></div>
+<div><h3>Does the tip hit every cycle?</h3>
+<p>Choose High A in Reed microscope. The warm reed releases 41 times in 90 ms. Choose Last touch and step forward once. The tip may clear while the facing still carries a load farther back. Compare First breath, where the tip stays clear, or try the full-thickness gold reed.</p>
+<p>Blue and orange on the blade show opposite signs of bending strain estimated from its curvature. The free edge has no curvature reading. The trace on the right follows jet flow against the difference in pressure over 7.5 ms. The gap is exaggerated fourfold relative to the thickness.</p></div>
+<div><h3>Can two waves be quieter than one?</h3>
+<p>In Wavefront, choose High A and freeze the wave. Move over the surface until the pressure from the bell has the opposite sign to the holes. The microphones add signed pressures. Switch the bell on and off to see where a crest meets a trough.</p>
+<p>The Spectrum solo button lets you listen through a bandpass at the selected frequency. Leaving Spectrum restores direct playback. The pressure plots always show the unfiltered solution.</p></div>
+</div></details>
+<details><summary>How the performance was made</summary>
+<div class="columns">
+<div><h3>From the opera pit</h3><p>Before Cavaradossi sings, the clarinet introduces the melody of <em>E lucevan le stelle</em>. The rubato, breaths and reattacks were timed by hand against the score and landmarks heard in the reference performance. The simulation uses no audio from that recording.</p>
+<p>Each bar of the gold ribbon is a note in the part, placed at its concert pitch. The waveform above is the selected microphone’s pressure. The two need not agree. Try closing the register vent.</p>
+<p>The part is written for clarinet in A. A B♭ Buffet Prestige plays in the same concert key here. The 1981 survey gives the bore and 24 side holes. The 4C chamber, synthetic reed, pad angles, player and room are models. The outer shell, linkages and theatre are illustrative.</p></div>
+<div><h3>One vibrating column</h3><p>Breath, tongue, lip load and finger motions drive the reed and the air for 82.4 seconds. Try bar 9. The high G carries over the bar line, swells a second time and breaks for breath. Listen for three Gs on the next breath. In Airway, compare the tongue before the first G with its position at the high A. As the low G fades, the jaw relaxes to keep the note from going sharp. The jaw eases into each change as the fingers move. The reed bends against a curved facing. The pressure difference and the moving slit set the jet flow. Air reflected by the open ends acts back on the reed three times per audio sample.</p>
+<p>Each experiment starts from rest. Dry air changes the gas throughout the instrument. Sealing hole 24 leaves every other finger, lip and breath command in place under warm air. The written part stays visible even if another note sounds.</p></div>
+<div><h3>At the microphones</h3><p>The stereo pair sits 29 cm in front, 30 cm above the bell and 18 cm apart. The 7.8 × 11.2 × 5.1 m room uses 45,824 reflected paths per outlet and capsule. Reflections treat each outlet as a compact source. The bell’s direct path uses its radiation pattern.</p>
+<p>The side microphone is 45 cm from the bell, the axial microphone 50 cm. The moving view borrows another clarinettist’s gestures relative to a fixed stand. Bell and holes isolate contributions at the same side microphone. All use 20 Pa full scale. The model omits inhalation and mechanical key noise.</p></div>
+</div>
+<h3>Read a contact in the Power view</h3>
+<p>Jump to a tongue touch and choose Follow to watch it unfold in silence. The reed moves air even when very little can squeeze through the slit. Add the volume swept by the reed each second to the jet flow. Multiply this sum by the pressure on each side to get the mouth and bore powers. The pressure drop acts on the jet and on the moving reed. Blue below zero means power flows back. Use the longer average to see how much survives a cycle. The plot steps at 6 kHz. Each work increment uses all eight audio samples in that interval. This estimate covers the mouthpiece alone.</p>
+<p><a href="https://www.tampabaysymphony.org/wp-content/uploads/2021/01/clarinet_excerpts.pdf#page=2">NYO-USA excerpt</a> ·
+<a href="https://www.youtube.com/watch?v=z5YllOleAcA">Reference performance</a> ·
+<a href="https://doi.org/10.5281/zenodo.7042528">MIPCAT player data</a> by Almeida, Li, Schubert, Smith and Wolfe, adapted under <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>.</p>
+</details>
+</main>
+<dialog id="scope" aria-labelledby="scopeTitle">
+  <header>
+    <div><small id="scopeCard"></small><h2 id="scopeTitle">The last touch</h2></div>
+    <div id="contextTrace" hidden>
+      <canvas id="phraseTrace" aria-label="Microphone peak pressure, square root scale up to 20 Pa. Gold marks the capture."></canvas>
+      <i hidden></i><span>Left / mono · gold marks 90 ms</span>
+    </div>
+    <button id="leaveScope" aria-label="Close microscope">✕</button>
+  </header>
+  <div class="scopeRow">
+    <select id="event" aria-label="Select a reed capture"></select>
+    <button id="approach">▶ Hear the phrase</button>
+    <select id="paintReed" aria-label="Reed colours"><option>Surface strain</option><option>Contact force</option><option>Gap</option></select>
+    <button id="grid" aria-pressed="true">Elements</button>
+  </div>
+  <canvas id="reedCanvas" aria-label="Projected reed blade, local load and phase portrait"></canvas>
+  <div class="scopeRow">
+    <button id="drift">Run 1/400×</button>
+    <button id="less">−1 sample</button><button id="more">+1 sample</button>
+    <button id="touchDown">Next strike</button><button id="liftOff">Last touch</button>
+    <button id="pin">Tightest gap</button>
+  </div>
+  <div class="scopeRow">
+    <input id="substep" type="range" min="0" value="0" aria-label="Audio sample within this capture">
+    <output id="frameRead"></output>
+  </div>
+  <p id="scopeStory" role="status"></p>
+  <p>One step is 20.83 µs. Tap along the blade to inspect a section. The pink columns show where the facing pushes back. Choose Last touch, then step forward once. Does the tip clear the facing as soon as the force goes away?</p>
+</dialog>
+<script type="module" src="/src/clarinet/tosca.ts"></script>
+</body></html>

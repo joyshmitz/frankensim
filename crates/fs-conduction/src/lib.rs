@@ -58,6 +58,8 @@ pub mod bc;
 /// The transient finite-element body as a heat-port Component.
 #[cfg(feature = "component")]
 pub mod component;
+/// P1 tetrahedral FEM discretisation of `fs-thermal::diffusion::ScalarDiffusionOperator`.
+pub mod diffusion;
 /// Duty cycles: a declared power-versus-time schedule driving the transient
 /// march, with a windowed energy audit.
 pub mod duty;
@@ -352,6 +354,10 @@ pub enum ConductionError {
         backtracks: usize,
         /// Smallest step length tried.
         smallest_step: f64,
+        /// Residual 2-norm at the iterate the search started from.
+        residual: f64,
+        /// The stop rule's threshold at that iterate, in the same units.
+        threshold: f64,
     },
     /// A linear solve failed to reach its tolerance in the recomputed
     /// EUCLIDEAN residual (not the solver's recurrence estimate).
@@ -369,6 +375,12 @@ pub enum ConductionError {
     Snapshot {
         /// The rendered upstream envelope/codec refusal.
         upstream: String,
+    },
+    /// A body's pair-form conduction generation over a step is negative: the
+    /// mesh has a positive off-diagonal stiffness entry. It is not clipped.
+    NegativeEntropyGeneration {
+        /// The signed sum [J/K].
+        generated_j_per_k: f64,
     },
 }
 
@@ -495,10 +507,13 @@ impl fmt::Display for ConductionError {
                 iteration,
                 backtracks,
                 smallest_step,
+                residual,
+                threshold,
             } => write!(
                 f,
                 "Armijo backtracking failed at Newton iteration {iteration} after \
-                 {backtracks} backtracks (smallest step {smallest_step:e})"
+                 {backtracks} backtracks (smallest step {smallest_step:e}); the search \
+                 started at residual {residual:e} against the stop threshold {threshold:e}"
             ),
             ConductionError::LinearSolveFailed {
                 iteration,
@@ -514,6 +529,10 @@ impl fmt::Display for ConductionError {
             ConductionError::Snapshot { upstream } => {
                 write!(f, "solver-state snapshot refused: {upstream}")
             }
+            ConductionError::NegativeEntropyGeneration { generated_j_per_k } => write!(
+                f,
+                "the body's conduction generation over the step is {generated_j_per_k:e} J/K, negative"
+            ),
         }
     }
 }
@@ -550,6 +569,7 @@ impl ConductionError {
             ConductionError::LineSearchFailed { .. } => "conduction-line-search",
             ConductionError::LinearSolveFailed { .. } => "conduction-linear-solve",
             ConductionError::Snapshot { .. } => "conduction-snapshot",
+            ConductionError::NegativeEntropyGeneration { .. } => "conduction-negative-entropy",
         }
     }
 }

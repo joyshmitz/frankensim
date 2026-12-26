@@ -5,6 +5,11 @@ import "@fontsource/jetbrains-mono/600.css";
 import "./styles.css";
 
 import initWasm, { PocketWatchSim } from "./wasm-pkg/fs_pocket_watch";
+import {
+  ASSEMBLY_WATCH_REGIMES,
+  loadBrowserAssemblyWatch,
+  type AssemblyWatchAdapter,
+} from "./assemblyWatchAdapter.mjs";
 import { decodeWatchSnapshot, formatHorologicalTime, type WatchSnapshot } from "./snapshotLayout";
 import { VirtualMicrophoneAudio } from "./audioEngine";
 import { HorologicalTimegrapher, renderNodeLedgerTable } from "./timegrapher";
@@ -38,6 +43,18 @@ interface OptionalEngineApi {
   grid_n?: () => number;
   grid_half_span_mm?: () => number;
   ambient_temperature_k?: () => number;
+  ledger_energy_residual_j?: () => number;
+  ledger_entropy_generated_j_per_k?: () => number;
+  ledger_dissipated_j?: () => number;
+  ledger_steps?: () => bigint | number;
+  ledger_component_count?: () => number;
+  mechanical_heat_w?: () => number;
+  case_shell_fundamental_hz?: () => number;
+  case_shell_fem_certified?: () => boolean;
+  set_hv_arc?: (kv: number, xMm: number, yMm: number, zMm: number) => void;
+  trigger_hv_zap?: (kv: number, xMm: number, yMm: number, zMm: number) => void;
+  spatial_grid_effects_snapshot?: () => Float32Array;
+  damage_and_arc_state?: () => Float64Array;
 }
 
 function $<T extends Element = HTMLElement>(sel: string): T {
@@ -107,10 +124,30 @@ function detectQualityTier(): QualityTier {
 async function boot(): Promise<void> {
   const splash = $("#boot-splash");
   const bootStatus = $("#boot-status");
+  const params = new URLSearchParams(window.location.search);
+  const useAssemblyEngine = params.get("engine") === "assembly";
+  const initialRegime = params.get("regime") ?? "nominal_323k";
+
+  let assemblySim: AssemblyWatchAdapter | null = null;
+  let legacySim: PocketWatchSim | null = null;
   try {
-    await initWasm();
+    if (useAssemblyEngine) {
+      setText(bootStatus, "Loading generic fs-runtime-wasm & pocket_watch_escapement.fsim…");
+      const validRegime = ASSEMBLY_WATCH_REGIMES.some((r) => r.id === initialRegime)
+        ? initialRegime
+        : "nominal_323k";
+      assemblySim = await loadBrowserAssemblyWatch(import.meta.env.BASE_URL, { regimeId: validRegime });
+    } else {
+      await initWasm();
+      legacySim = new PocketWatchSim();
+    }
   } catch (err) {
-    setText(bootStatus, "This browser could not start the WebAssembly physics engine.");
+    setText(
+      bootStatus,
+      useAssemblyEngine
+        ? "Could not load generic fs-runtime-wasm bundle (run `npm run wasm:assembly` to stage public/assembly/)."
+        : "This browser could not start the WebAssembly physics engine.",
+    );
     console.error(err);
     return;
   }
@@ -118,12 +155,31 @@ async function boot(): Promise<void> {
 
   const root = document.documentElement;
   const shell = $("#app-shell");
-  const sim = new PocketWatchSim();
+  const sim: PocketWatchSim | AssemblyWatchAdapter = assemblySim ?? legacySim!;
+  const readWatchSnapshot = (): WatchSnapshot =>
+    assemblySim ? assemblySim.watchSnapshot() : decodeWatchSnapshot(legacySim!.snapshot());
   const ext = sim as unknown as OptionalEngineApi;
   const hasEscState = typeof ext.escapement_state === "function";
   const hasDrain = typeof ext.timegrapher_drain === "function";
   const micAudio = new VirtualMicrophoneAudio();
-  const timegrapher = new HorologicalTimegrapher();
+  const timegrapher = new HorologicalTimegrapher(assemblySim ? assemblySim.nominalBeatS() : undefined);
+
+  root.classList.toggle("is-assembly-engine", useAssemblyEngine);
+  const engineSwitchLink = $<HTMLAnchorElement>("#btn-engine-switch");
+  const switchUrl = new URL(window.location.href);
+  if (useAssemblyEngine) {
+    switchUrl.searchParams.delete("engine");
+    switchUrl.searchParams.delete("regime");
+    engineSwitchLink.href = switchUrl.search || switchUrl.pathname;
+    setText(engineSwitchLink, "Back to the full bench");
+    engineSwitchLink.title = "The watch with every bench tool";
+    setText($(".brand-sub"), "pocket_watch_escapement.fsim · fs-runtime-wasm · 24,325 vph");
+  } else {
+    switchUrl.searchParams.set("engine", "assembly");
+    engineSwitchLink.href = switchUrl.search;
+    setText(engineSwitchLink, "Run the escapement from an assembly file");
+    engineSwitchLink.title = "The same general kernel that runs every FrankenSim assembly file";
+  }
 
   const reducedMotionMq = window.matchMedia("(prefers-reduced-motion: reduce)");
   const compactMq = window.matchMedia(COMPACT_QUERY);
@@ -158,6 +214,8 @@ async function boot(): Promise<void> {
   let magnetPosMm: Vec3 = [28.0, -11.0, 2.5];
   let airPower = 0.0;
   let airPosMm: Vec3 = [0.0, -20.0, 3.0];
+  let hvArcKv = 0.0;
+  let hvArcPosMm: Vec3 = [0.0, -11.0, 3.5];
   let ambientPressureAtm = 1.0;
   let gravityGVec: Vec3 = [0.0, -1.0, 0.0];
   let gravityLabel = "1.0 g · 6h down";
@@ -230,6 +288,11 @@ async function boot(): Promise<void> {
   const lblRemanence = $("#lbl-remanence");
   const sliderAirPower = $<HTMLInputElement>("#slider-air-power");
   const lblAirPower = $("#lbl-air-power");
+  const sliderArcKv = $<HTMLInputElement>("#slider-arc-kv");
+  const lblArcStatus = $("#lbl-arc-status");
+  const lblArcPaschen = $("#lbl-arc-paschen");
+  const lblArcWeld = $("#lbl-arc-weld");
+  const btnHvZap = $<HTMLButtonElement>("#btn-hv-zap");
   const sliderPressureAtm = $<HTMLInputElement>("#slider-pressure-atm");
   const lblPressure = $("#lbl-pressure");
   const lblChamberEnv = $("#lbl-chamber-env");
@@ -266,6 +329,36 @@ async function boot(): Promise<void> {
   const chrInterval = $("#chr-interval");
   const chrCosc = $("#chr-cosc");
   const chrDrag = $("#chr-drag");
+
+  const ledgerCard = $("#ledger-card");
+  const ledgerBadge = $("#ledger-badge");
+  const ledgerResidual = $("#ledger-residual");
+  const ledgerEntropy = $("#ledger-entropy");
+  const ledgerMechHeat = $("#ledger-mech-heat");
+  const ledgerDissipated = $("#ledger-dissipated");
+  const ledgerSteps = $("#ledger-steps");
+  const ledgerFemF1 = $("#ledger-fem-f1");
+  const dmgCrackWarp = $("#dmg-crack-warp");
+  const dmgCokeWeld = $("#dmg-coke-weld");
+  const hasLedger = typeof ext.ledger_energy_residual_j === "function";
+  if (!hasLedger) ledgerCard.classList.add("hidden");
+  else {
+    const nComp = ext.ledger_component_count?.() ?? 7;
+    setText(
+      ledgerBadge,
+      assemblySim ? `fs-runtime-wasm · ${nComp} components` : `fs-system · ${nComp} components`,
+    );
+    const f1 = ext.case_shell_fundamental_hz?.();
+    const femOk = ext.case_shell_fem_certified?.();
+    if (f1 !== undefined && Number.isFinite(f1)) {
+      setText(
+        ledgerFemF1,
+        femOk === undefined ? `${f1.toFixed(0)} Hz` : `${f1.toFixed(0)} Hz · ${femOk ? "FEM" : "fallback"}`,
+      );
+    } else if (assemblySim) {
+      setText(ledgerFemF1, "n/a (lumped .fsim)");
+    }
+  }
 
   const ffOverlay = $("#ff-overlay");
   const ffTitle = $("#ff-title");
@@ -333,6 +426,12 @@ async function boot(): Promise<void> {
             airPower = 0.85;
             setRange(sliderAirPower, airPower);
           }
+        } else if (tool === "arc") {
+          hvArcPosMm = posMm;
+          if (hvArcKv < 1.0) {
+            hvArcKv = 14.0;
+            setRange(sliderArcKv, hvArcKv);
+          }
         } else if (tool === "mic") {
           micPosMm = posMm;
         }
@@ -355,6 +454,7 @@ async function boot(): Promise<void> {
     oilRate > 0.01 ||
     magnetOn ||
     airPower > 0.01 ||
+    hvArcKv > 0.1 ||
     Math.abs(ambientPressureAtm - 1.0) > 0.05 ||
     Math.abs(gravityGVec[0]) + Math.abs(gravityGVec[1] + 1) + Math.abs(gravityGVec[2]) > 0.01;
 
@@ -365,6 +465,7 @@ async function boot(): Promise<void> {
     magnet: { icon: "#i-magnet", tone: "magnet", name: "NdFeB magnet", wide: "Drag on the watch to sweep the magnet · right-drag to orbit", compact: "Drag to move the magnet · two fingers to orbit" },
     air: { icon: "#i-wind", tone: "air", name: "Air jet", wide: "Drag on the watch to aim the jet · right-drag to orbit", compact: "Drag to aim the jet · two fingers to orbit" },
     mic: { icon: "#i-mic", tone: "mic", name: "Microphone", wide: "Drag on the watch to place the microphone · right-drag to orbit", compact: "Drag to place the mic · two fingers to orbit" },
+    arc: { icon: "#i-bolt", tone: "arc", name: "HV arc probe", wide: "Drag on the watch to strike an arc (V ≥ Paschen V_bd) · right-drag to orbit", compact: "Drag to aim the HV probe · two fingers to orbit" },
   };
 
   const updatePerturbationBannerAndBadges = (): void => {
@@ -377,6 +478,7 @@ async function boot(): Promise<void> {
       oil: activeToolMode === "oil" || oilRate > 0.01,
       magnet: activeToolMode === "magnet" || magnetOn,
       air: activeToolMode === "air" || airPower > 0.01,
+      arc: activeToolMode === "arc" || hvArcKv > 0.1,
       chamber: Math.abs(ambientPressureAtm - 1.0) > 0.05 || Math.abs(gravityGVec[1] + 1) + Math.abs(gravityGVec[0]) + Math.abs(gravityGVec[2]) > 0.01,
     };
     for (const [k, on] of Object.entries(focus)) {
@@ -388,6 +490,7 @@ async function boot(): Promise<void> {
       oil: oilRate > 0.01,
       magnet: magnetOn,
       air: airPower > 0.01,
+      arc: hvArcKv > 0.1,
     };
     for (const b of $$<HTMLButtonElement>(".tool-btn[data-tool]")) {
       b.classList.toggle("is-live", !!live[b.dataset.tool ?? ""] && b.dataset.tool !== activeToolMode);
@@ -399,7 +502,14 @@ async function boot(): Promise<void> {
       const meta = TOOL_META[activeToolMode];
       const pct =
         activeToolMode === "torch" ? torchPower : activeToolMode === "ln2" ? ln2Rate : activeToolMode === "oil" ? oilRate : activeToolMode === "air" ? airPower : -1;
-      setText(stageBannerTitle, pct >= 0 ? `${meta.name} · ${Math.round(pct * 100)}%` : meta.name);
+      setText(
+        stageBannerTitle,
+        activeToolMode === "arc"
+          ? `${meta.name} · ${hvArcKv.toFixed(1)} kV`
+          : pct >= 0
+            ? `${meta.name} · ${Math.round(pct * 100)}%`
+            : meta.name,
+      );
       setText(stageBannerText, isCompact ? meta.compact : meta.wide);
       bannerIconUse.setAttribute("href", meta.icon);
       stageToolBanner.dataset.tone = meta.tone;
@@ -413,6 +523,7 @@ async function boot(): Promise<void> {
       if (oilRate > 0.01) names.push(`oil ${Math.round(oilRate * 100)}%`);
       if (magnetOn) names.push(`magnet at ${magnetDistMm.toFixed(0)} mm`);
       if (airPower > 0.01) names.push(`air ${Math.round(airPower * 100)}%`);
+      if (hvArcKv > 0.1) names.push(`HV ${hvArcKv.toFixed(1)} kV`);
       if (Math.abs(ambientPressureAtm - 1.0) > 0.05) names.push(`${ambientPressureAtm.toFixed(2)} atm`);
       if (focus.chamber && Math.abs(ambientPressureAtm - 1.0) <= 0.05) names.push(gravityLabel);
       setText(stageBannerTitle, "Perturbations running");
@@ -433,12 +544,19 @@ async function boot(): Promise<void> {
     sim.set_oil_pour(oilRate, oilPosMm[0], oilPosMm[1], oilPosMm[2]);
     sim.set_magnet(magnetOn, 1.0, magnetPosMm[0], magnetPosMm[1], magnetPosMm[2]);
     sim.set_air_jet(airPower, airPosMm[0], airPosMm[1], airPosMm[2]);
+    ext.set_hv_arc?.(hvArcKv, hvArcPosMm[0], hvArcPosMm[1], hvArcPosMm[2]);
     sim.set_ambient_pressure_atm(ambientPressureAtm);
     sim.set_gravity_vector(gravityGVec[0], gravityGVec[1], gravityGVec[2]);
     sim.set_microphone(micPosMm[0], micPosMm[1], micPosMm[2], micGain);
     setText(lblMagnetDist, `${magnetDistMm.toFixed(0)} mm`);
     setText(lblPressure, `${ambientPressureAtm.toFixed(2)} atm`);
     setText(lblMicGain, `${micGain.toFixed(2)}×`);
+    if (ext.damage_and_arc_state) {
+      const d = ext.damage_and_arc_state();
+      setText(lblArcStatus, `${hvArcKv.toFixed(1)} kV · ${(d[7] ?? 0).toFixed(1)} A`);
+      setText(lblArcPaschen, `V_bd ${(d[12] ?? 7.5).toFixed(1)} kV`);
+      setText(lblArcWeld, `${(d[13] ?? 0).toFixed(2)} µN·m`);
+    }
     updatePerturbationBannerAndBadges();
   };
   syncToolsToSim();
@@ -832,6 +950,10 @@ async function boot(): Promise<void> {
   const toolButtons = $$<HTMLButtonElement>(".tool-btn[data-tool]");
 
   const selectToolMode = (mode: ActiveToolMode, autoArm = true): void => {
+    if (assemblySim && mode !== "inspect") {
+      announce("The bench tools need the full bench. The link back is on the Bench tab");
+      return;
+    }
     activeToolMode = mode;
     for (const b of toolButtons) {
       const on = b.dataset.tool === mode;
@@ -859,6 +981,9 @@ async function boot(): Promise<void> {
       } else if (mode === "air" && airPower < 0.05) {
         airPower = 0.85;
         setRange(sliderAirPower, airPower);
+      } else if (mode === "arc" && hvArcKv < 1.0) {
+        hvArcKv = 14.0;
+        setRange(sliderArcKv, hvArcKv);
       }
     }
     syncToolsToSim();
@@ -910,6 +1035,8 @@ async function boot(): Promise<void> {
     magnetPosMm = [28.0, -11.0, 2.5];
     airPower = 0.0;
     setRange(sliderAirPower, 0);
+    hvArcKv = 0.0;
+    setRange(sliderArcKv, 0);
     ambientPressureAtm = 1.0;
     setRange(sliderPressureAtm, 1);
     gravityGVec = [0.0, -1.0, 0.0];
@@ -952,6 +1079,12 @@ async function boot(): Promise<void> {
     }
   };
   for (const b of audioButtons) {
+    if (assemblySim) {
+      b.disabled = true;
+      b.title = "Virtual microphone unavailable: pocket_watch_escapement.fsim declares no microphone probe";
+      setAttr(b, "aria-label", "Virtual microphone unavailable in core .fsim mode");
+      continue;
+    }
     b.addEventListener("click", async () => {
       await micAudio.toggle(sim);
       syncAudioButtons();
@@ -960,11 +1093,22 @@ async function boot(): Promise<void> {
   }
 
   const windCrown = (): void => {
+    if (assemblySim) {
+      announce("Winding the crown needs the full bench. The link back is on the Bench tab");
+      return;
+    }
     sim.wind_crown(1.5);
+    heavyPollNow = true;
+    lastHudMs = 0;
     announce("Crown wound one and a half turns");
   };
   const shock = (): void => {
+    if (assemblySim) {
+      announce("The drop shock needs the full bench. The link back is on the Bench tab");
+      return;
+    }
     sim.trigger_mechanical_shock(500.0);
+    lastHudMs = 0;
     announce("500 g drop shock delivered");
   };
   $("#btn-wind-crown").addEventListener("click", windCrown);
@@ -977,6 +1121,8 @@ async function boot(): Promise<void> {
     sim.set_compensated_hairspring(chkInvarSpring.checked);
     syncToolsToSim();
     timegrapher.reset();
+    heavyPollNow = true;
+    lastHudMs = 0;
   };
   $("#btn-reset-watch").addEventListener("click", resetWatchAll);
 
@@ -1064,6 +1210,25 @@ async function boot(): Promise<void> {
   sliderAirPower.addEventListener("input", () => {
     airPower = Number(sliderAirPower.value);
     syncToolsToSim();
+  });
+  sliderArcKv.addEventListener("input", () => {
+    hvArcKv = Number(sliderArcKv.value);
+    syncToolsToSim();
+  });
+  for (const chip of $$<HTMLButtonElement>("[data-arc-aim]")) {
+    chip.addEventListener("click", () => {
+      setChipGroupActive("[data-arc-aim]", chip);
+      const parts = (chip.dataset.arcAim ?? "0,-11,3.5").split(",").map(Number);
+      hvArcPosMm = [parts[0] ?? 0, parts[1] ?? -11, parts[2] ?? 3.5];
+      syncToolsToSim();
+    });
+  }
+  btnHvZap.addEventListener("click", () => {
+    const kv = Math.max(15.0, hvArcKv);
+    ext.trigger_hv_zap?.(kv, hvArcPosMm[0], hvArcPosMm[1], hvArcPosMm[2]);
+    heavyPollNow = true;
+    lastHudMs = 0;
+    announce(`${kv.toFixed(0)} kV capacitor arc discharge fired`);
   });
   sliderPressureAtm.addEventListener("input", () => {
     ambientPressureAtm = Number(sliderPressureAtm.value);
@@ -1175,6 +1340,53 @@ async function boot(): Promise<void> {
     announce("Stopped; the watch continues in real time from here");
   });
 
+  if (assemblySim) {
+    const activeAssembly = assemblySim;
+    const assemblyCard = $("#assembly-card");
+    const lblAssemblyRegime = $("#lbl-assembly-regime");
+    const regimeButtons = $$<HTMLButtonElement>("[data-assembly-regime]");
+    assemblyCard.classList.remove("hidden");
+
+    const syncAssemblyRegimeUi = (): void => {
+      const reg = activeAssembly.regime();
+      setText(lblAssemblyRegime, reg.detail);
+      for (const btn of regimeButtons) {
+        const active = btn.dataset.assemblyRegime === reg.id;
+        btn.classList.toggle("active", active);
+        setAttr(btn, "aria-pressed", String(active));
+      }
+    };
+    syncAssemblyRegimeUi();
+
+    for (const btn of regimeButtons) {
+      btn.addEventListener("click", () => {
+        const nextId = btn.dataset.assemblyRegime;
+        if (!nextId) return;
+        cancelFastForward();
+        activeAssembly.setRegime(nextId);
+        timegrapher.reset();
+        syncAssemblyRegimeUi();
+        const updatedUrl = new URL(window.location.href);
+        updatedUrl.searchParams.set("engine", "assembly");
+        updatedUrl.searchParams.set("regime", nextId);
+        window.history.replaceState(
+          null,
+          "",
+          `${updatedUrl.pathname}${updatedUrl.search}${updatedUrl.hash}`,
+        );
+        lastHudMs = 0;
+        const reg = activeAssembly.regime();
+        announce(`Loaded core .fsim regime: ${reg.label} (${reg.detail})`);
+      });
+    }
+
+    $("#btn-assembly-ff").addEventListener("click", () => {
+      cancelFastForward();
+      // 100 chunks x 50 ms = 5.0 s of exact 1 ms kernel steps through fs-runtime-wasm.
+      startFastForward(`Core .fsim (${activeAssembly.regime().label})`, [{ steps: 100, dt: 0.05 }]);
+    });
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Lay the watch in a chosen pose (gravity in the watch frame) and light the matching chip.
   const setPose = (vec: Vec3, label: string): void => {
@@ -1191,6 +1403,10 @@ async function boot(): Promise<void> {
   const runPreset = (preset: string): void => {
     dismissCoach();
     cancelFastForward();
+    if (assemblySim && preset !== "chronometer") {
+      announce("Legacy bench presets are inactive in core .fsim mode — use Card Regime controls in Bench");
+      return;
+    }
     // Each experiment starts from a clean view; the ones that need an overlay turn it on below.
     for (const layer of ["heat", "convection", "magnetic", "acoustic", "stress"] as const) {
       scene.setVectorFieldVisible(layer, false);
@@ -1198,6 +1414,9 @@ async function boot(): Promise<void> {
     syncVectorFieldButtons();
     switch (preset) {
       case "chronometer":
+        chkInvarSpring.checked = true;
+        chkOpenCase.checked = true;
+        scene.setOpenCaseMode(true);
         resetWatchAll();
         applyCameraPreset("overview");
         break;
@@ -1225,7 +1444,7 @@ async function boot(): Promise<void> {
         break;
 
       case "melt-then-ln2": {
-        const curSnap = decodeWatchSnapshot(sim.snapshot());
+        const curSnap = readWatchSnapshot();
         const phases: FfPhase[] = [];
         if ((curSnap.nodes[3]?.temperatureK ?? 0) < 950) {
           phases.push({
@@ -1348,6 +1567,87 @@ async function boot(): Promise<void> {
         startFastForward("Drop shock under 4 g", [{ steps: ffSteps(2), dt: FF_DT }]);
         break;
       }
+
+      case "hv-arc-zap": {
+        chkOpenCase.checked = true;
+        scene.setOpenCaseMode(true);
+        resetWatchAll();
+        chkInvarSpring.checked = false;
+        sim.set_compensated_hairspring(false);
+        hvArcPosMm = [0.0, -11.0, 3.2];
+        hvArcKv = 15.0;
+        setRange(sliderArcKv, hvArcKv);
+        syncToolsToSim();
+        ext.trigger_hv_zap?.(15.0, 0.0, -11.0, 3.2);
+        applyCameraPreset("tourbillon");
+        break;
+      }
+
+      case "melt-brass-movement": {
+        chkOpenCase.checked = true;
+        scene.setOpenCaseMode(true);
+        resetWatchAll();
+        setPose([0, 0, -1], "1.0 g · dial up");
+        applyCameraPreset("overview");
+        startFastForward("Melting the brass movement", [
+          {
+            steps: ffSteps(2),
+            dt: FF_DT,
+            before: () => {
+              oilPosMm = [0.0, -11.0, 2.0];
+              oilRate = 1.0;
+              setRange(sliderOilRate, oilRate);
+              syncToolsToSim();
+            },
+          },
+          {
+            steps: ffSteps(83),
+            dt: FF_DT,
+            before: () => {
+              oilRate = 0.0;
+              setRange(sliderOilRate, 0);
+              torchPosMm = [0.0, -11.0, 1.5];
+              torchPower = 1.0;
+              setRange(sliderTorchPower, torchPower);
+              syncToolsToSim();
+            },
+          },
+        ]);
+        break;
+      }
+
+      case "shatter-sapphire": {
+        resetWatchAll();
+        chkOpenCase.checked = false;
+        scene.setOpenCaseMode(false);
+        setPose([0, 0, -1], "1.0 g · dial up");
+        applyCameraPreset("overview");
+        startFastForward("Thermal-shocking the sapphire crystal", [
+          {
+            steps: ffSteps(22),
+            dt: FF_DT,
+            before: () => {
+              torchPosMm = [0.0, -8.0, 1.5];
+              torchPower = 1.0;
+              setRange(sliderTorchPower, torchPower);
+              syncToolsToSim();
+            },
+          },
+          {
+            steps: ffSteps(10),
+            dt: FF_DT,
+            before: () => {
+              torchPower = 0.0;
+              setRange(sliderTorchPower, 0);
+              ln2PosMm = [0.0, -8.0, 2.5];
+              ln2Rate = 1.0;
+              setRange(sliderLn2Rate, ln2Rate);
+              syncToolsToSim();
+            },
+          },
+        ]);
+        break;
+      }
     }
   };
 
@@ -1435,7 +1735,7 @@ async function boot(): Promise<void> {
       scene.resetView();
       return;
     }
-    const toolKeys: Record<string, ActiveToolMode> = { "1": "inspect", "2": "torch", "3": "ln2", "4": "oil", "5": "magnet", "6": "air", "7": "mic" };
+    const toolKeys: Record<string, ActiveToolMode> = { "1": "inspect", "2": "torch", "3": "ln2", "4": "oil", "5": "magnet", "6": "air", "7": "mic", "8": "arc" };
     const tool = toolKeys[key];
     if (tool) {
       selectToolMode(tool, tool !== "inspect" && tool !== "mic");
@@ -1467,6 +1767,7 @@ async function boot(): Promise<void> {
   // HUD
   let contactAccum = 0;
   let lastEsc: Float64Array | null = null;
+  let lastDamageArc: Float64Array | null = null;
   let frameCounter = 0;
 
   // One word for the compact pill, so certified and perturbed differ in text, not colour alone.
@@ -1479,10 +1780,16 @@ async function boot(): Promise<void> {
     "THERMAL / CRYOGENIC CLEARANCE LOSS": "No clearance",
     "PALLET FORK MAGNETICALLY PINNED": "Magnetized",
     "VISCOUS OIL FLOOD OVERDAMPING": "Oil flood",
+    "MICRO-SPOT-WELDED BY HV ARC": "Arc welded",
+    "WARPED / MELTED MOVEMENT": "Melted",
+    "CORE .FSIM (323 K NOMINAL)": "323 K .fsim",
+    "CORE .FSIM (473 K PALLET)": "473 K .fsim",
+    "CORE .FSIM (293 K COLD OIL)": "293 K .fsim",
   };
   const parseStatus = (label: string): [string, string] => {
     const [head, detail] = label.split(" — ");
-    const cap = (s: string): string => (s ? s.charAt(0) + s.slice(1).toLowerCase() : "");
+    const cap = (s: string): string =>
+      s ? (s.charAt(0) + s.slice(1).toLowerCase()).replace(/\b(\d+)\s*k\b/g, "$1 K") : "";
     return [cap(head ?? label), cap(detail ?? "")];
   };
 
@@ -1514,7 +1821,21 @@ async function boot(): Promise<void> {
     );
     const amp = snap.balanceAmplitudeDeg;
     setText(hudAmp, `${amp.toFixed(0)}°`);
-    setAttr(hudAmp, "data-tone", amp >= 220 && amp <= 320 ? "ok" : amp >= 150 ? "warn" : "bad");
+    setAttr(
+      hudAmp,
+      "data-tone",
+      assemblySim
+        ? amp >= 75 && amp <= 115
+          ? "ok"
+          : amp >= 45
+            ? "warn"
+            : "bad"
+        : amp >= 220 && amp <= 320
+          ? "ok"
+          : amp >= 150
+            ? "warn"
+            : "bad",
+    );
     const beatStr = stopped ? "—" : `${beatErr.toFixed(1)} ms`;
     setText(hudBeatError, beatStr);
     setAttr(hudBeatError, "data-tone", stopped ? "bad" : beatErr < 0.6 ? "ok" : beatErr < 1.5 ? "warn" : "bad");
@@ -1556,7 +1877,12 @@ async function boot(): Promise<void> {
         : `${reservePct}% of the slip turns wound · ${reserveH.toFixed(1)} h until the amplitude falls below ~150°`,
     );
     hudPowerReserveBar.style.width = `${reservePct}%`;
-    setText(hudBarrelTorque, `${(snap.mainspringTorqueNm * 1000).toFixed(2)} mN·m`);
+    setText(
+      hudBarrelTorque,
+      snap.mainspringTorqueNm < 1e-4
+        ? `${(snap.mainspringTorqueNm * 1e6).toFixed(1)} µN·m`
+        : `${(snap.mainspringTorqueNm * 1000).toFixed(2)} mN·m`,
+    );
     setText(hudBalanceAmp, `${amp.toFixed(1)}°`);
     setText(hudPivotClearance, `${snap.minPivotClearanceUm.toFixed(2)} µm`);
     setText(hudTotalBeats, Math.floor(snap.totalBeats).toLocaleString("en-US"));
@@ -1568,6 +1894,15 @@ async function boot(): Promise<void> {
     setText(lblRemanence, `${snap.remanentMagnetizationMt.toFixed(1)} mT`);
     setText(lblAirPower, `${Math.round(airPower * 100)}% · ${Math.round(airPower * 150)} m/s`);
     setText(lblChamberEnv, `${ambientPressureAtm.toFixed(2)} atm · ${gravityLabel.split(" · ")[0] ?? gravityLabel}`);
+    const dmg = lastDamageArc;
+    if (dmg) {
+      const arcCur = dmg[7] ?? 0;
+      const vBd = dmg[12] ?? 7.5;
+      const weldUnm = dmg[13] ?? 0;
+      setText(lblArcStatus, `${hvArcKv.toFixed(1)} kV · ${arcCur.toFixed(1)} A`);
+      setText(lblArcPaschen, `V_bd ${vBd.toFixed(1)} kV`);
+      setText(lblArcWeld, `${weldUnm.toFixed(2)} µN·m`);
+    }
 
     const n6h = snap.nodes[3];
     if (n6h) {
@@ -1596,6 +1931,36 @@ async function boot(): Promise<void> {
         lblMicSpl,
         `${sim.mic_spl_db().toFixed(1)} dB SPL · ${sim.mic_loudness_sone().toFixed(2)} sone · ${sim.mic_sharpness_acum().toFixed(2)} acum`,
       );
+      if (hasLedger) {
+        const res = ext.ledger_energy_residual_j!();
+        const ent = ext.ledger_entropy_generated_j_per_k?.() ?? 0;
+        const diss = ext.ledger_dissipated_j?.() ?? 0;
+        const mechW = ext.mechanical_heat_w?.() ?? 0;
+        const steps = Number(ext.ledger_steps?.() ?? 0);
+        setText(ledgerResidual, `${res === 0 ? "0.00e+0" : res.toExponential(2)} J`);
+        setAttr(ledgerResidual, "data-tone", Math.abs(res) < 1e-8 ? "ok" : Math.abs(res) < 1e-5 ? "warn" : "bad");
+        setText(
+          ledgerEntropy,
+          ent >= 1 ? `${ent.toFixed(3)} J/K` : ent >= 1e-3 ? `${(ent * 1e3).toFixed(2)} mJ/K` : ent >= 1e-6 ? `${(ent * 1e6).toFixed(2)} µJ/K` : `${(ent * 1e9).toFixed(2)} nJ/K`,
+        );
+        setText(
+          ledgerMechHeat,
+          mechW >= 1 ? `${mechW.toFixed(2)} W` : mechW >= 1e-3 ? `${(mechW * 1e3).toFixed(2)} mW` : `${(mechW * 1e6).toFixed(1)} µW`,
+        );
+        setText(
+          ledgerDissipated,
+          diss >= 1 ? `${diss.toFixed(3)} J` : diss >= 1e-3 ? `${(diss * 1e3).toFixed(2)} mJ` : `${(diss * 1e6).toFixed(1)} µJ`,
+        );
+        setText(ledgerSteps, Math.floor(steps).toLocaleString("en-US"));
+        if (lastDamageArc) {
+          const crackPct = Math.round((lastDamageArc[0] ?? 0) * 100);
+          const warpPct = Math.round(Math.max(lastDamageArc[1] ?? 0, lastDamageArc[5] ?? 0) * 100);
+          const cokePct = Math.round((lastDamageArc[3] ?? 0) * 100);
+          const weldUnm = lastDamageArc[13] ?? 0;
+          setText(dmgCrackWarp, `${crackPct}% · ${warpPct}%`);
+          setText(dmgCokeWeld, `${cokePct}% · ${weldUnm.toFixed(2)} µN·m`);
+        }
+      }
     }
 
     if (panelVisible("movement")) {
@@ -1704,7 +2069,7 @@ async function boot(): Promise<void> {
       const drained = ext.timegrapher_drain!();
       if (drained.length >= 3) timegrapher.ingestImpacts(drained);
     }
-    const snap = decodeWatchSnapshot(sim.snapshot());
+    const snap = readWatchSnapshot();
     if (!hasDrain) timegrapher.ingestBalance(snap.labTimeS, snap.balanceAngleRad, snap.balanceOmegaRadS);
     if (hasEscState) {
       lastEsc = ext.escapement_state!();
@@ -1720,6 +2085,9 @@ async function boot(): Promise<void> {
       lastHeavyMs = nowMs;
       heavyPollNow = false;
     }
+    if (ext.damage_and_arc_state) {
+      lastDamageArc = ext.damage_and_arc_state();
+    }
     stepInsets(dtReal);
     scene.renderFrame(snap, {
       torchPower,
@@ -1732,13 +2100,17 @@ async function boot(): Promise<void> {
       magnetPosMm,
       airPower,
       airPosMm,
+      hvArcKv,
+      hvArcPosMm,
       ambientPressureAtm,
       gravityGVec,
       micPosMm,
       micVisible: activeToolMode === "mic" || micAudio.isRunning() || panelVisible("metrology"),
-      caseShellData: heavy ? sim.case_shell_snapshot() : undefined,
-      spatialGridData: heavy ? sim.spatial_grid_snapshot() : undefined,
-      mainspringCoilsMm: heavy ? sim.mainspring_coils_mm() : undefined,
+      caseShellData: heavy && legacySim ? legacySim.case_shell_snapshot() : undefined,
+      spatialGridData: heavy && legacySim ? legacySim.spatial_grid_snapshot() : undefined,
+      spatialEffectsData: heavy ? ext.spatial_grid_effects_snapshot?.() : undefined,
+      damageArcState: lastDamageArc ?? undefined,
+      mainspringCoilsMm: heavy && legacySim ? legacySim.mainspring_coils_mm() : undefined,
       clickLeverAngleRad: sim.click_lever_angle_rad(),
       crownWheelAngleRad: sim.crown_wheel_angle_rad(),
     });
@@ -1766,6 +2138,10 @@ async function boot(): Promise<void> {
       window.setTimeout(() => splash.remove(), 700);
     }
   };
+
+  window.addEventListener("pagehide", () => {
+    assemblySim?.dispose();
+  });
 
   // Pause everything while the page is hidden: no GPU work, no audio, no physics catch-up burst.
   document.addEventListener("visibilitychange", () => {

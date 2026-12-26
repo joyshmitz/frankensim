@@ -434,7 +434,19 @@ fs-ivl, fs-alloc, fs-obs, fs-sparse.
   accessors prevent callers from fabricating route authority.
   Oracle reads are fallible and scoped to the exact `ConverterSpec`; one-pass
   read snapshots are identity-bound into opaque `RoutePlan`s and rechecked
-  before and after execution. `CostOracle::record_batch` is fallible:
+  before and after execution. `RoutePlan::oracle_snapshot_root()` returns
+  a typed 32-byte `OracleSnapshotIdV1`. It binds the full name-ordered
+  registry, measurement presence, observed values and effective models.
+  The former 64-bit root cannot be converted to this ID. Replan from the
+  registry and oracle. Certified edges never consult learned errors.
+  `RoutePlan::id()` and `ChainOutcome::plan_id()` identify the same decision.
+  This binds the snapshot, chart kinds, scale, budgets, policy, ordered
+  winning edges, predictions and declared certification. Each filter runs
+  once per edge in name order. Even a fallback retains the preferred mask
+  in its identity. This identifies a decision over chart kinds only. It
+  authenticates neither source geometry, runner code nor a certificate.
+  A cancellation observed after the final oracle read prevents publication.
+  `CostOracle::record_batch` is fallible:
   invalid/nonfinite/overflowing/capacity-
   exceeding evidence returns `CostOracleError`, and `execute()` propagates it
   as edge-attributed `ExecuteErrorKind::OracleRecord` instead of reporting a
@@ -1791,3 +1803,93 @@ imported geometry (`fs_io::admit_representation`, which re-exports it) and
 generated parts (`fs_mesh::solid_parts`) declare the same type. It has no
 default: every consumer takes `Option<ReferenceState>` and refuses `None`.
 `name()` is the stable receipt label. The move added no dependency edge.
+
+## Oriented-intersection and winding cross-examiner (`cross_examine` module, `frankensim-sj31i.45`)
+
+- **Purpose:** Provides algorithmically and evidentially independent topology
+  and orientation cross-examination for oriented boundary meshes
+  (`OrientedBoundaryMesh`), implicit charts (`&dyn Chart`), trimmed parametric
+  patches (`OrientedSurfacePatch`), and audited `SheafVerdict`s.
+- **Anti-laundering separation:** `validate_outside_ray_samples` and
+  `OutsideRaySampleReport` remain input/replay telemetry only and have no
+  conversion into any type, verdict, or certificate in `cross_examine`.
+- **Oracles and theorems:**
+  - `audit_mesh_topology` checks combinatorial oriented half-edge closure
+    (`∂₂M = 0`), exact non-degeneracy (`projection_axis`), and exact embeddedness
+    (`intersect_indexed`), localizing open edges, flipped-face seams, non-manifold
+    edges, coincident double sheets, and self-intersections.
+  - `cross_examine_mesh_rays` evaluates exact Shewchuk `orient3d`/`orient2d`
+    oriented ray crossings (`Entering` = `-1`, `Exiting` = `+1`), catching
+    orientation reversals, missing sheets, coincident sheets, and multi-material
+    side mismatches while classifying exact edge/vertex/coplanar/endpoint hits
+    as `CrossExaminerVerdict::Unknown`.
+  - `compute_interval_winding` and `cross_examine_mesh_winding` enclose the
+    Van Oosterom–Strackee solid angle strictly in outward-rounded `fs_ivl::Interval`
+    arithmetic via `fs_ivl::angle::atan2_upper_half_plane` (no libm `atan2` ULP
+    assumption). Any enclosure strictly between consecutive integers proves
+    `∂M ≠ 0` (`MissingSheetOrOpenBoundary`).
+  - `cross_examine_chart_rays` runs coverage-complete Lipschitz interval
+    subdivision with `Chart::trace_normal_neighborhood` monotonicity pruning
+    and multiplicity certification; charts with `TraceStepClaim::NoClaim` or
+    non-rigorous enclosures, and grazing/even-multiplicity tangencies, yield
+    `Unknown` instead of guessing zero crossings.
+  - `cross_examine_trimmed_patches` uses 2D Krawczyk interval Newton +
+    asymmetric UV subdivision on `OrientedSurfacePatch`, classifying trim-curve
+    hits, grazing rays, and singular Jacobians as `Unknown` and trim-sliver
+    leaks as `Falsified(TrimSliverOrGap)`.
+  - `cross_examine_sheaf_certificate` consumes only the audited `SheafVerdict`
+    and admitted source geometry (never `SheafComplex` samples, candidate cells,
+    or residuals) and emits an `IndependenceAuditRecord` (`reuses_sheaf_samples
+    == false`, `reuses_sheaf_candidate_cells == false`,
+    `reuses_sheaf_residuals == false`) plus `to_diagnostic_jsonl()`.
+- **No-claim boundaries:**
+  - Coordinates outside `|x| <= CROSS_EXAMINER_MAX_COORDINATE` (`1e75`) or
+    non-finite inputs refuse before exact predicates execute so Shewchuk
+    predicates never overflow or panic.
+  - Finite ray/point probes prove only `ProvedOnAdmittedProbeSetOnly`, never
+    global continuum watertightness. Only closed, embedded oriented polyhedral
+    meshes (`audit_mesh_topology` + rays/winding) claim
+    `ProvedGlobalPolyhedralBoundary`.
+  - `LocalToGlobalTheoremStatus::ConjecturalCoverBridge` explicitly sets
+    `is_default_authority = false` and never promotes probe compatibility to
+    continuum descent authority prior to `sj31i.44.2`/`44.3`.
+  - `Cx` cancellation aborts with `CrossExamineError::Cancelled` and publishes
+    no partial verdict; budget exhaustion yields `CrossExaminerVerdict::Unknown`.
+
+## Routed Chart Transport & Replay-Complete Sampled-SDF Lineage (`frankensim-epic-foundations-huq.10.1`)
+
+- **`SampledSdf` canonical bytes & content-complete lineage (`convert.rs`):**
+  - `SampledSdf::canonical_bytes` / `from_canonical_bytes` / `content_digest`
+    encode and strictly validate the complete grid (`fs-geom/sampled-sdf-artifact/v1`,
+    SI units/frame `m/world-cartesian-v1`, box endpoints, resolution, strictly
+    increasing axis nodes, all `n^3` finite signed-distance samples, error
+    bounds, authority grades, and `source_lipschitz`), refusing unknown
+    schemas, truncation, trailing bytes, or malformed payloads.
+  - `Convert<SampledSdf>::convert_with_domain` commits `Evidence.provenance`
+    under `convert/sampled-sdf/v2` to three ordered content digests: source
+    chart descriptor (`name`, `differentiability`, `trace_step_claim`, raw
+    support AABB), full conversion policy (units/frame, error budget, clip &
+    domain AABBs, resolution cap & realized resolution, Lipschitz bound, and
+    achieved authority grades), and `SampledSdf::content_digest()`. Charts
+    sharing a name with different geometry or policy never share provenance.
+- **Typed chart transport & rooted conversion-witness DAG (`router.rs`):**
+  - `ChartArtifact` bundles representation kind, schema ID, units/frame,
+    canonical bytes, `ProvenanceHash` content digest, and optional live `Arc<dyn Chart>`.
+  - `Router::execute_transport` executes an admitted `RoutePlan` across
+    `TransportEdgeRunner`s under an explicit `LineageBudget { max_lineage_nodes,
+    max_lineage_bytes }` (checked with overflow-safe arithmetic before
+    retaining every node/artifact) and returns a single `RoutedChartValue`
+    carrying `ChainOutcome`, source/intermediate/destination `ChartArtifact`s,
+    and a `ConversionWitnessDag` whose `verify_closure` checks every byte
+    digest, representation kind, cardinality, node digest, and root digest
+    before any oracle write or publication.
+  - Missing artifacts (`MissingArtifact`), tampered/wrong-kind/stale/duplicate
+    artifacts (`ArtifactMismatch`), lineage cap exhaustion
+    (`LineageBudgetExceeded`), and cancellation (`Cancelled`) fail closed with
+    zero partial oracle commits or publications.
+  - Legacy `Router::execute` remains backwards-compatible for existing
+    `fs-plan`/`fs-query` scalar runners and automatically retains and verifies
+    any `ChartArtifact` attached via `EdgeOutcome::with_artifact`.
+  - **No-claim boundary:** Hashing proves content identity and replay
+    completeness only, never geometric/topological correctness or
+    advanced-BREP/NURBS authority.

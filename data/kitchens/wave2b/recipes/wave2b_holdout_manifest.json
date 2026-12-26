@@ -1,0 +1,119 @@
+{
+  "calibration_window_end_utc_s": 1763600000,
+  "family": "wave2b-ovens-microwaves-baking-cold-chain-v2-holding-v2-porous-crust",
+  "scenarios": [
+    {
+      "dataset_sha256": "0b484a7c90478c3da3262c817a54227773be143ccb2a16c04b53018289e7cd65",
+      "id": "KX-COMBI-01-CAL-F2861-STEAM",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763100000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "0b484a7c90478c3da3262c817a54227773be143ccb2a16c04b53018289e7cd65",
+      "id": "KX-COMBI-01-HOLD-F1496-RAPIDCOOK",
+      "partition": "holdout",
+      "timestamp_utc_s": 1763700000,
+      "unseen_menu": true
+    },
+    {
+      "dataset_sha256": "a7c859c3b28357a872e0e7be88c1f33d6c3429ac0dadd321e4d6a8d0b3bdfc4f",
+      "id": "KX-MW-01-CAL-IEC60705-WATER",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763150000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "a7c859c3b28357a872e0e7be88c1f33d6c3429ac0dadd321e4d6a8d0b3bdfc4f",
+      "id": "KX-MW-01-HOLD-THAW-RUNAWAY",
+      "partition": "holdout",
+      "timestamp_utc_s": 1763740000,
+      "unseen_menu": true
+    },
+    {
+      "dataset_sha256": "92a0b9e708f2367ca6ea424b5761c0969a4034ab98c61c6e7de9a0913d03a917",
+      "id": "KX-BAKE-01-CAL-WARM-PROOF-BAKE",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763200000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "92a0b9e708f2367ca6ea424b5761c0969a4034ab98c61c6e7de9a0913d03a917",
+      "id": "KX-BAKE-01-HOLD-COLD-RETARD-STACK",
+      "partition": "holdout",
+      "timestamp_utc_s": 1763780000,
+      "unseen_menu": true
+    },
+    {
+      "dataset_sha256": "600bdaa12e9cf4712a56326106b640f7791d6ee25ad21a9341d93d46e6c80c56",
+      "id": "KX-BTUWALL-01B-CAL-PREOS-FROST",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763250000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "600bdaa12e9cf4712a56326106b640f7791d6ee25ad21a9341d93d46e6c80c56",
+      "id": "KX-BTUWALL-01B-HOLD-ICE-95F-DERATE",
+      "partition": "holdout",
+      "timestamp_utc_s": 1763820000,
+      "unseen_menu": true
+    },
+    {
+      "dataset_sha256": "933f70d681fe2632476f59dabb64badb6fb611626bd68531dcc7f311432a6100",
+      "id": "KX-HOLD-01B-CAL-SEALED-SOGOUT",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763300000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "933f70d681fe2632476f59dabb64badb6fb611626bd68531dcc7f311432a6100",
+      "id": "KX-HOLD-01B-HOLD-VENTED-TRANSIT",
+      "partition": "holdout",
+      "timestamp_utc_s": 1763860000,
+      "unseen_menu": true
+    },
+    {
+      "dataset_sha256": "4aa39485e3236e81827c6a075566f012e6960a1f39912be6d3053a7534ef3874",
+      "id": "KX-SV-01B-CAL-60C-2H-PASTEUR",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763350000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "4aa39485e3236e81827c6a075566f012e6960a1f39912be6d3053a7534ef3874",
+      "id": "KX-SV-01B-HOLD-48H-COLLAGEN",
+      "partition": "holdout",
+      "timestamp_utc_s": 1763900000,
+      "unseen_menu": true
+    },
+    {
+      "dataset_sha256": "d86c92e53adec5cde668a038abda980dc540586ebb90c72642d925b1f889185d",
+      "id": "KX-TOAST-01B-CAL-POROUS-DWELL",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763400000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "d86c92e53adec5cde668a038abda980dc540586ebb90c72642d925b1f889185d",
+      "id": "KX-TOAST-01B-CAL-CRUST-DESICC",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763450000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "f9b2b02652b0d415cc2e7ff97024279c2da26451849b6971525ee7ca8a32e75a",
+      "id": "KX-AIRFRY-01B-CAL-SINGLE-LAYER",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763500000,
+      "unseen_menu": false
+    },
+    {
+      "dataset_sha256": "f9b2b02652b0d415cc2e7ff97024279c2da26451849b6971525ee7ca8a32e75a",
+      "id": "KX-AIRFRY-01B-CAL-OVERLOAD-DRAG",
+      "partition": "calibration",
+      "timestamp_utc_s": 1763550000,
+      "unseen_menu": false
+    }
+  ],
+  "schema": "frankensim-kitchen-holdout-manifest-v1"
+}

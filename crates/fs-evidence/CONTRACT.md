@@ -1640,3 +1640,81 @@ domain-separated BLAKE3 identity.
 - An `ExecutionReceipt` binds outcome color to a proposal identity but does
   not itself verify the execution happened; execution attestation is
   ledger/checker scope.
+
+## Replay identity and checkpoint-frame freeze (bead frankensim-wf-root-guzez.1.9.4, E0.9a)
+
+`replay_identity` transcribes the frozen contract in
+`data/wright-flyer/replay-identity-schema-v1.json` into safe, zero-`unsafe`,
+deterministic Rust types backed by `fs_blake3::hash_domain`:
+
+- `HexId64`: inline 64-byte lowercase hexadecimal content digest (refuses
+  cap+1/under-cap lengths, uppercase hex, and non-hex bytes).
+- `RunIdentityBasisV1`: exact 7 closed fields in frozen order (`physical_scenario_id`,
+  `model_id`, `artifact_id`, `physical_uncertainty_realization_id`,
+  `model_uncertainty_realization_id`, `accepted_tick0_state_digest`,
+  `input_trace_schema_id`), self-framing canonical codec with BLAKE3 frame
+  integrity, `RunIntentId = H("fs-flyer/run-intent/v1", canonical(basis))`, and
+  pre-execution `RunSpecId` (excluding `accepted_tick0_state_digest`).
+- `InputTraceV1` / `ResolvedAppliedEventV1`: extent-bearing canonical applied
+  input trace (`end_tick_exclusive` inside the hash domain), strict
+  `(applied_tick, ordinal_within_tick)` ordering with dense 0-based per-tick
+  ordinals, cap enforcement (`MAX_INPUT_TRACE_EVENTS_V1`), and exact
+  byte-for-byte `InputTraceId` equivalence with `fs-mbd::state_replay::InputTrace::trace_id`.
+- `mint_run_id_v1` / `mint_run_id_v1_ids` and `RunAnchorV1`: two-input
+  `RunId = H("fs-flyer/run/v1", raw32(RunIntentId) || raw32(InputTraceId))` and
+  33-byte tagged anchors (`0x01` intent, `0x02` final; no relabeling).
+- `CheckpointStateV1`: complete 22-field frame (14 base state groups + all 8
+  Round-3 S-05 algorithmic-history items, each required and non-empty, bounded
+  by `MAX_CHECKPOINT_FIELD_BYTES_V1` and `MAX_CHECKPOINT_STATE_BYTES_V1`) plus
+  `CheckpointId = H("fs-flyer/checkpoint/v1", anchor || tick || schema_id || canonical(state))`.
+- `ArtifactClosureManifestV1` (`ArtifactId`), `RetentionClassV1` (permanent vs
+  ephemeral tagging), `ArchiveObjectHeaderV1` (host-ABI manifest digest binding
+  and safe local content-addressed relative path `objects/<hh>/<hex64>.bin`),
+  and mirror-divergence refusal pair (`verify_mirror_agreement`,
+  `verify_archive_copy_bytes`).
+
+All four serialized v1 schemas (`RUN_IDENTITY_BASIS_SCHEMA_VERSION_V1`,
+`INPUT_TRACE_SCHEMA_VERSION_V1`, `CHECKPOINT_STATE_FRAME_SCHEMA_VERSION_V1`,
+`ARTIFACT_CLOSURE_MANIFEST_SCHEMA_VERSION_V1`) are registered in
+`schema-policy.json` with `migration_obligation: "no-predecessor"`.
+
+### No-claim boundaries (replay identity freeze)
+
+- Determinism class: pure function of input bytes (cross-ISA bitwise identical).
+- Freezes wire schemas, identity formulas, and unit-level corruption/mirror-divergence
+  detectors for downstream consumers (E0.9c backward-playback/sandbox loader,
+  `fs-mbd::state_replay`, `fs-flyer::replayenv`). It does not provision cloud
+  buckets (E0.9b), execute archived wasm/native binaries in a no-network
+  sandbox (E0.9c), or authenticate publisher signatures (TUF/verifier scope).
+- The legacy unreferenced `crates/fs-flyer/src/replay_identity.rs` copy is
+  retained untouched pending explicit owner deletion approval (AGENTS.md RULE 1).
+
+## Multi-Family Discrepancy & Identifiability (`discrepancy_models`, `f85xj.7.2`)
+
+- **Claim**: `fit_and_validate_discrepancy` fits multiple auditable discrepancy
+  model families (`RegimeBinnedBand` enforcing `MIN_OBS_PER_REGIME`, and
+  `LinearPiTrend` ridge/OLS with coefficient standard errors and exact
+  linear-model predictive intervals), checks calibration-parameter vs
+  discrepancy-basis collinearity (`Identified`, `WeaklyIdentified`,
+  `Confounded`), demotes confounded fits unconditionally (`admitted = false`,
+  `authority_ceiling = None`), and evaluates the frozen model on strictly
+  disjoint `HeldOutValidation` rows (refusing calibration/held-out leakage or
+  partition violations). Deterministic canonical JSON and permutation-invariant
+  `fit_digest`.
+- **No-claim**: Even an admitted, identified discrepancy fit caps at
+  `Some(ColorRank::Estimated)` and refuses out-of-domain queries; good residual
+  fit never overrides parameter/discrepancy confounding.
+
+## Product-Level Stratified Empirical Coverage (`coverage`, `f85xj.7.4`)
+
+- **Claim**: `verify_empirical_coverage` evaluates advertised prediction
+  intervals on locked held-out populations (`Validation` / `BlindHoldout`),
+  unconditionally refusing `Calibration` leakage and duplicate observation IDs.
+  Every stratum reports `n`, `covered`, unweighted and weighted empirical rates,
+  exact finite-sample Clopper–Pearson and Wilson CIs (with optional Bonferroni
+  multiplicity adjustment across strata), and explicit `ThinMassInsufficient`
+  for thin strata (`n < min_stratum_samples`). Nominal aggregate coverage never
+  masks subgroup miscalibration (`demotion_triggered = true` whenever any
+  stratum fails). Permutation-invariant canonical JSON and `report_digest`.
+- **No-claim**: Aggregate passing coverage never validates unmeasured or thin
+  strata or authorizes retrospective interval tuning.

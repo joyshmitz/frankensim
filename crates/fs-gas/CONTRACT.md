@@ -1,3 +1,87 @@
+# fs-gas contract
+
+## Conservative 0-D gas control volumes, choked orifice events & interval p-V lane (`control_volume`)
+
+`control_volume` implements Phase E5 (`frankensim-ext-gas-control-volumes-fuet`,
+`e5.control_volume`) with `#![forbid(unsafe_code)]`, 100% `fs_math::det`
+transcendentals, and zero forbidden crate edges (wall heat enters via typed cards/ports
+without depending on `fs-thermal`, and `V(theta)` enters as geometry data without
+depending on `fs-motion`):
+
+- **Conservative state & double-count guard (`ControlVolumeState`):** tracks mass,
+  species, volume, and internal/total energy (`LumpedInternalEnergy` or
+  `TotalEnergyWithMomentum` with explicit potential datum). Enforces
+  `EnergyAccountingConvention`: `TotalChemicalEnergy` refuses nonzero explicit reaction
+  heat, and `SensiblePlusReactionSource` refuses nonzero species formation energies.
+- **Certified compressible orifice flow (`evaluate_isentropic_orifice_flow`,
+  `certify_choke_transition_event`):** bidirectional isentropic nozzle with discharge
+  coefficient `C_d` and safeguarded bisection locating `r(t) = r_crit` branch crossings.
+- **Cycle closures & First-Law ledger (`simulate_closed_cylinder_cycle`,
+  `simulate_air_standard_cycle`):** Woschni/Annand wall heat and Wiebe combustion cards
+  with explicit `ClosureAuthority` (refusing calibration-as-validation reuse), crevice,
+  blow-by, evaporation, and FMEP friction, closing the per-cycle First-Law ledger and
+  matching closed-form Otto/Diesel/Atkinson air-standard efficiencies.
+- **Interval p-V lane (`propagate_interval_pv_cycle`):** propagates parameter intervals
+  to certified pressure/work envelopes with strictly separated `numerical_enclosure_j`,
+  `parametric_uncertainty_j`, and `model_form_discrepancy_j` components; refuses
+  `IndependentRss` when `independence_evidence_ref` is empty.
+  Verified by `crates/fs-gas/tests/control_volume_e5.rs`.
+
+## Purpose and layer
+
+L3 gas evolution over thermochemical source owners, from source-backed
+parcels to discrete transport and coupled finite-volume networks.
+
+## Public types and semantics
+
+The `dynamics`, `multicomponent`, `body_force` and `equilibrium_flow`
+modules own gas states and their corresponding transport or work advances.
+The `component` feature exposes source-backed storage to the composition
+kernel.
+
+## Invariants
+
+Native updates carry the declared mass, species and energy accounts.
+Pressure work, mechanical forcing, referenced chemical energy and wall
+exchange are accounted for on their own terms.
+
+## Error model
+
+Unsupported or inconsistent source states, disallowed geometry, failed
+solves and exhausted work limits return owner-specific errors. Failed
+transactions retain the accepted fields and inventories.
+
+## Determinism class
+
+Replay takes its initial fields, source laws, boundary histories, controls
+and reduction order from the selected solver and build.
+
+## Cancellation behavior
+
+Checkpointed transport, source and coupling work polls cancellation. A
+cancelled enclosing interval discards its private candidate state.
+
+## Unsafe boundary
+
+Unsafe Rust is forbidden by the crate root.
+
+## Feature flags
+
+Defaults are empty. `experimental-euler` selects the experimental Euler
+lane, `material` enables material-backed state, and `component` adds the
+port-kernel adapter.
+
+## Conformance tests
+
+`tests/body_force.rs`, `tests/material_nonideal_flow.rs` and
+`tests/phase_equilibrium_separator.rs` exercise forcing, original gas
+properties and conservative phase separation on the relevant feature sets.
+
+## No-claim boundaries
+
+Claims attach to the stated gas and discretization domain. The
+experimental Euler lane provides bounded engineering estimates.
+
 ## Acceleration through reacting and molecular network compositions
 
 The native `ReactingNetwork1d` and `DissipatingNetwork1d` owners now
@@ -10102,6 +10186,22 @@ from the reference, cancelling formation datums before arithmetic and refusing
 a different inventory, source model or auxiliary context. Default library
 features are unchanged.
 
+Closed and insulated cavities also offer `StageResidual` with zero additional
+unknowns. The original bounded discrete-Gibbs solve eliminates the gas's local
+thermodynamic unknowns at each residual evaluation; the surrounding System
+solves the coupled port equations. Its existing analytic `PortTangent` is the
+derivative of that condensed map. This enables monolithic assembly solves and
+stationary analysis without another caloric law. It does not turn the native
+gas inversion into an uncondensed global Newton solve or remove its work cost.
+Residual, proposal and acceptance share one candidate/receipt evaluator;
+published observations retain their accepted-start meaning. Streaming cavities
+explicitly refuse this tier, as they already refuse the analytic tangent.
+Malformed extents and cancelled evaluations publish no state or outputs.
+`tests/component/stage_residual.rs` checks native conformance and exact receipt
+parity, the original variable-capacity/source behavior, a gas/solid thermal
+graph against an independent constant-Cv logarithmic-mean heat-exchange solve,
+and a variable-Cv gas/bath stationary equilibrium with checkpoint restoration.
+
 `GasCavity::publishing()` adds scalar signal outputs `pressure` [Pa],
 `temperature` [K], `mass` [kg] and `volume` [m3], after all physical ports.
 These are the original parcel's accepted values at the start of the proposed
@@ -10425,3 +10525,104 @@ state words with atomic refusal. The kernel's own
 save and resume of a piston on a cavity is fs-cli's test on
 `examples/system/n2_gas_spring.json`, through the binary; fs-gas's tests
 cannot seal a snapshot, since fs-blake3 is not among its test dependencies.
+
+## Commercial Kitchen Gas Burner (`burner`, KM4.3)
+
+`fs_gas::burner` provides source-backed commercial kitchen gas combustion
+equilibrium, emergent impinging-jet and radiative pan-vs-exhaust heat splitting,
+complete 53-species / 325-reaction GRI-Mech 3.0 `[F]` rich-CO auditing, and
+(behind `feature = "component"`) `CombustionBurnerComponent` on the shared
+`fs-ports::Component` contract.
+
+- **Source & enthalpy datum:** All `[S]`-mode flame/exhaust equilibrium solves
+  and `[F]`-mode stiff kinetics audits reuse `fs-thermochem`'s pinned Cantera
+  3.2.0 GRI-Mech 3.0 NASA-9 models (`Gri30Calorics::ContinuousAt300K`) with
+  consistent atomic weights (`C=12.011, H=1.008, N=14.007, O=15.999` g/mol).
+  Every stream port (`fuel_stream`, `air_stream`, `exhaust_stream`) declares
+  `fs_ports::component::kitchen_gas_v1()` on `"janaf-298.15K-formation"` so
+  chemical heat release appears identically in `fs-system::Ledger` without
+  phantom heat sources.
+- **Emergent pan-vs-exhaust energy split:** Net thermal efficiency is never
+  hardcoded. Pan heat (`pan_heat` port, `Heat` `EffortIn`) emerges from
+  adiabatic flame equilibrium `T_ad(phi)`, momentum-conserving flame-jet
+  velocity (`u_hot = u_cold * sqrt(rho_in / rho_flame)` plus buoyant
+  acceleration across `H_gap`), Martin (1977) Eq. (21) impinging-jet convective
+  Nusselt transfer with single-stream NTU effectiveness, and Smith-Shen-Friedman
+  (1982) 3-gray-gas WSGGM `CO2`/`H2O` gas-band radiation (plus self-consistent
+  porous ceramic-plaque radiative balance for `BurnerStyle::Infrared`). Remaining
+  enthalpy leaves on `exhaust_stream` at equilibrated `T_exhaust`.
+- **Altitude & flammability:** Fixed-orifice firing rate scales explicitly with
+  supplied ambient barometric pressure `P_atm(z)` (never hardcoded to sea
+  level). Equivalence ratios outside the fuel's Zabetakis flammability envelope
+  refuse cleanly with `BurnerError::FlameOut` (zero NaN/panic).
+- **Reactive elemental conservation & snapshots:** `CombustionBurnerComponent`
+  declares `carried_production` and `reaction_basis` (`ElementalMatrix` over
+  `[C, H, N, O]` and GRI-Mech 3.0 molar masses for the 7 reacting
+  `kitchen_gas_v1` species) audited via `audit_carried_reactions` and
+  `audit_carried_step_with_production`, and declares literal
+  `StateIdentityCharterV2` (`owner: "fs-gas::CombustionBurner"`,
+  `state_family: "combustion-burner-v1"`, `codec_version: 1`) with a 15-word
+  `encode_state`/`decode_state` codec and hardware `identity_words`.
+- **No-claim boundary (`PreOperationalDesignScreen`):** All burner outputs are
+  pre-operational engineering design screens only. This module does not certify
+  UL/ANSI Z83.11 burner CO emissions, NFPA 54 gas safety, soot/yellow-tipping
+  luminosity, flame lift/flashback stability maps, or `C4H10` wire transport
+  (which lies outside `kitchen_gas_v1`'s 9-species schema).
+
+## Process-owner Components: `ReactionVolume` and `MembraneSeparator` (`frankensim-rc-1109-root-3gc12.9.7`)
+
+Under the lightweight `process-component` feature (automatically enabled by
+`component`, with zero dependency on `fs-material` or `fs-thermal`),
+`fs_gas::process_components` provides two zero-allocation `fs_ports::Component`
+v1 elements migrated out of `fs-material`:
+
+- **`ReactionVolume`** (`ReactionVolumeState`, `ReactorSpecies`,
+  `ElementaryReaction`, `ProcessComponentError`): well-mixed multicomponent
+  reacting gas control volume (`2..=8` species, `1..=4` elementary reversible or
+  irreversible reactions) exposing `stream` (`FlowIn`, `carried = N - 1` +
+  balance species) and `heat` (`FlowIn`). Enforces exact construct-time atomic
+  element (`sum_k nu_k * atoms[k][e] == 0`) and molar-mass (`sum_k nu_k * M_k == 0`)
+  stoichiometry proofs, formation-energy exothermicity (`u_form_j_kg`), implicit
+  midpoint Newton integration (`O(dt^2)`), analytical IFT `PortTangent`
+  (`jvp`/`vjp`), literal `StateIdentityCharterV2`
+  (`owner: "fs-gas::process_components::ReactionVolume"`,
+  `state_family: "reacting-gas-volume-v1"`), and `fs_math::det` transcendentals.
+- **`MembraneSeparator`** (`MembraneSpecies`): stateless permselective
+  two-stream membrane exposing `side_a` and `side_b` (`EffortIn`,
+  `carried = N - 1`), Fick/Knudsen partial-pressure permeation
+  `J_k = P_k * (p_{a,k} - p_{b,k})`, exact mass/species/enthalpy conservation
+  (`side_b == -side_a`), non-negative isothermal permeation entropy generation,
+  exact analytical `PortTangent`, and literal `StateIdentityCharterV2`
+  (`owner: "fs-gas::process_components::MembraneSeparator"`,
+  `state_family: "membrane-separator-stateless-v1"`).
+- **Verified oracles (`crates/fs-system/tests/process_owner_migration.rs`):**
+  Both components pass `check_component`, `check_port_tangent`,
+  `check_zero_alloc_propose` (0 warm allocs), snapshot round-trips, closed-form
+  reversible isomerization `A <-> B` (`observed_order = 2.000722`), exothermic
+  `2 H2 + O2 -> 2 H2O` with exact H/O/N element balance, selective H2/N2
+  membrane enrichment (`observed_order = 1.999256`), and full 3-owner coupled
+  process-train composition with `fs_porous::adsorption_bed::AdsorptionBed`.
+
+## Phase E5 Combustion Chemistry Ladder (`frankensim-ext-gas-chemistry-ladder-paqh`, `e5.chemistry`)
+
+`fs_gas::chemistry::combustion_ladder` provides the explicit D6/D9 combustion
+fidelity ladder over `fs_gas::chemistry::IsochoricReactor` and
+`fs_gas::control_volume::WiebeCombustionCard`:
+
+- **`MechanismProvenanceReceipt`**: pins mechanism identifier, source commit,
+  blob hash, caloric convention, and uncertainty disclosure, strictly refusing
+  bare `"latest"` / mutable / unpinned tags (`UnpinnedMechanismProvenance`).
+- **`CalibrationSplit` / `validate_wiebe_calibration_split`**: mechanically
+  enforces disjoint calibration vs blind-validation cycle IDs and dataset refs
+  (`ValidationLaundering` on any overlap); promotes authority from `Estimated`
+  to `ValidatedPerDataset` only when blind validation passes within declared
+  error bounds.
+- **`LivengoodWuKnockCard` / `evaluate_livengood_wu_knock` (`[F]`)**: Douaud &
+  Eyzat (1978) / Arrhenius ignition-delay autoignition integral with explicit
+  `(p, T, ON)` validity domain refusal (`ValidityDomainBreach`, zero silent
+  extrapolation) and exact piecewise-linear knock-onset interpolation.
+- **`audit_stiff_work_precision`**: compares `BackwardEuler` and `Sdirk2` on
+  `IsochoricReactor` with element, energy, and Second-Law entropy accounting.
+- **No-claim boundary**: homogeneous 0-D kinetics and fitted knock/Wiebe cards
+  never claim resolved multi-D flame propagation, spray breakup, or emissions
+  certification.

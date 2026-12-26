@@ -155,13 +155,44 @@ pub fn absorb_pressure_history_with_model(
 pub enum OmissionBound {
     /// Standard air's worst ISO 9613-1 absorption at the band top, times the
     /// range [dB]: the convention of the orchestrator ruling of 2026-10-23 on
-    /// pexfp.18, for a gas whose relaxation rates are unsourced. It is not a
+    /// pexfp.18, for a gas whose relaxation rates are unsourced and whose
+    /// species composition or vibrational modes are not all known. It is not a
     /// bound for a gas that relaxes more strongly than air, such as a CO2-rich
-    /// mixture.
+    /// mixture or SF6.
     StandardAirConvention {
         /// The figure [dB].
         db: f64,
     },
+    /// Rate-free upper bound on omitted absorption at the band top, times the
+    /// range [dB], computed from the gas record's explicit composition and
+    /// known vibrational mode data alone without relaxation rates (pexfp.371).
+    ///
+    /// Includes Stokes-Kirchhoff classical viscothermal absorption plus the
+    /// exact multi-reservoir complex-`c_v` relaxation peak bound (valid for
+    /// every set of positive relaxation times `τ_1, …, τ_M > 0`).
+    RateFree {
+        /// The upper bound [dB].
+        db: f64,
+    },
+}
+
+impl OmissionBound {
+    /// The omitted attenuation figure [dB], regardless of bound kind.
+    #[must_use]
+    pub const fn db(self) -> f64 {
+        match self {
+            Self::StandardAirConvention { db } | Self::RateFree { db } => db,
+        }
+    }
+
+    /// Stable machine-readable label naming which bound kind applies.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StandardAirConvention { .. } => "standard-air-convention",
+            Self::RateFree { .. } => "rate-free",
+        }
+    }
 }
 
 /// Molecular relaxation that an observer path did not apply, with a labelled
@@ -223,6 +254,72 @@ pub fn relaxation_omission(range_m: f64, band_hz: f64) -> Result<RelaxationOmiss
         return Err(invalid("relaxation omission figure is unrepresentable"));
     }
     Ok(RelaxationOmission { range_m, band_hz, bound: OmissionBound::StandardAirConvention { db } })
+}
+
+/// Omitted-relaxation figure for an explicit [`fs_material::relaxation::RelaxingMedium`]:
+/// returns [`OmissionBound::RateFree`] when every present species has known
+/// vibrational mode data in [`fs_material::relaxation::known_species_vibrational_modes`],
+/// and falls back to [`OmissionBound::StandardAirConvention`] otherwise (pexfp.371).
+///
+/// The rate-free figure includes Stokes-Kirchhoff classical loss plus the exact
+/// multi-reservoir complex-`c_v` relaxation envelope at `band_hz`, times
+/// `range_m`, in dB — matching `StandardAirConvention`'s scope so it covers both
+/// `StokesKirchhoff` and `Lossless` observation receipts.
+///
+/// # Errors
+/// Invalid range or band, an incoherent gas state, or relaxing heat capacity
+/// exceeding the gas state's internal heat capacity above translation.
+pub fn relaxation_omission_for_medium(
+    medium: &fs_material::relaxation::RelaxingMedium,
+    range_m: f64,
+    band_hz: f64,
+) -> Result<RelaxationOmission, AcousticRealizeError> {
+    if !(range_m.is_finite() && range_m >= 0.0 && band_hz.is_finite() && band_hz > 0.0) {
+        return Err(invalid("relaxation omission needs a finite nonnegative range and positive band"));
+    }
+    let Some(bound) = fs_material::relaxation::rate_free_vibrational_bound(medium)
+        .map_err(|error| AcousticRealizeError::Ambient(error.to_string()))?
+    else {
+        return relaxation_omission(range_m, band_hz);
+    };
+    let omega = core::f64::consts::TAU * band_hz;
+    let alpha_np_m = bound
+        .max_total_absorption_np_per_m(medium.state(), omega)
+        .map_err(|error| AcousticRealizeError::Ambient(error.to_string()))?;
+    let db = alpha_np_m * range_m * NEPER_TO_DB;
+    if !(db.is_finite() && db >= 0.0) {
+        return Err(invalid("rate-free relaxation omission figure is unrepresentable"));
+    }
+    Ok(RelaxationOmission { range_m, band_hz, bound: OmissionBound::RateFree { db } })
+}
+
+/// Omitted-relaxation figure for a [`fs_material::gas_species::input::GasRecord`]:
+/// uses [`OmissionBound::RateFree`] when the record carries explicit species
+/// composition (`Mixture` or `Thermochemical`) and every present species has
+/// known vibrational modes, and [`OmissionBound::StandardAirConvention`] for
+/// `Legacy` records or compositions with unlisted species (pexfp.371).
+///
+/// # Errors
+/// Invalid range or band, or an incoherent gas record/state.
+pub fn relaxation_omission_for_record(
+    record: &fs_material::gas_species::input::GasRecord,
+    range_m: f64,
+    band_hz: f64,
+) -> Result<RelaxationOmission, AcousticRealizeError> {
+    if !(range_m.is_finite() && range_m >= 0.0 && band_hz.is_finite() && band_hz > 0.0) {
+        return Err(invalid("relaxation omission needs a finite nonnegative range and positive band"));
+    }
+    match record {
+        fs_material::gas_species::input::GasRecord::Legacy(_) => {
+            relaxation_omission(range_m, band_hz)
+        }
+        fs_material::gas_species::input::GasRecord::Mixture(..)
+        | fs_material::gas_species::input::GasRecord::Thermochemical(_) => {
+            let medium = fs_material::relaxation::input::medium_from_record(record)
+                .map_err(|error| AcousticRealizeError::Ambient(error.to_string()))?;
+            relaxation_omission_for_medium(&medium, range_m, band_hz)
+        }
+    }
 }
 
 /// The absorption a render may leave unapplied at the top of its band [dB]:
@@ -714,7 +811,20 @@ pub const OBSERVER_UNCERTAINTY_MARGIN: f64 = 1e-3;
 /// `omega tau_v` at and above which the classical viscothermal law
 /// (`alpha ~ omega^2`) is used outside its assumption `omega tau_v << 1`.
 pub const CLASSICAL_VALIDITY_OMEGA_TAU: f64 = 0.01;
+const INITIAL_OBSERVER_DESIGN_LEN: usize = 1 << 14;
 const MAX_OBSERVER_DESIGN_LEN: usize = 1 << 20;
+
+// A surface receiver designs a filter per distinct distance. Only the
+// immutable twiddles depend solely on the grid. Keep the common plan
+// (128 KiB of twiddles) and release any larger refinement after use.
+fn observer_fft(n: usize) -> std::borrow::Cow<'static, Fft> {
+    static INITIAL: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
+    if n == INITIAL_OBSERVER_DESIGN_LEN {
+        std::borrow::Cow::Borrowed(INITIAL.get_or_init(|| Fft::new(INITIAL_OBSERVER_DESIGN_LEN)))
+    } else {
+        std::borrow::Cow::Owned(Fft::new(n))
+    }
+}
 
 /// What a streaming observer filter realizes, with its certificates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -826,7 +936,7 @@ fn molecular_response(
     rate: f64,
 ) -> Result<ObserverResponse, AcousticRealizeError> {
     let c_inf = relaxation.frozen_sound_speed_m_s();
-    design_observer_response(range_m, rate, |n| {
+    design_observer_response_bounded(range_m, rate, None, Some(1e-4), |n| {
         let mut bins = vec![FftC64::new(1.0, 0.0); n / 2 + 1];
         for (k, bin) in bins.iter_mut().enumerate().skip(1) {
             let omega = core::f64::consts::TAU * k as f64 * rate / n as f64;
@@ -899,6 +1009,20 @@ fn design_observer_response_with_budget(
     range_m: f64,
     rate: f64,
     relative_energy: Option<f64>,
+    spectrum: impl FnMut(usize) -> Result<Vec<FftC64>, AcousticRealizeError>,
+) -> Result<ObserverResponse, AcousticRealizeError> {
+    design_observer_response_bounded(range_m, rate, relative_energy, None, spectrum)
+}
+
+// When `max_moment_shift_samples` is supplied (molecular relaxation, whose
+// Debye tail's L1 first moment decays much more slowly than its L2 energy),
+// tail truncation also stops before shifting the realized DC group delay
+// relative to the untruncated causal response by more than that sample budget.
+fn design_observer_response_bounded(
+    range_m: f64,
+    rate: f64,
+    relative_energy: Option<f64>,
+    max_moment_shift_samples: Option<f64>,
     mut spectrum: impl FnMut(usize) -> Result<Vec<FftC64>, AcousticRealizeError>,
 ) -> Result<ObserverResponse, AcousticRealizeError> {
     if !(range_m.is_finite() && range_m >= 0.0 && rate.is_finite() && rate > 0.0) {
@@ -919,7 +1043,7 @@ fn design_observer_response_with_budget(
             latency_s: 0.0,
         });
     }
-    let mut n = 1usize << 14;
+    let mut n = INITIAL_OBSERVER_DESIGN_LEN;
     loop {
         let half = spectrum(n)?;
         let (mut magnitude_energy, mut uncertainty) = (0.0, 0.0);
@@ -946,8 +1070,13 @@ fn design_observer_response_with_budget(
         };
         let mut buf = vec![FftC64::new(0.0, 0.0); n];
         buf[0] = FftC64::new(1.0, 0.0);
+        // With real Nyquist the phase is the same signed zero in every bin.
+        // Preserve the original complex arithmetic, including zero signs.
+        let fixed_phase = (align == 0.0).then(|| det::sin_cos(-align));
         for k in 1..=n / 2 {
-            let (sin, cos) = det::sin_cos(-core::f64::consts::TAU * k as f64 * align / n as f64);
+            let (sin, cos) = fixed_phase.unwrap_or_else(|| {
+                det::sin_cos(-core::f64::consts::TAU * k as f64 * align / n as f64)
+            });
             let h = half[k];
             let im = if k == n / 2 { 0.0 } else { h.re * sin + h.im * cos };
             buf[k] = FftC64::new(h.re * cos - h.im * sin, im);
@@ -957,7 +1086,7 @@ fn design_observer_response_with_budget(
             buf[n - k] = FftC64::new(c.re, -c.im);
         }
         let mut scratch = vec![FftC64::new(0.0, 0.0); n];
-        Fft::new(n).inverse(&mut buf, &mut scratch);
+        observer_fft(n).inverse(&mut buf, &mut scratch);
         let response: Vec<f64> = buf.iter().map(|value| value.re).collect();
         if response.iter().any(|value| !value.is_finite()) {
             return Err(invalid("observer impulse response is unrepresentable"));
@@ -995,13 +1124,41 @@ fn design_observer_response_with_budget(
         }
         let mut tail = 0.0;
         let mut causal = n / 2;
-        while causal > 1 {
-            let next = tail + response[causal - 1] * response[causal - 1];
-            if precursor + next > budget * total {
-                break;
+        if let Some(moment_limit) = max_moment_shift_samples {
+            let (mut full_moment, mut full_gain) = (0.0, 0.0);
+            for (j, &tap) in response[n - padding..].iter().chain(&response[..n / 2]).enumerate() {
+                full_moment += j as f64 * tap;
+                full_gain += tap;
             }
-            tail = next;
-            causal -= 1;
+            let full_delay = full_moment / full_gain;
+            while causal > 1 {
+                let tap = response[causal - 1];
+                let next_tail = tail + tap * tap;
+                if precursor + next_tail > budget * total {
+                    break;
+                }
+                let next_gain = full_gain - tap;
+                let next_moment = full_moment - (padding + causal - 1) as f64 * tap;
+                if !full_delay.is_finite()
+                    || !(next_gain > 0.0)
+                    || (next_moment / next_gain - full_delay).abs() > moment_limit
+                {
+                    break;
+                }
+                tail = next_tail;
+                full_gain = next_gain;
+                full_moment = next_moment;
+                causal -= 1;
+            }
+        } else {
+            while causal > 1 {
+                let next = tail + response[causal - 1] * response[causal - 1];
+                if precursor + next > budget * total {
+                    break;
+                }
+                tail = next;
+                causal -= 1;
+            }
         }
         let taps = padding + causal;
         if taps > MAX_OBSERVER_TAPS {
@@ -1049,7 +1206,7 @@ fn debye_transfer(strength: f64, fr_hz: f64, f_hz: f64, range_m: f64) -> (f64, f
 /// synthesis, of a real even log-magnitude given on those bins, by the real
 /// cepstrum folded onto positive quefrency.
 fn minimum_phase(log_magnitude: &[f64], n: usize) -> Vec<FftC64> {
-    let fft = Fft::new(n);
+    let fft = observer_fft(n);
     let mut buf: Vec<FftC64> = (0..n)
         .map(|k| FftC64::new(log_magnitude[if k <= n / 2 { k } else { n - k }], 0.0))
         .collect();
@@ -1263,6 +1420,10 @@ impl ObserverFilter {
         &self.receipt
     }
 
+    pub(crate) fn set_relaxation_omission(&mut self, omission: RelaxationOmission) {
+        self.receipt.absorption.relaxation_omitted = Some(omission);
+    }
+
     /// The FIR, earliest tap first.
     #[must_use]
     pub fn taps(&self) -> &[f64] {
@@ -1376,6 +1537,27 @@ mod tests {
     fn iso_air(t: f64) -> (GasState, GasAbsorptionModel) {
         let (gas, air) = TerrestrialAir::moist_air(t, 101_325.0, 0.0).expect("air");
         (gas, GasAbsorptionModel::Iso9613Air { relative_humidity: 0.50, air })
+    }
+
+    #[test]
+    fn observer_plan_reuses_only_the_initial_grid_and_preserves_transform_bits() {
+        let n = INITIAL_OBSERVER_DESIGN_LEN;
+        let first = observer_fft(n);
+        assert!(std::ptr::eq(first.as_ref(), observer_fft(n).as_ref()));
+        assert!(matches!(observer_fft(n * 2), std::borrow::Cow::Owned(_)));
+        for size in [n, n * 2] {
+            let mut data: Vec<_> = (0..size)
+                .map(|i| FftC64::new((i % 23) as f64, -((i % 17) as f64)))
+                .collect();
+            let mut reference = data.clone();
+            let mut scratch = vec![FftC64::new(0.0, 0.0); size];
+            Fft::new(size).inverse(&mut reference, &mut scratch);
+            observer_fft(size).inverse(&mut data, &mut scratch);
+            for (actual, expected) in data.iter().zip(&reference) {
+                assert_eq!(actual.re.to_bits(), expected.re.to_bits());
+                assert_eq!(actual.im.to_bits(), expected.im.to_bits());
+            }
+        }
     }
 
     #[test]
@@ -1673,8 +1855,70 @@ mod tests {
     }
 
     fn convention_db(omission: RelaxationOmission) -> f64 {
-        let OmissionBound::StandardAirConvention { db } = omission.bound;
+        let OmissionBound::StandardAirConvention { db } = omission.bound else {
+            panic!("expected StandardAirConvention, got {:?}", omission.bound);
+        };
         db
+    }
+
+    /// IRP pexfp.371: `relaxation_omission_for_record` and
+    /// `relaxation_omission_for_medium` emit `OmissionBound::RateFree` when
+    /// composition and all present species' modes are known (CO2-rich breath,
+    /// SF6, terrestrial air, helium) and keep `StandardAirConvention` for
+    /// legacy records or species with unknown modes.
+    #[test]
+    fn rate_free_omission_bound_labels_known_mixtures_and_falls_back_for_unknown() {
+        use fs_material::gas_species::input::{GasRecord, read_gas_record};
+        use fs_material::relaxation::RelaxingMedium;
+        use fs_thermochem::SpeciesId;
+
+        let parse_record = |text: &str| {
+            read_gas_record(&mut text.split_ascii_whitespace(), None, None).unwrap()
+        };
+
+        // Legacy (T, p, RH) record carries no species list -> StandardAirConvention.
+        let legacy = parse_record("293.15 101325 0.5");
+        assert!(matches!(legacy, GasRecord::Legacy(_)));
+        let legacy_omission = relaxation_omission_for_record(&legacy, 1.0, 8_000.0).unwrap();
+        assert_eq!(legacy_omission.bound.label(), "standard-air-convention");
+        assert!(matches!(legacy_omission.bound, OmissionBound::StandardAirConvention { .. }));
+
+        // 4% CO2 exhaled breath mixture -> RateFree bound strictly above standard air.
+        let breath = parse_record("mixture 293.15 101325 mole 4 N2 0.78 O2 0.16 CO2 0.04 H2O 0.02");
+        let breath_omission = relaxation_omission_for_record(&breath, 1.0, 8_000.0).unwrap();
+        assert_eq!(breath_omission.bound.label(), "rate-free");
+        let OmissionBound::RateFree { db: breath_db } = breath_omission.bound else {
+            panic!("4% CO2 breath must produce OmissionBound::RateFree");
+        };
+        assert!(
+            breath_db > legacy_omission.bound.db(),
+            "4% CO2 rate-free bound ({breath_db} dB) must exceed standard-air convention ({} dB)",
+            legacy_omission.bound.db()
+        );
+
+        // Unknown species (CH4) -> falls back to StandardAirConvention honestly.
+        let unknown = RelaxingMedium::new(
+            *breath.state(),
+            vec![
+                (SpeciesId::new("N2").unwrap(), 0.9),
+                (SpeciesId::new("CH4").unwrap(), 0.1),
+            ],
+        )
+        .unwrap();
+        let fallback = relaxation_omission_for_medium(&unknown, 1.0, 8_000.0).unwrap();
+        assert_eq!(fallback, legacy_omission);
+        assert_eq!(fallback.bound.label(), "standard-air-convention");
+
+        // Monatomic helium -> RateFree equals Stokes-Kirchhoff classical floor.
+        let helium = parse_record("mixture 293.15 101325 mole 1 He 1");
+        let he_omission = relaxation_omission_for_record(&helium, 2.0, 8_000.0).unwrap();
+        let OmissionBound::RateFree { db: he_db } = he_omission.bound else {
+            panic!("helium must produce RateFree");
+        };
+        let expected_he = helium.state().stokes_kirchhoff_absorption(core::f64::consts::TAU * 8_000.0)
+            * 2.0
+            * NEPER_TO_DB;
+        assert_eq!(he_db.to_bits(), expected_he.to_bits());
     }
 
     /// The omission figure is labelled the standard-air convention: the worst

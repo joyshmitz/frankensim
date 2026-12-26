@@ -7,7 +7,8 @@
 //! `a` per unit generalized velocity of aperture `b` [N s/m]. The body force is
 //! `-Z v`, and a mass load has a negative imaginary part. Every row is
 //! projected from the same surface-pressure owners as single radiation solves.
-//! Nothing is symmetrized, clipped or diagonally loaded. Each frequency row
+//! Neither surface-pressure owner symmetrizes, clips or diagonally loads its
+//! output. Each frequency row
 //! reports its reciprocity defect and the smallest eigenvalue of its Hermitian
 //! part, so a consumer sees how far the discretization is from the exact
 //! reciprocal, passive operator.
@@ -24,6 +25,8 @@
 //!   infinite rigid baffle. Self terms come from the closed-form owner; mutual
 //!   terms are the Rayleigh double integral on a spectral disc-quadrature
 //!   ladder.
+//! - [`multipole`]: a separate, opt-in compact model checked against matching
+//!   Galerkin rows at each frequency it may supply.
 use super::iterative::{IterativeError, IterativeOptions, IterativeRadiation};
 use super::{
     Formulation, HelmholtzError, MAX_DENSE_PANELS, MAX_RADIATION_FIELDS_PER_BATCH, Medium,
@@ -31,9 +34,16 @@ use super::{
     surface_fingerprint,
 };
 use crate::panel3d::SpherePanels;
-use crate::reciprocal_radiation::{Budget, Prepared};
+use crate::reciprocal_radiation::{Budget, Prepared, on_frequency_workers, reciprocal_frequency_workers};
 use fs_exec::CancelGate;
 use fs_math::{c64::C64, det};
+
+#[path = "aperture_refinement.rs"]
+mod refinement;
+#[path = "aperture_multipole.rs"]
+pub mod multipole;
+pub(crate) use refinement::refine_aperture_faces;
+pub use refinement::{ApertureRefinement, refine_aperture_supports};
 
 /// One declared aperture on a closed radiating body.
 #[derive(Clone, Debug)]
@@ -65,7 +75,7 @@ pub struct ApertureRow {
     pub omega: f64,
     /// Row-major `apertures x apertures` impedance [N s/m].
     pub impedance: Vec<C64>,
-    /// `"dense"`, `"iterative"`, `"galerkin"` or `"molecular-dense"`.
+    /// The owner that produced the row, such as `"galerkin"` or `"compact-L3"`.
     pub route: &'static str,
     /// `||Z - Z^T||_F / ||Z||_F`, measured and never repaired.
     pub reciprocity_defect: f64,
@@ -164,6 +174,11 @@ pub(super) fn mix(hash: u64, word: u64) -> u64 {
 
 /// Build the aperture matrix of `surface` at every `omegas` entry.
 ///
+/// The reciprocal route shares one prepared geometry. Within
+/// [`super::with_dense_workers`] it can solve several frequencies concurrently,
+/// each with its own dense matrix, factor and angular basis. Rows and refusals
+/// are returned in frequency order for every worker count.
+///
 /// # Errors
 /// Invalid apertures (wrong length, nonfinite or all-zero shapes, non-unit
 /// reference normals), an empty or non-increasing band, any refusal of the
@@ -192,17 +207,15 @@ pub fn aperture_impedance(
     {
         return Err(bad("medium density and sound speed must be positive and finite").into());
     }
-    let mut declaration = aperture_declaration(surface, apertures);
-    for &v in omegas.iter().chain([&medium.density, &medium.sound_speed]) {
-        declaration = mix(declaration, v.to_bits());
-    }
-    let fields: Vec<Vec<C64>> = apertures
-        .iter()
-        .map(|a| a.shape.iter().map(|&v| C64::from_re(v)).collect())
-        .collect();
+    let mut declaration =
+        band_declaration(aperture_declaration(surface, apertures), omegas.iter().copied(), medium);
     let mut rows = Vec::with_capacity(omegas.len());
     match route {
         ApertureRoute::Collocation { iterative } => {
+            let fields: Vec<Vec<C64>> = apertures
+                .iter()
+                .map(|a| a.shape.iter().map(|&v| C64::from_re(v)).collect())
+                .collect();
             declaration = mix(declaration, 1);
             if let Some(o) = iterative.as_ref().filter(|_| panels > MAX_DENSE_PANELS) {
                 for word in [
@@ -258,19 +271,33 @@ pub fn aperture_impedance(
             }
         }
         ApertureRoute::Galerkin { budget } => {
-            declaration = mix(declaration, 2);
-            declaration = mix(declaration, u64::from(budget.angular_refinement));
+            declaration = galerkin_declaration(declaration, budget.angular_refinement);
             let highest_k = omegas[omegas.len() - 1] / medium.sound_speed;
-            let prepared = Prepared::new(surface, highest_k, *budget, || gate.is_requested())?;
+            let prepared =
+                Prepared::new_for_velocity_ports(surface, highest_k, *budget, n, || {
+                    gate.is_requested()
+                })?;
             let shapes: Vec<&[f64]> = apertures.iter().map(|a| a.shape.as_slice()).collect();
-            for &omega in omegas {
+            let solve = |_, omega, cancelled: &mut dyn FnMut() -> bool| {
                 let ports = prepared.solve_velocity_ports(
                     omega / medium.sound_speed,
                     medium,
                     &shapes,
-                    || gate.is_requested(),
+                    cancelled,
                 )?;
-                rows.push(row(omega, ports.impedance().to_vec(), n, "galerkin"));
+                Ok::<_, HelmholtzError>(row(omega, ports.impedance().to_vec(), n, "galerkin"))
+            };
+            let workers = reciprocal_frequency_workers(prepared.unknowns(), omegas.len());
+            if workers > 1 {
+                for outcome in
+                    on_frequency_workers(omegas, workers, &mut || gate.is_requested(), &solve)?
+                {
+                    rows.push(outcome?);
+                }
+            } else {
+                for (index, &omega) in omegas.iter().enumerate() {
+                    rows.push(solve(index, omega, &mut || gate.is_requested())?);
+                }
             }
         }
     }
@@ -343,6 +370,21 @@ pub(super) fn aperture_declaration(surface: &SpherePanels, apertures: &[Aperture
     declaration
 }
 
+fn band_declaration(
+    mut declaration: u64,
+    omegas: impl IntoIterator<Item = f64>,
+    medium: Medium,
+) -> u64 {
+    for value in omegas.into_iter().chain([medium.density, medium.sound_speed]) {
+        declaration = mix(declaration, value.to_bits());
+    }
+    declaration
+}
+
+fn galerkin_declaration(declaration: u64, angular_refinement: u32) -> u64 {
+    mix(mix(declaration, 2), u64::from(angular_refinement))
+}
+
 pub(super) fn project_pressures(
     surface: &SpherePanels,
     apertures: &[Aperture],
@@ -374,17 +416,16 @@ pub(crate) fn project_real_velocity_rows(
     let mut impedance = vec![C64::ZERO; n * n];
     for (b, pressure) in pressures.iter().enumerate() {
         for a in 0..n {
-            let mut force = C64::ZERO;
-            for (panel, (&p, &area)) in pressure.iter().zip(surface.areas()).enumerate() {
-                if panel % 256 == 0 && gate.is_some_and(CancelGate::is_requested) {
-                    return Err(HelmholtzError::Cancelled);
-                }
-                force = force + p.scale(area * shape(a, panel));
-            }
-            if !finite(force) {
-                return Err(bad("nonfinite aperture force projection"));
-            }
-            impedance[a * n + b] = force;
+            impedance[a * n + b] = fs_phs::harmonic::impedance::surface_effort(
+                pressure,
+                surface.areas(),
+                (0..pressure.len()).map(|panel| shape(a, panel)),
+                || gate.is_some_and(CancelGate::is_requested),
+            )
+            .map_err(|err| match err {
+                fs_phs::harmonic::HarmonicError::Cancelled => HelmholtzError::Cancelled,
+                _ => bad("nonfinite aperture force projection"),
+            })?;
         }
     }
     Ok(impedance)
@@ -404,20 +445,13 @@ pub(super) fn row(omega: f64, impedance: Vec<C64>, n: usize, route: &'static str
 /// Measured reciprocity defect and normalized smallest Hermitian-part
 /// eigenvalue. The Hermitian part is diagonalized through its real symmetric
 /// embedding `[[Re H, -Im H], [Im H, Re H]]`, whose spectrum is that of `H`
-/// with every eigenvalue doubled.
+/// with each eigenvalue appearing twice. Undefined diagnostics are NaN.
 #[must_use]
 pub fn reciprocity_and_passivity(impedance: &[C64], n: usize) -> (f64, f64) {
     let norm = det::sqrt(impedance.iter().map(|z| z.norm_sq()).sum::<f64>());
-    let mut embedding = vec![0.0; 4 * n * n];
-    for a in 0..n {
-        for b in 0..n {
-            let h = (impedance[a * n + b] + impedance[b * n + a].conj()).scale(0.5);
-            embedding[a * 2 * n + b] = h.re;
-            embedding[(a + n) * 2 * n + b + n] = h.re;
-            embedding[a * 2 * n + b + n] = -h.im;
-            embedding[(a + n) * 2 * n + b] = h.im;
-        }
-    }
+    let Ok(embedding) = fs_phs::harmonic::impedance::power_form(impedance, n) else {
+        return (f64::NAN, f64::NAN);
+    };
     let (values, _) = fs_la::eigen::jacobi_eigh(&embedding, 2 * n);
     (reciprocity_defect(impedance, n), values[0] / norm)
 }

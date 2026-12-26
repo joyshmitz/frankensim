@@ -466,6 +466,14 @@ not imply measured flute accuracy or complete delayed-radiation qualification.
 
 ## Pressure and jet direction in one performance
 
+For matched pressure gestures on the network, append `sample-clock` to
+the `jet` row, for example `jet 90 1e-6 3 0 sample-clock`. This consumes one
+onset draw per mechanical sample. During a rest the draw has no effect
+on the jet. With the same clock, seed and voice index, two gestures can
+then share the draws at a common attack even if only one played earlier.
+Without this suffix the stream advances only while the disturbance is
+active. The separate `jet_noise` stream already follows mechanical time.
+
 `flue-embouchure.performance` adds a prescribed jet-angle phrase, the
 existing separated-flow mouth loss, and physical mouth pressure to the
 branched, regional-gas example:
@@ -479,17 +487,17 @@ The source is a manufactured fixed-window demonstration. Its geometry, player
 controls and loss coefficient are authored inputs; none was inferred by
 matching an instrument recording.
 
-The canonical gesture suffix requires one `blowing-pressure` track and accepts
-one additional `jet-angle` track, whose values are `angle-rad`. Track IDs are
-arbitrary and distinct. Both tracks use the original gesture sampler, including
+This example combines the required `blowing-pressure` track with a `jet-angle`
+track, whose values are `angle-rad`. Track IDs are arbitrary and distinct.
+Both tracks use the original gesture sampler, including
 interrupted ramps. A tick applies at
 `ceil(tick * mechanics_rate / control_rate)`, before that mechanical sample.
 Changing callback size does not alter the physical control clock or discard
 partial microphone frames. The `controls` limit bounds the number of tracks
 times control ticks before held-value coalescing.
 
-The direction enters the existing geometric cut,
-`labium_offset + cut_up * tan(jet_angle)`. It changes the jet volume entering
+Positive angle turns the jet toward the pipe. The effective labium offset is
+`labium_offset - cut_up * tan(jet_angle)`. It changes the jet volume entering
 the mouth, and the same source-pressure derivative and implicit mouth solve
 propagate that change through every duct and selected outlet. Angles must be
 finite and strictly inside `(-pi/2, pi/2)`, with a representable transverse
@@ -500,8 +508,9 @@ area, cut-up, exit width and exit height. It does not resolve transient jet
 turning or lip movement, change lip coverage or remesh convection. The
 windway velocity field, jet feedback history, wave propagation, material-wall
 memory and radiation history persist. A pressure release still leaves stored
-fluid and acoustic motion intact. Dynamic cut-up or mouth-area changes need a
-moving-domain and boundary-work model and are not exposed as simple controls.
+fluid and acoustic motion intact. A forced jet with a `window embouchure`
+can also take a `jet-length` track. That moves the observation station on the
+jet while retaining the mouth area. See `FlueVoice::admit_jet_length`.
 
 ## Mouth and outlet sound in the same exterior
 
@@ -641,7 +650,7 @@ optional `mouth_loss none|contraction AREA_RATIO MAXIMUM_MACH SOURCE_TOKEN`,
 `jet_card tonal-interim|json CANONICAL_CARD`,
 `jet DISPLACEMENT_GAIN SEED_AMPLITUDE VOICE_SEED VOICE_INDEX`, optional
 `jet_speed card-centreline`, `jet_transfer nolle-price-2015 CHANNEL CHAMFER_DEPTH_M`
-or `jet_response forced-bickley SPACING WINDOW`,
+or `jet_response forced-bickley SPACING WINDOW [exit kutta|measured] [reference-pa P]`,
 `jet_limits MIN_SPEED MAX_MACH MAX_HISTORY`, `controls MAX_CONTROLS MAX_WORK`,
 and `observation inlet-pressure` or `observation baffled X Y Z RINGS ANGLES FMAX_HZ`,
 followed by the existing canonical `gesture` suffix. Pressure and optional jet-angle tracks retain their existing
@@ -708,11 +717,16 @@ keeps its terrestrial-air composition domain.
 about 7-18x the forced jet's response at each note's speaking mode (mail 7491).
 It stands until the forced jet passes fg_003, fg_004, fj_001 and gas_direction_amount
 (ruling 7518, mail 7859, bead pexfp.135.1). The optional `jet_response forced-bickley SPACING
-WINDOW` row, in this file and in the network files after the `jet` row, selects the
+WINDOW [exit kutta|measured] [reference-pa P]` row, in this file and in the network files after the `jet` row, selects the
 forced Bickley jet's causal response by name in place of that chain. It is
-integrated at grid SPACING [b] over WINDOW [b/U0] at the Reynolds number of the
-gesture's highest blowing pressure, and register physics is graded on 0.1 90. The
-gain is then unused. In both source formats it excludes `jet_transfer nolle-price-2015`.
+integrated at grid SPACING [b] over WINDOW [b/U0] at a fixed Reynolds number.
+For a sampled attack, set `reference-pa P` to an independently specified operating
+pressure in Pa. Otherwise the initial pressure, if positive, or the first positive
+pressure target supplies P. A later crescendo still undergoes peak validity checks
+but cannot change the earlier response. To replay a legacy multi-stage score at
+its old operating point, specify the former peak explicitly. Register physics is
+graded on 0.1 90. The gain is then unused. In both source formats the response
+excludes `jet_transfer nolle-price-2015`.
 
 The optional `momentum_drive KAPPA` row, directly after `jet_response`, adds the jet's momentum
 drive beside the volume drive (Thwaites and Fletcher 1983, Eq. (1) p. 401): a series pressure

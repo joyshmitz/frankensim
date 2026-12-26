@@ -10,15 +10,179 @@ musical-acoustics program, and any structural-dynamics caller.
 Bead frankensim-fsim-vibration-eig-jw6yq. Since IRP M1.1-W1a the crate also owns the time-domain realization of
 mass-normalized damped modes (`time`, moved from fs-couple under owner decision OD10; it needs only `std` and `fs-math`).
 
+## Streaming observation
+
+`time::decimate::Decimator` maps interleaved observations at an integer
+multiple (1–16) of the output clock to one frame of 1–128 channels.
+`new` leaves the physical units unchanged and copies directly at ratio one.
+`new_differentiating` takes the output clock in Hz and returns the time
+derivative in input units per second. Both report their filter delay in
+output frames. Propagation delay, geometry and modal forces belong to the
+caller. Neither path changes the simulated state.
+
+`preview_interval_rates` differences each channel's successive endpoints
+at the supplied input rate directly into the filter's input buffer. With
+the ordinary low pass, this observes interval averages such as current
+from charge or acceleration from velocity. Each rate is centred half an
+input interval before its endpoint, in addition to the reported filter
+delay. Keep the previous endpoint until the entire observation succeeds.
+G1/G4 compare two charge ramps to independently supplied signed currents
+at all sixteen ratios, including retries.
+
+Storage is prepared at construction. A preview replaces the candidate only.
+A rejected block (wrong length, non-finite value or unsafe magnitude)
+invalidates the candidate and leaves the committed history untouched.
+Commit each accepted block once. G0/G4 tests cover delay, channel order,
+frequency response and replay after a rejected trial.
+
+## Residual flexibility
+
+`residual_flexibility::reduce` takes the positive diagonal squared frequencies
+of a mass-normalized system and the signed projections of up to 32 loads on
+up to 1024 modes. The trial space spans the independent static deflections.
+It returns positive-frequency lossless modes whose coupling vectors both
+apply forces and read motion. The order of input rows fixes the order of
+orthogonalization. Cancellation is checked between rows of bounded work.
+
+For compliance `C = Bᵀ K⁻¹ B`, the computed static response at each entry
+must agree within `1e-10 sqrt(Cii Cjj)`. This is a numerical check in the
+units of that pair of ports. It gives no interval certificate, no bound
+on dynamic error near resonance and no model for rigid motion or loss.
+G1 compares the displacement and mass norm of three spring mounts under
+common and opposing loads. G3 covers dependent, silent and weak ports.
+
+For velocity coupling b, the reciprocal reaction of a lossless mode of
+angular frequency ω is `s bᵀb / (s² + ω²)`. `BandResolution::resolve`
+keeps the leading inertia `bᵀb / ω²` of modes it cannot resolve. It tries
+frequency groups in descending order of the trace of the next coefficient,
+breaking ties in input order. Mandatory loads always stay dynamic. Their
+damping and other state data stay with the caller. Returning a load requires
+both the phase advance and the largest absolute coupling row or column sum
+times the step to be strictly below their respective limits.
+
+Within relative squared-frequency separation 1e-8, four sweeps of pairwise
+rotations try to lower that coupling bound. The physical residual check
+still applies after rotation. Neither the greedy choice nor the clock
+screen certifies accuracy in the discarded band. G1 checks series LC
+reaction on a moving actuator at two clocks. G3 checks a two-axis frame
+whose diagonal drive pair must stay together across a basis rotation.
+
+## Inertial loads in a retained basis
+
+`added_inertia::Projection` reuses the dry stiffness and mass images for
+trials with different attachments. For mass-orthonormal columns Φ, a row
+of R maps modal velocities to a scalar whose square is twice the added
+kinetic energy in joules. The reduced mass is `I + RᵀR`. Lifting adds
+`(MΦRᵀ)(MΦRᵀ)ᵀ` to M, leaving its orthogonal complement unloaded. An
+actual point mass may also load unresolved directions. The caller owns
+that approximation and positive definiteness of the dry mass.
+
+Up to 32 rows and 32 shapes on at most 2048 physical DOFs are admitted.
+The full mass is factored only at lift. The physical modes
+and axis rows share the final normalization. The loaded mass Gram defect
+must be at most 1e-8 per entry and the physical inverse-mass residual at
+most 1e-6 times the eigenvalue. These checks do not bound truncation error.
+G1 verifies a differential flywheel's two frequencies and kinetic energy.
+G0 rejects incompatible trial axes, duplicate modes and cancellation.
+
+## Pinned beams and mobile supports
+
+`pinned_span` owns the linear Euler–Bernoulli dispersion for axial preload
+and bending rigidity. The scaled frequency functions retain the compression
+boundary and large-frequency limits used by `fs-nlmodal`. For a stable mode
+`PinnedSpan::mode` also returns mass-normalized point and strip projections,
+the two affine support lifts and the far-end reaction per unit ωq. It
+requires representable, positive modal stiffness, frequency and mass.
+Stations and the complete uniform strip must lie on the span. The model
+omits rotary inertia, shear and post-buckling response.
+
+`PinnedSpan::point_row` resolves a load station in the fixed-end basis
+and sets the projections at both supports to exactly zero.
+`time::ports::ModalPort` borrows a single signed shape on an existing
+modal state. It reads displacement and velocity and writes the complete
+transpose load without advancing time. `interleaved_displacement` applies
+the same row directly to position/momentum pairs, ignoring momentum and
+requiring exactly one pair per coefficient. Invalid dimensions and overflow
+refuse before any destination changes. G1 compares a differential actuator's
+work to its force times the change in gap across two beam stations.
+`time::ports::HeldForce` takes strictly ordered samples and forces in
+newtons. Each assignment applies on its named sample until superseded.
+The caller supplies the accepted sample number, the signed coordinate
+weight and the physical limits. G0 superposes opposed drives on a biased
+carriage, retries a sample and checks refusal without writing a bad sum.
+`time::ports::coordinate_acceleration` reads instantaneous acceleration
+under the specified force using the admitted viscous rate. At a load jump
+the caller chooses which side to observe. G1 checks both sides of release
+for a slider in a viscous guide with zero stiffness.
+`time::ports::ModalPorts` takes arbitrary displacement rows, applies their
+transpose to forces held over the sample and returns mean port accelerations.
+It copies the initial modal motion, then runs independently of the pressure
+and energy observers. The caller bounds the load and checks cancellation
+between tiles. Bad inputs or overflow leave the accepted motion intact.
+G1 checks the cross response of a supported beam. G3 checks reciprocity
+and repeated stations with forces split between transducers.
+
+`time::supported_span::SupportedSpan` keeps the two transverse components
+of a tensile cable or beam in a mass-normalized sine basis. Each support
+can move in both directions. The point-load row and both reactions include
+the affine motion left unresolved by the retained modes. G1 checks static
+force and moment balance at five load stations and the additional tension
+and energy of a straight cable with offset anchors. G3 rotates the forcing
+and anchor motion together. The time model supplies the exact damped
+transition for each fixed linear pole. Extra axial tension acts through
+a split velocity kick. The caller bounds this nonlinear step, advances
+the supports and accounts for their work. The reaction uses endpoint
+averaging. No exact discrete work balance or longitudinal-wave dynamics
+are implied.
+
+`time::linear_step::EnergyStep` advances (ωq, q̇) under a held force, using
+the same scaled series as the work integral near and beyond critical
+damping. A passive support mobility sampled at the unloaded pole gives a
+first-order frequency and decay correction via `on_support`. Its input uses
+exp(+iωt), as distinct from the pressure transfer convention of `time`.
+This diagonal approximation omits cross-mode feedback and assumes weak
+loading. G1 compares a conveyor belt to integrated contact and support
+projections, an isolator to the critical step response, and a machine mount
+to dashpot power and series-spring compliance.
+
+`time::transverse` advances pairs of independent polarizations. A common
+point projection both applies force and reads displacement. Each axis
+has its own transition and two linear readouts. Support reactions are
+reported separately. Contact can remove a specified fraction of velocity
+before the held-force step. The caller supplies the engagement and bounds
+each tile. G1 checks motion, reaction and energy of a spring mount under
+a two-axis step load. G5 compares batched free and damped motion to
+individual steps, including the order of observation sums.
+
+For a moving support, `transverse::rebase` translates the two elastic
+coordinates by the transpose of the force projection. The velocities
+remain inertial. The caller supplies the change in support position (m)
+before the held step and accounts separately for direct support terms.
+G1 checks both reactions and relative displacement against the cosine
+response of a unit mass to a step of the base.
+
 ## Public types and semantics
 - `slice_window(k, m, (low, high], opts) -> SliceReport` — the certified
   sparse front door. Certifies the exact in-window eigenvalue count as
   `neg(K − high·M) − neg(K − low·M)` via `fs_sparse::direct` Sylvester
   inertia, then harvests exactly that many eigenpairs by shift-invert
   Lanczos in the M-inner product (full reorthogonalization, deterministic
-  integer-LCG start vectors, RESTART-WITH-DEFLATION so degenerate clusters
-  are recovered), and certifies each value with the M⁻¹-norm residual
-  bound. One symbolic analysis serves every shift (union pattern).
+  integer-LCG starts and deflation), and certifies each value with the
+  M⁻¹-norm residual bound. When the step budget covers the certified count,
+  the solver first looks for M-orthogonal coordinate modes if that count
+  exceeds the available scalar starts. It also checks for these modes when
+  the window contains between 2 and n−1 modes and the first sweep can use
+  all n steps of an n-step budget. That sweep could otherwise leave no
+  steps for a restart to recover a repeated direction. Proportional
+  rows are candidates only. Each must pass the relative shift-invert
+  residual test and each shifted solve consumes a Lanczos step, including
+  rejected probes. An exhausted sweep that found no new mode can double
+  the next sweep width up to the original basis bound. The total step
+  and restart ceilings still apply. One symbolic analysis serves every
+  shift (union pattern). When
+  the input CSR patterns match exactly, this also serves the mass factor.
+  The parallel-window receipt counts only separate mass-only analyses in
+  `mass_symbolic_analyses`.
   `SliceOptions.mass_diagonal_equilibration` is opt-in (default `false`):
   the sparse solve uses congruent coordinates `x = D y`, where
   `D_ii = 1/sqrt(M_ii)`. It preserves the pencil eigenvalues and inertia;
@@ -1632,6 +1796,15 @@ Each window uses the same serial slicing body, seeds and accumulation order;
 results are collected in window order independently of worker scheduling.
 Wasm executes windows sequentially through the same body without spawning.
 
+`slice_windows_refined` optionally spends one remaining shifted solve per
+overwide mode. The correction uses the existing factor and projects out the
+window's mass-normalized modes. It retains the Ritz value and replaces a vector
+only when its original-pencil residual decreases. The solve counts against
+`max_lanczos` and appears in `lanczos_iters`. All original admission limits,
+inertia counts and final certificate checks still apply. If normalization or
+the absolute residual cannot be represented, the window is unresolved.
+The ordinary `slice_windows` entry point performs no such correction.
+
 `MultiSliceReport` returns all slices, symbolic nnz(L), and timing/work/memory
 accounting. `maximum_relative_halfwidth` is enforced against every explicit
 residual; an unresolved or over-wide mode refuses the whole call. A window whose
@@ -1765,6 +1938,43 @@ pivots, max residual, wall time); plus the FrankenScipy `eigvalsh` oracle
 cross-check on the dense strategy (deterministic seeded fixture, 1e-9
 agreement gate).
 
+## Implicit wave ports
+
+`wave_ports::ModalJunction<N>` couples characteristic lines to signed,
+mass-normalized modal shapes. It accepts free terminal velocities in m/s
+and summed characteristic impedances in N s/m. The result is the load in
+N and collocated velocity in m/s. At construction a prewarped bilinear
+mobility is condensed in port order. Each step costs O(N² + N × modes)
+with fixed storage. A pump skid on isolators, a machinery foundation
+and a suspension platform can use the same ports. G1 checks the
+first step of a loaded foundation analytically. G3 checks reciprocal
+transfer among three feet. This model omits unresolved modes and any
+validity guarantee for a supplied modal basis.
+
+`wave_ports::FactoredJunction<N>` uses the same collocated modal law
+and a Cholesky factor for repeated triangular solves. Each
+`DampedMode<N>` retains the squared-speed sum for integrated viscous
+loss in joules. All modes share a clock. With no modes the support is
+clamped. G1 compares both solvers on a two-foot foundation and checks
+that accumulated port work equals dissipation after free decay.
+
+`moving_span` resolves a sine basis under travelling point forces. It
+accepts span mass, prestress, bending rigidity and a finite modal count.
+The support solve can include the rigid translation and rotation of a
+common carrier. G1 checks the pinned beam and taut cable compliance.
+G0 checks work and unilateral release across three sheaves. It assumes
+small transverse displacements and omits convective inertia. A change
+of loading position does not move the stored modal coordinates.
+
+`small_dense::shared_spring` adds one collective elastic coordinate to
+mass-normalized modes. The supplied potential may represent a mechanical
+tie, a torsional coupling or a uniform gas compression. Both small dense
+solves use one cyclic Jacobi rotation. The rank-one update tests the
+off-diagonal norm between sweeps and reports the residual of each mode
+against the input stiffness. G1 checks free and relative motion of two
+unequal masses. G3 changes the length unit of the extension. The residual
+is a floating-point diagnostic with no interval guarantee.
+
 ## No-claim boundaries
 - Certified damping covers lightly damped (underdamped) modes only. A real
   pole refuses, and so does a non-PSD diagonal. The radii are floating-point
@@ -1849,6 +2059,16 @@ inertia changes in both directions, a dense changed mass with rotated degenerate
 modes, target-mass truncation energy, and malformed/cancelled updates.
 
 ## Rigid and free-motion state transfer
+
+`transfer::rigid_body_basis` constructs the three translations and three
+infinitesimal rotations of one unconstrained 3D body. Supply xyz nodes in
+metres and a positive mass in kg on the same full node-major coordinates.
+The DOF budget bounds the six fields and their six mass images. Two sweeps
+of mass orthogonalization preserve axis order. Unresolved directions and
+any entry of `Zᵀ M Z − I` of magnitude at least 1e-10 refuse. This kinematic
+construction does not establish connectivity or a stiffness nullspace.
+G1/G3 recover the translation and spin from an off-centre impulse on a
+free frame and repeat after shifting the coordinate origin.
 
 `transfer::transfer_modal_state_with_rigid_modes` explicitly admits zero-frequency
 motion alongside oscillatory modes on the same physical coordinate space. The
@@ -2392,3 +2612,27 @@ coefficients. Signed forms retain their physical sign. First-order results
 remain available when an unused second derivative would overflow. The
 allocation-free traversal uses constant scratch and O(n^2) work, with bounded
 row cancellation checks and no partial result after refusal.
+
+### Declared-precision and SIMD modal time stepping (`3gc12.15.5`)
+
+`ModalAcousticTimeModel::step_duration_into_with_precision` advances mass-
+normalized modes under `ModalStepPrecision::{F64, F32, MixedF32WithF64Accounts}`
+using pre-packed Structure-of-Arrays coefficient banks cached once on
+`ExactZohKernel` and `fs_simd::ops()` behind its safe dispatch table (zero
+per-step heap allocation).
+
+- `F64` (default; used by `step_duration_into`) dispatches cached damped
+  short-step banks through `fs_simd::ops().mul_elem`, preserving exact bitwise
+  agreement with the scalar unfused ZOH transition.
+- `F32` dispatches cached damped short-step banks through 4/8-lane `f32`
+  kernels (`fma3_f32`, `mul_elem_f32`, `dot_f32`) with `f32` energy/work sums
+  and explicit `f32::EPSILON`-scaled balance admission.
+- `MixedF32WithF64Accounts` runs the same `f32` SIMD state/transition kernel
+  while accumulating stored energy, work, and viscous heat in `f64` compensated
+  `Sum` accumulators.
+- Non-short-step, undamped, and free modes fall back cleanly to scalar
+  `f32`-quantized or `f64` transitions. `f32` overflow refuses transactionally
+  without mutating accepted state.
+- No claim: `F32`/`Mixed` trajectories differ from `F64` at `f32` rounding
+  scale; callers must disclose the measured difference and ledger defect rather
+  than claiming `F64` accuracy.

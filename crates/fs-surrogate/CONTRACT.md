@@ -287,8 +287,19 @@ and prediction-versus-actual calibration identity.
 ## No-claim boundaries
 
 - The classical ROM core is POD, exact DMD, polynomial EDMD, and
-  POD-Galerkin+DEIM with the conformal / certify-or-escalate guardrail. NEURAL
-  OPERATORS (Fourier neural operators, DeepONets via FrankenTorch) are staged;
+  POD-Galerkin+DEIM with the conformal / certify-or-escalate guardrail, plus
+  pure-Rust Chebyshev/Fourier spectral operator surrogates
+  (`ChebSpectralOperator1d`, `ChebSpectralOperator2d`,
+  `FourierSpectralOperator1d`, atop L1 `fs-cheb` + `fs-fft`), depth-2/3
+  truncated Rough-Path signatures (`RoughPathSignature`, `SignatureHull`)
+  paired with L3 `fs-regime` validity hulls and `AdaptiveSurrogateGuard`
+  drift detection, and the L4 `SpectralWarmStartPredictor` implementing L3
+  `fs_system::safeguarded_newton::WarmStartPredictor`. Every spectral
+  operator prediction carries strict `NumericalKind::Estimate` (or
+  `NumericalKind::NoClaim` under conservative extrapolation refusal) feeding
+  `EngineeringUncertaintyKind::ModelForm`, and never mints `Enclosure` or
+  `Exact` authority. Optional `frankentorch` neural-operator acceleration
+  remains gated pending owner ratification (bead `.28.8` / `r55qa`);
   BALANCED TRUNCATION for LTI subsystems lives in fs-wing's ROM scheduler, not
   here.
 - DMD/EDMD spectra describe the FITTED operator. Monomial dictionaries are not
@@ -357,3 +368,57 @@ and prediction-versus-actual calibration identity.
   once admitted by the Gauntlet, may upgrade a rung to `Verified`.
 - Per-REGION (spatial) RB decomposition and the fs-ir at_level query
   integration are the named growth seams.
+
+## Adaptive Conformal + Anytime-Valid E-Process + CUSUM Guard (`adaptive_guard`)
+
+- **Claim**: `AdaptiveSurrogateGuard` pairs rolling-window Adaptive Conformal
+  Inference (`alpha_{t+1} = clamp(alpha_t + gamma * (alpha - err_t), 0, 1)`)
+  with a predictable half-Kelly miscoverage betting e-process (Ville threshold
+  `E_t >= 1/delta` valid at every optional stopping time) and a one-sided
+  CUSUM residual-magnitude shift monitor. Once either alarm latches, `decide`
+  fails closed to `GuardDecision::EscalateToTruth` until explicit
+  `recalibrate` from fresh truth solves. Zero external dependencies,
+  `#![forbid(unsafe_code)]`, zero `.powi`.
+- **Refusals**: Typed `AdaptiveGuardError` on invalid thresholds, non-finite
+  inputs, or negative residuals/margins; `InsufficientCalibration` and
+  `BandExceedsDecisionMargin` escalate to truth automatically.
+- **No-claim**: Does not upgrade surrogate `ColorRank` past `Estimated`; truth
+  verification probes remain caller-scheduled.
+
+## Learned-Component Evidence Cards & Proposer/Authority Boundary (`card`, `f85xj.14.1` / `.14.3`)
+
+- **Claim**: `LearnedComponentCard` enforces mandatory disclosure (purpose,
+  architecture, seed, preprocessing, typed input/target units, forbidden uses,
+  known failures, consumers, `ValidityDomain`, training/evaluation
+  `DatasetBinding`s with direct + transitive parent taint tracking, held-out
+  metrics with explicit uncertainty or `NO-DATA`, `CalibrationStatus`,
+  `PhysicsResidualCheck`, named `EscalationPolicy` with positive
+  `mandatory_audit_fraction`, and non-zero `artifact_digest`).
+  `LearnedComponentRegistry` refuses cardless bindings, detached artifact
+  digests, conflicting re-registrations, and direct/transitive validation
+  partition taint. `GovernedSurrogate<M>` wraps shipped models (`Pod`, `Dmd`,
+  `Edmd`, `GalerkinDeimRom`, spectral operators) to emit `Proposal<T>` values
+  whose authority ceiling is structurally capped at `Some(ColorRank::Estimated)`
+  (`None` / `NoClaim` when calibration is unstated or physics residual fails). Independent verification flows through `verify_proposal` (blind to
+  `learned_score`) and `verify_warm_start_independence` (refusing warm-start
+  basin drift against cold start).
+- **No-claim**: A complete, validated `LearnedComponentCard` documents
+  evidence and provenance only; it never mints `ColorRank::Verified` or
+  `ColorRank::Validated` authority or substitutes for independent classical
+  verification.
+
+## Decisive-Metrics Instrumentation (`metrics`, `f85xj.14.2`)
+
+- **Claim**: `compute_decisive_metrics` joins `DecisionEvent`s to synchronous or
+  late-arriving `TruthOutcome`s per geometry/regime stratum and computes
+  false-safe rate, exact finite-sample Clopper–Pearson band coverage, OOD
+  detection rate, incorrect non-escalation rate, false-unsafe rate, decision
+  flip rate, fallback fraction, cost saved per accepted decision, and explicit
+  censored/unjoined counts (`None` -> `"NO-DATA"`). Escalations and abstentions
+  are never counted as correct surrogate predictions. Any stratum breaching
+  `MetricThresholds` (especially false-safe rate) sets `auto_demoted = true` and
+  causes `LearnedComponentRegistry::check_live_standing` to refuse the
+  component.
+- **No-claim**: Healthy aggregate accuracy or RMSE never masks a failing
+  stratum, and healthy surrogate metrics never promote surrogate output beyond
+  `Estimated` authority.

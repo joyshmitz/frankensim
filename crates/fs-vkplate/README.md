@@ -174,9 +174,11 @@ measured-material fidelity or real-time throughput.
   timestep admission includes the vent's additional modal stiffness. The modes replace the
   plug's interior end correction, retaining its throat and exterior correction, so the interior
   air mass is counted once. Unresolved near-aperture inertia requires cutoff convergence;
-  attachment is allowed once per vent, before stepping. This retains the existing
-  lumped-port, full-head structural and truncated rigid-cylinder basis approximations;
-  it does not resolve the membrane cutout or port-edge flow.
+  attachment is allowed once per vent, before stepping. The vent removes film
+  from the resonant head at the air plug's position. Its free rim is sampled
+  on the structural grid. Refine the grid if the opening misses every node.
+  The exterior added mass and radiation basis retain their full-disc approximations.
+  The lumped port and truncated rigid-cylinder basis do not resolve port-edge flow.
   The optional `DrumSpec::port_flow_loss` supplies a finite nonnegative coefficient `K` for
   `dp = rho K (Q/A)|Q/A|/2`. It defaults to zero; edge geometry alone does not determine it.
   Supply a measured or resolved coefficient for the declared opening and flow regime.
@@ -212,8 +214,8 @@ measured-material fidelity or real-time throughput.
   normalized harmonic interpolation error is bounded by `(omega*dt)^2/8`, plus
   quadrature roundoff. Passivity alone does not establish waveform accuracy.
   This isolated uniform aperture still assumes linear, low-Mach exterior
-  acoustics: shell diffraction, mutual radiation, the structural cutout and
-  nonuniform aperture flow remain unresolved. The microphone integrates the same
+  acoustics. Shell diffraction, mutual radiation, local reinforcement around the
+  opening and nonuniform aperture flow remain unresolved. The microphone integrates the same
   uniform circular aperture in that medium, including its finite spread of
   propagation delays; it still does not include the surrounding finite shell.
   Attach at rest on the final clock. Direct `Port::enable_baffled_radiation`
@@ -634,7 +636,8 @@ bakes it on the power-consistent Rayleigh route
     compact model alone.
   - A shape beyond the table's `j_mn <= 20` set takes the air mass of its
     untruncated evanescent field, `rho (integral of phi^2 dA) / sqrt(k_s^2 - k^2)`,
-    and no radiation resistance, so its radiation T60 is an upper bound. The
+    and the radiation resistance of such a shape in a rigid wall
+    (`radiation::wall_resistance`), none where the shape outruns the air. The
     receipt compares that air mass with the table's own for `j_mn >= 15`.
   - It costs more. On the offline 3.5 mm snare a head carries 623 columns
     instead of 86, and the wires-on render takes about 8x longer. Live grids
@@ -1105,8 +1108,13 @@ cargo run --release --example livebench -- 5                   # real-time facto
 cargo test --release
 ```
 Live pieces: `kick snare snare-off tom-12 tom-14 hihat hihat-closed hihat-open crash ride`.
-The offline `kit` and `perform` examples use the fixed hi-hat names; `kit` also renders `splash`
-and `crash-shaft`, which has no default speed (give SPEED_M_S).
+The offline `kit` and `perform` examples use the fixed hi-hat names and also render `splash`.
+Only `kit` renders `crash-shaft`, which needs an explicit SPEED_M_S.
+
+For `perform`, write one stroke per line, optionally starting with the header
+`time_s,speed_m_s`. Blank lines are allowed. Supply at least one stroke with
+times strictly increasing from zero or later to before SECONDS. Use finite,
+positive speeds in m/s. An invalid row stops the render and identifies its line.
 
 For a ported drum, `kit ... --port RADIUS_M` declares the opening at the builder's
 off-center position. Add `--port-flow-loss K` to select the coefficient described above

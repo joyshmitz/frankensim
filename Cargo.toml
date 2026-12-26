@@ -1,17 +1,20 @@
 [workspace]
 resolver = "3"
-# tools/bootstrap is DELIBERATELY excluded: it is the pre-Cargo clean-machine
-# entry point (bead 1t8i) and must build without resolving this workspace's
-# sibling path dependencies.
+# The clean-machine bootstrap and its repository-local writer library build
+# without resolving this workspace's sibling path dependencies (bead 1t8i).
 exclude = [
-    "crates/fs-g1-train","tools/bootstrap"]
+    # Standalone body models, also used by the fs-mbd contact example.
+    "crates/fs-biomech",
+    # The worklet has its own profile. fs-runtime can opt in to its kernel.
+    "crates/fs-pluck-live",
+    "tools/bootstrap",
+    "tools/constellation-writers",
+    "tools/fs-adapter-usd",
+]
 members = [
     "crates/fs-dd",
-    "crates/fs-flywheel-e2e",
     "crates/fs-gen",
-    "crates/fs-frame",
     "crates/fs-marquee",
-    "crates/fs-selfknow-e2e",
     "crates/fs-propcheck",
     "crates/fs-casebook",
     "crates/fs-qty",
@@ -19,7 +22,6 @@ members = [
     "crates/fs-obs",
     "crates/fs-opt",
     "crates/fs-orbit",
-    "crates/fs-ornith",
     "crates/fs-constraint",
     "crates/fs-query",
     "crates/fs-scene",
@@ -42,7 +44,6 @@ members = [
     "crates/fs-topopt",
     "crates/fs-bo",
     "crates/fs-uq",
-    "crates/fs-vessel",
     "crates/fs-wakeref",
     "crates/fs-wing",
     "crates/fs-tilelang-macros",
@@ -69,6 +70,7 @@ members = [
     "crates/fs-ad",
     "crates/fs-eproc",
     "crates/fs-ledger",
+    "crates/fs-fsim",
     "crates/fs-ir",
     "crates/fs-plan",
     "crates/fs-xform",
@@ -98,6 +100,8 @@ members = [
     "crates/fs-aeroac",
     "crates/fs-modal",
     "crates/fs-motion",
+    "crates/fs-kinematics",
+    "crates/fs-machine",
     "crates/fs-plate",
     "crates/fs-plate-transient",
     "crates/fs-mbd",
@@ -119,13 +123,14 @@ members = [
     "crates/fs-spectral",
     "crates/fs-symmetry",
     "crates/fs-system",
+    "crates/fs-instruments",
+    "crates/fs-runtime",
     "crates/fs-conform",
     "crates/fs-detaudit",
     "crates/fs-mms",
     "crates/fs-wedge",
     "crates/fs-robust",
     "crates/fs-benchmark",
-    "crates/fs-epi-e2e",
     "crates/fs-asbuilt",
     "crates/fs-toleralloc",
     "crates/fs-assimilate",
@@ -157,18 +162,8 @@ members = [
     "crates/fs-truss",
     "crates/fs-flux",
     "crates/fs-flyer",
-    "crates/fs-thrust-e2e",
-    "crates/fs-robustopt-e2e",
-    "crates/fs-schedule-e2e",
-    "crates/fs-flutter-e2e",
-    "crates/fs-neuroshape-e2e",
-    "crates/fs-grammar-e2e",
     "crates/fs-oed-e2e",
-    "crates/fs-metamat-e2e",
-    "crates/fs-truss-e2e",
-    "crates/fs-adaptbo-e2e",
     "crates/fs-flagship-e2e",
-    "crates/fs-flowcert-e2e",
     "crates/fs-euler-disc-e2e",
     "crates/fs-vvreg",
     "crates/fs-vmanifest",
@@ -176,6 +171,9 @@ members = [
     "crates/fs-convection",
     "crates/fs-airflow",
     "crates/fs-multiphase",
+    "crates/fs-porous",
+    "crates/fs-acnet",
+    "crates/fs-acoustics",
     "crates/fs-project",
     "crates/fs-cli",
     "crates/fs-evidence-runner",

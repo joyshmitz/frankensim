@@ -19,6 +19,9 @@
 pub mod articulated;
 /// Source-bound compliant pads on the original articulated dynamics owner.
 pub mod attachments;
+/// Material-point enthalpy and reversible shear transport across dynamic,
+/// splitting, merging, and returning contact footprints.
+pub mod contact_footprint;
 /// Source-bound creeping-flow resistance and buoyancy on native rigid motion.
 pub mod creeping_flow;
 /// Compatible nonuniform deformation with conserved material mass.
@@ -27,10 +30,19 @@ pub mod deformation;
 pub mod density_field;
 /// Exact anisotropic exterior Stokes resistance on the native rigid-body owner.
 pub mod ellipsoid_flow;
+/// Closed-form ellipsoid and inertia-box fluid drag, lift, Magnus, and Lamb added mass.
+pub mod ellipsoid_fluid;
+/// Direct MJCF `<flexcomp>` lowering into executable K5+K3+K6+H2 deformable solids.
+#[cfg(feature = "flexcomp-deformables")]
+pub mod flexcomp_lower;
 /// Material-driven buoyancy, displacement and hydrostatic torque.
 pub mod hydrostatic;
+/// Exact closed-mesh (`C = 20`), thin-shell (`C = 12`), and convex-hull (`C = 20`) inertia integration.
+pub mod mesh_inertia;
 /// Principal-frame adaptation for the existing free-body and contact APIs.
 pub mod principal;
+/// Quarantined URDF and MJCF lowering into `fs-mbd::ArticulatedModel` with `fusestatic` welding.
+pub mod robot_import;
 /// Prescribed calibrated temperature clocks on the original rotor Maxwell branches.
 pub mod rotor_kinetics;
 /// Finite-capacity thermal feedback from original rotor Maxwell branch heat.
@@ -39,11 +51,32 @@ pub mod rotor_thermal;
 /// Complete tensor equilibrium, Maxwell and Kelvin laws on native rigid graphs.
 pub mod spatial_relaxation;
 
+/// Geometry services for assembly lowering: surface pairs, transformer ratios,
+/// broad-phase contact candidates, and certified clearances with thermal dilation.
+pub mod lowering_services;
 /// Source-integrated free expansion with conserved reference material mass.
 pub mod thermal;
 
 mod geometry;
-pub use geometry::VolumeMoments;
+#[cfg(feature = "flexcomp-deformables")]
+pub use flexcomp_lower::{
+    CompiledMjcfFlexComp, FlexCompLowerError, compile_mjcf_document_flexcomps,
+    compile_mjcf_document_flexcomps_any, compile_mjcf_flexcomp, compile_mjcf_flexcomp_any,
+    compile_mjcf_flexcomp_shell, mjcf_flexcomp_to_grid_spec, mjcf_flexcomp_to_shell_spec,
+};
+pub use geometry::{MeshMomentBounds, VolumeMoments};
+pub use mesh_inertia::{
+    MeshInertiaError, MeshInertiaMode, MeshInertiaResult, PrincipalInertia,
+    balance_inertia_to_mean, check_inertia_triangle_inequality, compute_mesh_inertia,
+    compute_soup_inertia, jacobi_symmetric_3x3,
+};
+pub use robot_import::{
+    ImportError, ImportReceipt, ImportedRobotModel, InertiaRepairPolicy, LoweredActuator,
+    LoweredCamera, LoweredContactPair, LoweredGeom, LoweredKeyframe, LoweredLight,
+    LoweredMocapBody, LoweredMocapEqualityBinding, LoweredSensorBank, LoweredShape, LoweredSite,
+    RobotImportOptions, TriangleMeshData, import_mjcf_str, import_urdf_str, lower_mjcf, lower_urdf,
+    solref_to_compliance, transform_spatial_inertia, weld_spatial_inertia,
+};
 
 use fs_matdb::{MaterialCard, QueryPoint};
 use fs_material::state_point::{

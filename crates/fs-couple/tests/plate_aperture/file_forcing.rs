@@ -43,6 +43,19 @@ fn trace(mut r: AperturePerformance, block: usize) -> (Vec<f64>,AperturePerforma
 }
 
 #[test]
+fn common_plate_force_entry_matches_scalar_builder_and_refuses_a_second_blade() {
+    let mut common = runtime(INPUT, 37).with_blade_plate_forces(0, program()).unwrap();
+    let mut legacy = runtime(INPUT, 37).with_plate_forces(program()).unwrap();
+    let mut actual = [0.0; 37];
+    let mut expected = [0.0; 37];
+    common.block(&mut actual).unwrap();
+    legacy.block(&mut expected).unwrap();
+    assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+    assert_eq!(common.applied_force_controls(), legacy.applied_force_controls());
+    assert!(runtime(INPUT, 37).with_blade_plate_forces(1, program()).is_err());
+}
+
+#[test]
 fn scheduled_physical_forces_match_direct_pressure_contact_memory_and_regional_network_steps() {
     for base in [INPUT, REGIONAL] {
         // Ensure the reference samples the same internal port even if the example

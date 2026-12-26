@@ -21,7 +21,8 @@
 //! validity, frame, and joint records. Interface-tsv-v1 uses that same claim
 //! grammar plus exactly one `surface_a`, `surface_b`, and `context` record.
 //! Every numeric token has a separate explicit unit field; confidence and
-//! correlation use the exact basis 1.
+//! correlation use the exact basis 1. An uncertainty whose source gives no
+//! confidence level writes `not-given`, `-` in the two confidence fields.
 //! Manifest v2 additionally admits explicit `property <source> <target>
 //! <kind|dimensional>` and `axis <source> <target>` records. These map names
 //! without changing the source grammar. Quantity kinds apply to values;
@@ -72,6 +73,7 @@ use fs_qty::{Dims, QuantitySpec};
 
 mod catalog;
 pub(super) use catalog::cmd_matdb_catalog;
+mod ashrae205;
 mod constitutive;
 mod surface;
 #[cfg(test)]
@@ -404,6 +406,7 @@ enum SourceProfile {
     Kinetics,
     Species,
     Constitutive,
+    Ashrae205,
 }
 
 impl SourceProfile {
@@ -415,6 +418,7 @@ impl SourceProfile {
             Self::Kinetics => KINETICS_COMPILER_ID,
             Self::Species => SPECIES_COMPILER_ID,
             Self::Constitutive => constitutive::COMPILER_ID,
+            Self::Ashrae205 => ashrae205::COMPILER_ID,
         }
     }
 }
@@ -510,15 +514,21 @@ enum RawUncertaintyKind {
     Absolute {
         number: String,
         unit: String,
-        confidence: String,
-        confidence_unit: String,
+        confidence: Option<RawConfidence>,
     },
     Relative {
         number: String,
         unit: String,
-        confidence: String,
-        confidence_unit: String,
+        confidence: Option<RawConfidence>,
     },
+}
+
+/// A stated confidence level; a source that gives none is written
+/// `not-given`, `-`.
+#[derive(Debug)]
+struct RawConfidence {
+    number: String,
+    unit: String,
 }
 
 #[derive(Debug)]
@@ -700,25 +710,30 @@ struct ComponentMeta {
 
 /// Compile a strict source manifest twice and publish one verified new artifact.
 pub(super) fn cmd_matdb_pack(root: &Path, args: &[String]) -> Result<(), String> {
-    let (manifest_path, output_path, material_state, source_inputs_path) = match parse_cli(root, args) {
-        Ok(paths) => paths,
-        Err(error) => {
-            print_refusal_decisions(&error, Some(cli_input_hash(args)));
-            return Err(error.to_string());
-        }
+    let (manifest_path, output_path, material_state, source_inputs_path, models_path, species_path) =
+        match parse_cli(root, args) {
+            Ok(paths) => paths,
+            Err(error) => {
+                print_refusal_decisions(&error, Some(cli_input_hash(args)));
+                return Err(error.to_string());
+            }
+        };
+    let bind = |output| {
+        bind_material_state(
+            output,
+            material_state.as_ref(),
+            models_path.as_deref(),
+            species_path.as_deref(),
+        )
     };
-    let mut first = match compile_manifest(&manifest_path)
-        .and_then(|output| bind_material_state(output, material_state.as_ref()))
-    {
+    let mut first = match compile_manifest(&manifest_path).and_then(bind) {
         Ok(output) => output,
         Err(error) => {
             print_refusal_decisions(&error, error.input_hash);
             return Err(error.to_string());
         }
     };
-    let second = match compile_manifest(&manifest_path)
-        .and_then(|output| bind_material_state(output, material_state.as_ref()))
-    {
+    let second = match compile_manifest(&manifest_path).and_then(bind) {
         Ok(output) => output,
         Err(error) => {
             print_refusal_decisions(&error, error.input_hash);
@@ -816,9 +831,13 @@ pub(super) fn cmd_matdb_pack(root: &Path, args: &[String]) -> Result<(), String>
 }
 
 /// Opt-in transport envelope; the source compiler and its claims stay unchanged.
+/// `models` names a model-pack manifest and `species` a species-v1 manifest
+/// whose molar mass and standard-state reference the card carries.
 fn bind_material_state(
     output: CompileOutput,
     state: Option<&MaterialStateId>,
+    models: Option<&Path>,
+    species: Option<&Path>,
 ) -> Result<CompileOutput, CompileError> {
     let Some(state) = state else {
         return Ok(output);
@@ -836,14 +855,55 @@ fn bind_material_state(
             .with_input_hash(source_hash)
             .with_prior_decisions(decisions.clone())
     };
-    let CompiledPack::Material(claims) = pack else {
+    let CompiledPack::Material(mut claims) = pack else {
         return Err(refuse(
             "material_state_requires_material",
             "--material-state accepts material property packs; interface, model and species artifacts require their original envelopes".to_string(),
         ));
     };
-    let card = NormalizedMaterialCardPack::new(state.clone(), claims)
-        .map_err(|error| refuse("invalid_material_state", error.to_string()))?;
+    let models = match models
+        .map(compile_manifest)
+        .transpose()?
+        .map(|output| output.pack)
+    {
+        None => None,
+        Some(CompiledPack::Model(pack)) => Some(pack),
+        Some(_) => {
+            let detail = "--models names a model source manifest".to_string();
+            return Err(refuse("models_require_model_source", detail));
+        }
+    };
+    let mut bound = Vec::new();
+    if let Some(species_path) = species {
+        let CompiledPack::Species(sp) = compile_manifest(species_path)?.pack else {
+            return Err(refuse(
+                "species_require_species_source",
+                "--species names a species-v1 source manifest".into(),
+            ));
+        };
+        let (rebuilt, row) = merge_species_claims(&claims, &sp, state, models.as_ref())
+            .map_err(|(code, detail)| refuse(code, detail))?;
+        claims = rebuilt;
+        bound.push(row);
+    }
+    // One row per bound model, so the build's own receipt says what went into the card.
+    if let Some(pack) = &models {
+        for model in pack.models() {
+            let (law, source) = (&model.law.0, pack.pack_id());
+            let detail = format!(
+                "bound law {law:?} v{} of model source {source:?} to card {:?} {:?} {:?} r{}",
+                model.law_version, state.chemistry, state.phase, state.process, state.revision,
+            );
+            let (subject, source_hash) = (format!("model:{law}"), Some(pack.source_artifact()));
+            let row = Decision::admit(subject, "bound_model_source", detail, source_hash);
+            bound.push(row);
+        }
+    }
+    let card = match models {
+        None => NormalizedMaterialCardPack::new(state.clone(), claims),
+        Some(pack) => NormalizedMaterialCardPack::new_with_models(state.clone(), claims, pack),
+    }
+    .map_err(|error| refuse("invalid_material_state", error.to_string()))?;
     let pack = CompiledPack::MaterialCard(card);
     let bytes = pack.to_bytes();
     let pack_hash = pack.content_hash();
@@ -858,6 +918,7 @@ fn bind_material_state(
         ),
         Some(source_hash),
     ));
+    decisions.extend(bound);
     for decision in &mut decisions {
         decision.pack_hash = Some(pack_hash);
     }
@@ -869,14 +930,130 @@ fn bind_material_state(
     })
 }
 
-fn parse_cli(
-    root: &Path,
-    args: &[String],
-) -> Result<(PathBuf, PathBuf, Option<MaterialStateId>, Option<PathBuf>), CompileError> {
+fn merge_species_claims(
+    claims: &NormalizedPack,
+    sp: &NormalizedSpeciesPack,
+    state: &MaterialStateId,
+    models: Option<&NormalizedModelPack>,
+) -> Result<(NormalizedPack, Decision), (&'static str, String)> {
+    let a = sp.association();
+    if a.species().as_str() != state.chemistry
+        || state.phase != "gas"
+        || a.standard_state_phase() != "gas"
+        || a.reference_eos() != "ideal-gas"
+    {
+        return Err((
+            "species_state_mismatch",
+            "species identity/convention must match --material-state gas ideal-gas".into(),
+        ));
+    }
+    let rp_mismatch = models.is_some_and(|mp| {
+        mp.pack_id() != a.species().as_str()
+            || mp.models().iter().any(|m| {
+                m.law.0 == NASA9_LAW_ID
+                    && m.parameters
+                        .get("reference_pressure")
+                        .map(|p| p.value.to_bits())
+                        != Some(a.reference_pressure().to_bits())
+            })
+    });
+    if rp_mismatch {
+        return Err((
+            "species_model_mismatch",
+            "--species id and reference pressure must match --models".into(),
+        ));
+    }
+    if claims
+        .claims()
+        .claims_ordered()
+        .any(|(_, c)| c.key.name() == "molar_mass")
+    {
+        return Err((
+            "duplicate_molar_mass_claim",
+            "material manifest already carries a molar_mass claim".into(),
+        ));
+    }
+    let mut set = claims.claims().clone();
+    let src = format!(
+        "{} [elemental_reference={}]",
+        a.provenance().source,
+        a.elemental_reference()
+    );
+    let claim_id = set
+        .insert_claim(PropertyClaim {
+            key: PropertyKey::new("molar_mass", SPECIES_MOLAR_MASS_DIMS),
+            value: PropertyValue::Scalar {
+                value: a.molar_mass(),
+                dims: SPECIES_MOLAR_MASS_DIMS,
+            },
+            validity: ValidityDomain::unconstrained(),
+            uncertainty: UncertaintyModel::Unstated,
+            interpolation: InterpolationPolicy::ConstantWithinValidity,
+            observations: Vec::new(),
+            provenance: Provenance {
+                source: src,
+                license: a.provenance().license.clone(),
+                artifact: Some(sp.content_hash()),
+            },
+        })
+        .map_err(|e| ("species_claim_refused", e.to_string()))?;
+    let mut norms = claims.normalizations().to_vec();
+    if let Some(n) = sp
+        .normalizations()
+        .iter()
+        .find(|n| n.target() == SpeciesNormalizationTarget::MolarMass)
+    {
+        norms.push(NormalizationReceipt::new(
+            NormalizationTarget::ClaimValue(StatisticMember::scalar(claim_id)),
+            n.source_literal(),
+            n.dims(),
+            n.scale(),
+            n.offset(),
+            n.source_basis(),
+            MATDB_PACK_TARGET_BASIS,
+            None,
+            None,
+        ));
+    }
+    let rebuilt = NormalizedPack::new(
+        claims.pack_id(),
+        claims.compiler(),
+        claims.source_artifact(),
+        claims.redistribution_terms(),
+        set,
+        claims.joint_statistics().to_vec(),
+        norms,
+    )
+    .map_err(|e| ("species_pack_rebuild_failed", e.to_string()))?;
+    let msg = format!("bound {} ({})", a.species(), a.elemental_reference());
+    Ok((
+        rebuilt,
+        Decision::admit(
+            format!("species:{}", a.species()),
+            "bound_species_source",
+            msg,
+            Some(sp.source_artifact()),
+        ),
+    ))
+}
+
+/// Manifest, output, material state, source-input export, model and species manifests.
+type CliPaths = (
+    PathBuf,
+    PathBuf,
+    Option<MaterialStateId>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+);
+
+fn parse_cli(root: &Path, args: &[String]) -> Result<CliPaths, CompileError> {
     let mut manifest = None;
     let mut output = None;
     let mut material_state = None;
     let mut source_inputs = None;
+    let mut models = None;
+    let mut species = None;
     let mut index = 0;
     while index < args.len() {
         let option = &args[index];
@@ -939,11 +1116,15 @@ fn parse_cli(
             "--manifest" => &mut manifest,
             "--out" => &mut output,
             "--source-inputs" => &mut source_inputs,
+            "--models" => &mut models,
+            "--species" => &mut species,
             _ => {
                 return Err(CompileError::new(
                     "invalid_cli",
                     "arguments",
-                    format!("unknown option {option:?}; expected --manifest, --out, --material-state, or --source-inputs"),
+                    format!(
+                        "unknown option {option:?}; expected --manifest, --out, --material-state, --source-inputs, --models, or --species"
+                    ),
                 ));
             }
         };
@@ -977,7 +1158,28 @@ fn parse_cli(
         return Err(CompileError::new("invalid_cli", "arguments",
             "source-input export, manifest and pack output paths must differ"));
     }
-    Ok((manifest, output, material_state, source_inputs))
+    if (models.is_some() || species.is_some()) && material_state.is_none() {
+        return Err(CompileError::new(
+            "invalid_cli",
+            "arguments",
+            "--models/--species bind to a named card and require --material-state",
+        ));
+    }
+    if species.as_ref().is_some_and(|p| p == &output) {
+        return Err(CompileError::new(
+            "invalid_cli",
+            "arguments",
+            "species manifest and output paths must differ",
+        ));
+    }
+    Ok((
+        manifest,
+        output,
+        material_state,
+        source_inputs,
+        models,
+        species,
+    ))
 }
 
 /// Exact editable UTF-8 inputs for the existing portable experiment boundary.
@@ -1510,11 +1712,12 @@ fn source_profile(manifest: &Manifest) -> Result<SourceProfile, CompileError> {
         KINETICS_PROFILE => Ok(SourceProfile::Kinetics),
         SPECIES_PROFILE => Ok(SourceProfile::Species),
         constitutive::PROFILE => Ok(SourceProfile::Constitutive),
+        ashrae205::PROFILE => Ok(SourceProfile::Ashrae205),
         _ => Err(CompileError::new(
             "unsupported_source_profile",
             format!("source:{}", first.id),
             format!(
-                "profile {:?} has no runtime-loadable compiler path; supported profiles are {MATERIAL_PROFILE:?}, {INTERFACE_PROFILE:?}, {NASA9_PROFILE:?}, {KINETICS_PROFILE:?}, {SPECIES_PROFILE:?}, and constitutive-v1",
+                "profile {:?} has no runtime-loadable compiler path; supported profiles are {MATERIAL_PROFILE:?}, {INTERFACE_PROFILE:?}, {NASA9_PROFILE:?}, {KINETICS_PROFILE:?}, {SPECIES_PROFILE:?}, constitutive-v1, and ashrae205-rs0001-v1",
                 first.profile
             ),
         )),
@@ -2145,14 +2348,12 @@ fn parse_source(
                     "absolute" => RawUncertaintyKind::Absolute {
                         number: require_number_token(fields[3], "absolute uncertainty", &subject)?,
                         unit: require_unit(fields[4], "uncertainty unit", &subject)?,
-                        confidence: require_number_token(fields[5], "confidence", &subject)?,
-                        confidence_unit: require_unit(fields[6], "confidence unit", &subject)?,
+                        confidence: read_confidence(fields[5], fields[6], &subject)?,
                     },
                     "relative" => RawUncertaintyKind::Relative {
                         number: require_number_token(fields[3], "relative uncertainty", &subject)?,
                         unit: require_unit(fields[4], "uncertainty unit", &subject)?,
-                        confidence: require_number_token(fields[5], "confidence", &subject)?,
-                        confidence_unit: require_unit(fields[6], "confidence unit", &subject)?,
+                        confidence: read_confidence(fields[5], fields[6], &subject)?,
                     },
                     _ => {
                         return Err(CompileError::new(
@@ -2301,7 +2502,8 @@ fn parse_source(
             SourceProfile::Nasa9
             | SourceProfile::Kinetics
             | SourceProfile::Species
-            | SourceProfile::Constitutive => {
+            | SourceProfile::Constitutive
+            | SourceProfile::Ashrae205 => {
                 unreachable!("specialized profiles use dedicated parsers")
             }
         },
@@ -2956,6 +3158,20 @@ fn parse_source_f64(raw: &str, field: &str, subject: &str) -> Result<f64, Compil
         ));
     }
     Ok(value)
+}
+
+fn read_confidence(
+    number: &str,
+    unit: &str,
+    subject: &str,
+) -> Result<Option<RawConfidence>, CompileError> {
+    if (number, unit) == ("not-given", "-") {
+        return Ok(None);
+    }
+    Ok(Some(RawConfidence {
+        number: require_number_token(number, "confidence", subject)?,
+        unit: require_unit(unit, "confidence unit", subject)?,
+    }))
 }
 
 fn parse_confidence(raw: &str, unit: &str, subject: &str) -> Result<f64, CompileError> {
@@ -4269,6 +4485,13 @@ fn compile_manifest(manifest_path: &Path) -> Result<CompileOutput, CompileError>
             return compile_species_manifest(manifest, &sources, source_artifact)
                 .map_err(|error| error.with_compiler_id(compiler_id));
         }
+        SourceProfile::Ashrae205 => {
+            return ashrae205::compile(manifest, &sources, source_artifact).map_err(|error| {
+                error
+                    .with_compiler_id(compiler_id)
+                    .with_input_hash(source_artifact)
+            });
+        }
         SourceProfile::Constitutive => {
             return constitutive::compile(manifest, &sources, source_artifact).map_err(|error| {
                 error.with_compiler_id(compiler_id).with_input_hash(source_artifact)
@@ -4721,7 +4944,8 @@ fn compile_manifest(manifest_path: &Path) -> Result<CompileOutput, CompileError>
             SourceProfile::Nasa9
             | SourceProfile::Kinetics
             | SourceProfile::Species
-            | SourceProfile::Constitutive => {
+            | SourceProfile::Constitutive
+            | SourceProfile::Ashrae205 => {
                 unreachable!("specialized profiles return before material claim compilation")
             }
         };
@@ -4749,7 +4973,8 @@ fn compile_manifest(manifest_path: &Path) -> Result<CompileOutput, CompileError>
                 SourceProfile::Nasa9
                 | SourceProfile::Kinetics
                 | SourceProfile::Species
-                | SourceProfile::Constitutive => {
+                | SourceProfile::Constitutive
+                | SourceProfile::Ashrae205 => {
                     unreachable!("specialized profiles return before material claim compilation")
                 }
             },
@@ -4763,7 +4988,8 @@ fn compile_manifest(manifest_path: &Path) -> Result<CompileOutput, CompileError>
                 SourceProfile::Nasa9
                 | SourceProfile::Kinetics
                 | SourceProfile::Species
-                | SourceProfile::Constitutive => {
+                | SourceProfile::Constitutive
+                | SourceProfile::Ashrae205 => {
                     unreachable!("specialized profiles return before material claim compilation")
                 }
             },
@@ -5416,7 +5642,6 @@ fn compile_uncertainty(
             number,
             unit,
             confidence,
-            confidence_unit,
         } => {
             let quantity = if matches!(kind, Some(QuantityKind::Frequency(_))) {
                 parse_declared_quantity(number, unit, kind, &subject)?
@@ -5430,19 +5655,22 @@ fn compile_uncertainty(
                     "absolute uncertainty dimensions disagree with the claim value",
                 ));
             }
-            Ok((
-                UncertaintyModel::HalfWidth {
+            let model = match confidence {
+                Some(level) => UncertaintyModel::HalfWidth {
                     half_width: quantity.value,
-                    confidence: parse_confidence(confidence, confidence_unit, &subject)?,
+                    confidence: parse_confidence(&level.number, &level.unit, &subject)?,
                 },
-                Some(quantity),
-            ))
+                None => UncertaintyModel::Range {
+                    half_width: quantity.value,
+                    relative: false,
+                },
+            };
+            Ok((model, Some(quantity)))
         }
         RawUncertaintyKind::Relative {
             number,
             unit,
             confidence,
-            confidence_unit,
         } => {
             let quantity = parse_linear_quantity(number, unit, &subject)?;
             if quantity.dims != Dims::NONE {
@@ -5452,13 +5680,17 @@ fn compile_uncertainty(
                     "relative uncertainty must use an explicit dimensionless unit",
                 ));
             }
-            Ok((
-                UncertaintyModel::RelativeHalfWidth {
+            let model = match confidence {
+                Some(level) => UncertaintyModel::RelativeHalfWidth {
                     fraction: quantity.value,
-                    confidence: parse_confidence(confidence, confidence_unit, &subject)?,
+                    confidence: parse_confidence(&level.number, &level.unit, &subject)?,
                 },
-                Some(quantity),
-            ))
+                None => UncertaintyModel::Range {
+                    half_width: quantity.value,
+                    relative: true,
+                },
+            };
+            Ok((model, Some(quantity)))
         }
     }
 }
@@ -8359,6 +8591,37 @@ mod tests {
     }
 
     #[test]
+    fn an_uncertainty_without_a_confidence_level_is_kept_as_a_range() {
+        let ranged = SOURCE
+            .replacen(
+                "absolute\t0.005\tg/cm3\t0.95\t1",
+                "absolute\t0.005\tg/cm3\tnot-given\t-",
+                1,
+            )
+            .replacen("relative\t2\t%\t0.95\t1", "relative\t2\t%\tnot-given\t-", 1);
+        let (manifest_path, _) = write_fixture(&manifest(MATERIAL_PROFILE, true), &ranged);
+        let compiled = compile_manifest(&manifest_path).expect("ranges compile");
+        let pack = NormalizedPack::from_bytes(&compiled.bytes).expect("ranges decode");
+        for (property, expected, relative) in
+            [("density", 5.0, false), ("young_modulus", 0.02, true)]
+        {
+            let UncertaintyModel::Range {
+                half_width,
+                relative: stored,
+            } = pack.claims().claims_for(property)[0].1.uncertainty
+            else {
+                panic!("{property} lost its range")
+            };
+            assert!((half_width - expected).abs() < 1.0e-12, "{property}");
+            assert_eq!(stored, relative, "{property}");
+        }
+
+        let half_given = ranged.replacen("not-given\t-", "not-given\t1", 1);
+        let (manifest_path, _) = write_fixture(&manifest(MATERIAL_PROFILE, true), &half_given);
+        assert!(compile_manifest(&manifest_path).is_err());
+    }
+
+    #[test]
     fn unevaluable_value_interpolation_pairs_refuse() {
         let scalar = SOURCE.replacen(
             "scalar\tdensity\tcoupon\tdensity\t7.85\tg/cm3\tconstant",
@@ -8887,11 +9150,14 @@ mod tests {
         assert!(inputs.starts_with("{\"format\":\"frankensim-material-source-inputs-v1\""));
         assert!(inputs.contains("\"path\":\"source.tsv\""));
         assert!(inputs.contains("µ"));
-        assert!(inputs.contains("\\r\\n"));
+        // json_escape writes every control character below 0x20 except \n and
+        // \t as \u00XX, so the retained CR of each CRLF reads \u000d.
+        assert!(inputs.contains("\\u000d\\n"));
         assert!(!inputs.contains(&directory.display().to_string()));
         let state = MaterialStateId { chemistry: "authored-composite".into(),
             phase: "solid".into(), process: "original-specimen".into(), revision: 0 };
-        let card = bind_material_state(compiled, Some(&state)).expect("explicit identity");
+        let card =
+            bind_material_state(compiled, Some(&state), None, None).expect("explicit identity");
         assert_eq!(source_inputs_json(&manifest_path, card.pack.source_artifact()).unwrap(), inputs);
         // A later edit cannot be exported as the input of an earlier compiled pack.
         fs::write(directory.join("source.tsv"), source_text + "\n").expect("source edit");
@@ -8905,7 +9171,9 @@ mod tests {
         let root = Path::new("/original-project");
         let args = ["--manifest", "manifest.tsv", "--out", "new.pack",
             "--source-inputs", "original-inputs.json"].map(str::to_string);
-        let (manifest, pack, state, inputs) = parse_cli(root, &args).expect("distinct paths");
+        let (manifest, pack, state, inputs, models, species) =
+            parse_cli(root, &args).expect("distinct paths");
+        assert!(models.is_none() && species.is_none());
         assert_eq!(manifest, root.join("manifest.tsv"));
         assert_eq!(pack, root.join("new.pack"));
         assert!(state.is_none());
@@ -8918,6 +9186,95 @@ mod tests {
         let mut duplicate = args.to_vec();
         duplicate.extend(["--source-inputs".to_string(), "other.json".to_string()]);
         assert_eq!(parse_cli(root, &duplicate).unwrap_err().code, "invalid_cli");
+    }
+
+    #[test]
+    fn models_option_binds_a_compiled_model_source_to_the_named_card() {
+        let (material, _) = write_fixture(&manifest(MATERIAL_PROFILE, true), SOURCE);
+        let model_source = "frankensim.constitutive-source.v1\n\
+            model\tm\tsensible-heat\t1\t1\tzero\tbounded\n\
+            parameter\tm\tdatum_temperature\t293.15\tK\n\
+            validity\tm\tT\t288.15\t298.15\tK\n";
+        let (models, _) = write_fixture(&manifest(constitutive::PROFILE, true), model_source);
+        let state = MaterialStateId {
+            chemistry: "fixture-alloy-x".into(),
+            phase: "solid".into(),
+            process: "as-sourced".into(),
+            revision: 0,
+        };
+        let bind = |names: &Path| {
+            let material = compile_manifest(&material).unwrap();
+            let bound = bind_material_state(material, Some(&state), Some(names), None);
+            bound.map_err(|error| error.code)
+        };
+        let bound = bind(&models).expect("a model source binds");
+        let CompiledPack::MaterialCard(card) = &bound.pack else {
+            panic!("expected a card")
+        };
+        let [model] = card.card().models() else {
+            panic!("expected one model")
+        };
+        let law = (model.law.0.as_str(), model.validity.bound("T"));
+        assert_eq!(law, ("sensible-heat", Some((288.15, 298.15))));
+        let source = compile_manifest(&models).unwrap().pack.source_artifact();
+        let rows: Vec<_> = bound
+            .decisions
+            .iter()
+            .filter(|row| row.reason_code == "bound_model_source")
+            .map(|row| (row.subject.as_str(), row.source_hash, row.pack_hash))
+            .collect();
+        let card = Some(bound.pack.content_hash());
+        assert_eq!(rows, [("model:sensible-heat", Some(source), card)]);
+        assert_eq!(bind(&material).unwrap_err(), "models_require_model_source");
+    }
+
+    #[test]
+    fn species_option_binds_and_refuses_invalid_source_state_model_and_duplicate_molar_mass() {
+        let f = |p, s| write_fixture(&manifest(p, true), s).0;
+        let mat = f(MATERIAL_PROFILE, SOURCE);
+        let sp_m = manifest(SPECIES_PROFILE, true).replace("fixture-alloy-x", "N2");
+        let sp_s = "frankensim.species-source.v1\nspecies\tN2\t28.01340\tg/mol\tgas\tideal-gas\t100\tkPa\tNASA-ref\n";
+        let sp = write_fixture(&sp_m, sp_s).0;
+        let n2 = write_fixture(&nasa9_manifest("N2"), NASA9_SOURCE).0;
+        let bad_p = NASA9_SOURCE
+            .replace("100\tkPa", "200\tkPa")
+            .replace("100000\tPa", "200000\tPa");
+        let bad = write_fixture(&nasa9_manifest("N2"), &bad_p).0;
+        let dup_s = format!(
+            "{SOURCE}scalar\tmm\tcoupon\tmolar_mass\t28.0134\tg/mol\tconstant\nuncertainty\tmm\tunstated\t-\t-\t-\t-\n"
+        );
+        let dup = f(MATERIAL_PROFILE, &dup_s);
+        let run = |m: &Path, c: &str, p: &str, md: &Path, s: &Path| {
+            let st = MaterialStateId {
+                chemistry: c.into(),
+                phase: p.into(),
+                process: "seed-v1".into(),
+                revision: 0,
+            };
+            bind_material_state(compile_manifest(m).unwrap(), Some(&st), Some(md), Some(s))
+        };
+        let ok = run(&mat, "N2", "gas", &n2, &sp).unwrap();
+        assert!(
+            ok.decisions
+                .iter()
+                .any(|d| d.reason_code == "bound_species_source")
+        );
+        for (m, c, p, md, s, code) in [
+            (
+                &mat,
+                "N2",
+                "gas",
+                &n2,
+                &mat,
+                "species_require_species_source",
+            ),
+            (&mat, "O2", "gas", &n2, &sp, "species_state_mismatch"),
+            (&mat, "N2", "solid", &n2, &sp, "species_state_mismatch"),
+            (&mat, "N2", "gas", &bad, &sp, "species_model_mismatch"),
+            (&dup, "N2", "gas", &n2, &sp, "duplicate_molar_mass_claim"),
+        ] {
+            assert_eq!(run(m, c, p, md, s).unwrap_err().code, code);
+        }
     }
 
     #[test]

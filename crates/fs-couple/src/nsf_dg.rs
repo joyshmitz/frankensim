@@ -112,7 +112,7 @@ pub enum NsfDgError {
     },
     /// Cancellation publishes neither candidate.
     Cancelled,
-    /// Caller-supplied incoming-characteristic bracket contains no sign change.
+    /// Caller-supplied scalar interface bracket contains no sign change.
     NoBracket {
         /// Pressure residual at the caller's two bracket endpoints [Pa].
         residual_pa: [f64; 2],
@@ -125,10 +125,10 @@ pub enum NsfDgError {
         /// Actual pressure residual at each remaining endpoint [Pa].
         residual_pa: [f64; 2],
     },
-    /// Adjacent representable reservoir ghost pressures still straddle a
+    /// Adjacent representable prescribed pressures still straddle a
     /// nonzero pressure residual gap. No physical owner accepts this trial.
     PressureResolution {
-        /// Remaining ghost-pressure offsets from the source reference [Pa].
+        /// Remaining pressure offsets from the source reference [Pa].
         pressure_bracket_pa: [f64; 2],
         /// Actual effort residual at each remaining endpoint [Pa].
         residual_pa: [f64; 2],
@@ -600,9 +600,9 @@ impl<L: Lattice3<27>> NsfDg<L> {
         let step = self.steps + 1;
         let load = &mut self.load;
         let finite = &mut self.finite_reservoir;
-        let frame = solve_characteristic_interval(
+        let frame = solve_scalar_interval(
             &mut self.zone, external_boundary, side, patch, reservoir_states,
-            relation, limits, gate,
+            relation, limits, ScalarInterface::Characteristic, gate,
             |candidate, incoming, evaluation| accept_candidate(
                 candidate, load, finite, side, relation, reference, limits,
                 incoming, control, evaluation, step, gate,
@@ -613,27 +613,41 @@ impl<L: Lattice3<27>> NsfDg<L> {
     }
 }
 
-/// The original safeguarded characteristic solve, shared by acoustic owners.
+#[derive(Clone, Copy)]
+enum ScalarInterface {
+    Characteristic,
+    UniformPressure { bracket_pa: [f64; 2] },
+}
+
+/// Safeguarded scalar interface solve shared by acoustic owners.
 /// Acceptance consumes the final private fluid trial in place; no borrowed
 /// trial escapes the iteration and no rejected proposal publishes fluid state.
 #[allow(clippy::too_many_arguments)]
-fn solve_characteristic_interval<L: Lattice3<27>, T>(
+fn solve_scalar_interval<L: Lattice3<27>, T>(
     zone: &mut NsfGrid3<L>, external_boundary: NsfBoundaryDrive, side: usize,
     patch: [Option<NsfBoundaryDrive>; 2], reservoir_states: &[(usize, NsfOpenState)],
-    relation: DgPortResponse, limits: NsfDgLimits, gate: &CancelGate,
+    relation: DgPortResponse, limits: NsfDgLimits, interface: ScalarInterface,
+    gate: &CancelGate,
     mut accept: impl for<'trial> FnMut(NsfCharacteristicTrial<'trial, L>, f64, usize)
         -> Result<T, NsfDgError>,
 ) -> Result<T, NsfDgError> {
-        let mut bracket = limits.incoming_bracket_m_s;
+        let mut bracket = match interface {
+            ScalarInterface::Characteristic => limits.incoming_bracket_m_s,
+            ScalarInterface::UniformPressure { bracket_pa } => bracket_pa,
+        };
         let mut values = [0.0; 2];
         let mut incoming = bracket[0];
         let mut last_residual = 0.0;
         let mut evaluations = 0;
+        let mut previous_near_endpoint = false;
         for evaluation in 1..=limits.maximum_evaluations {
             poll(gate)?;
             evaluations = evaluation;
             let mut drive = [external_boundary; 2];
-            drive[side] = NsfBoundaryDrive::IncomingCharacteristic(incoming);
+            drive[side] = match interface {
+                ScalarInterface::Characteristic => NsfBoundaryDrive::IncomingCharacteristic(incoming),
+                ScalarInterface::UniformPressure { .. } => NsfBoundaryDrive::PressureOffset(incoming),
+            };
             let candidate = preview_interval(zone, drive, patch,
                 reservoir_states, limits, gate)?;
             let face = coupled_exchange(&candidate, side)?;
@@ -667,19 +681,29 @@ fn solve_characteristic_interval<L: Lattice3<27>, T>(
                 bracket[side] = incoming;
                 values[side] = residual;
             }
-            // A safeguarded secant proposal accelerates the nearly linear
-            // characteristic law. Only a strict interior point is evaluated;
-            // the physical amplitude is never clamped to a bracket endpoint.
+            // Keep the signed bracket. The uniform-pressure equation may take
+            // one near-endpoint secant after a central step. A repeated
+            // near-endpoint proposal falls back to the midpoint so the solver
+            // cannot repeatedly spend fluid trials on a stationary endpoint.
             let proposed = bracket[0] - values[0]
                 * ((bracket[1]-bracket[0]) / (values[1]-values[0]));
-            incoming = if proposed.is_finite()
+            let central = proposed.is_finite()
                 && proposed > bracket[0] + 0.1*(bracket[1]-bracket[0])
-                && proposed < bracket[1] - 0.1*(bracket[1]-bracket[0])
-            { proposed } else { f64::midpoint(bracket[0], bracket[1]) };
+                && proposed < bracket[1] - 0.1*(bracket[1]-bracket[0]);
+            let near_endpoint = !central && !previous_near_endpoint
+                && matches!(interface, ScalarInterface::UniformPressure { .. })
+                && proposed > bracket[0] && proposed < bracket[1];
+            incoming = if central || near_endpoint { proposed }
+                else { f64::midpoint(bracket[0], bracket[1]) };
+            previous_near_endpoint = near_endpoint;
             if incoming <= bracket[0] || incoming >= bracket[1] {
-                return Err(NsfDgError::Resolution {
-                    incoming_bracket_m_s: bracket,
-                    residual_pa: values,
+                return Err(match interface {
+                    ScalarInterface::Characteristic => NsfDgError::Resolution {
+                        incoming_bracket_m_s: bracket, residual_pa: values,
+                    },
+                    ScalarInterface::UniformPressure { .. } => NsfDgError::PressureResolution {
+                        pressure_bracket_pa: bracket, residual_pa: values,
+                    },
                 });
             }
         }

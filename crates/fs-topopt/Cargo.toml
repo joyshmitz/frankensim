@@ -29,8 +29,10 @@ fs-solver = { path = "../fs-solver" }
 fs-solid = { path = "../fs-solid" }
 fs-sparse = { path = "../fs-sparse" }
 fs-spectral = { path = "../fs-spectral" }
+fs-topo = { path = "../fs-topo" }
 
 [dev-dependencies]
+fs-geom = { path = "../fs-geom" }
 fs-rand = { path = "../fs-rand" }
 fs-matdb = { path = "../fs-matdb" }
 fs-evidence = { path = "../fs-evidence" }
@@ -243,4 +245,8 @@ required-features = ["cutfem-marquee"]
 
 [[test]]
 name = "eigenstrain_stress_design_sdf3"
+required-features = ["cutfem-marquee"]
+
+[[test]]
+name = "marquee_elasticity_3d"
 required-features = ["cutfem-marquee"]

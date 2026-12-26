@@ -1,9 +1,19 @@
 #![forbid(unsafe_code)]
-//! Typed dry-contact baseline with explicit caller provenance and refusal boundaries.
+//! Typed dry-contact baseline with explicit provenance and refusal boundaries.
 //!
-//! This crate never queries a material database or upgrades caller input into an admitted claim.
+//! This crate never upgrades caller input into an admitted claim; real `fs-matdb`
+//! cards retain their full query receipts, validity domains, and uncertainty models.
 
 mod contact_response;
+
+/// Frictionless unilateral contact and escape at a finite cantilever edge.
+pub mod flexural_detent;
+
+/// Ordered `fs-matdb` interface/material card bridge and checkpointed dry-tribology sessions.
+pub mod matdb;
+/// Lubrication ladder: Reynolds slider/journal films, Elrod–Adams mass-conserving cavitation,
+/// thermal-viscous `fs-matdb` bridge, mixed/Stribeck load sharing, Hamrock–Dowson EHL, and damage cards.
+pub mod lubrication;
 
 /// Solver-independent finite-patch tangential partial-slip rung.
 pub mod partial_slip;
@@ -11,6 +21,8 @@ pub mod partial_slip;
 pub mod adhesive;
 /// Solver-independent reciprocal Reynolds resistance of deforming thin films.
 pub mod resistive_film;
+/// Whether a driven stick-slip contact starts cleanly, read from the force at the support.
+pub mod release_history;
 /// Exact finite-gap shear from a monotone source viscosity line.
 pub mod journal;
 /// Solver-independent rolling and contour-deformation loss candidates.
@@ -352,7 +364,7 @@ impl TangentialSlip {
         finite_vec(velocity_mps, "slip_velocity")?;
         let speed = stable_norm(velocity_mps, "slip_velocity")?;
         let normal_component = stable_dot(frame.normal, velocity_mps, "slip_normal_component")?;
-        if normal_component.abs() > EPSILON * speed.max(1.0) {
+        if normal_component.abs() > EPSILON * speed {
             return Err(TriboError::NormalSlipComponent { normal_component });
         }
         Ok(Self { velocity_mps })
@@ -544,9 +556,7 @@ impl FrictionLaw {
     /// zero-speed limit `0.2 * 0.011^-0.4` (about 1.215) and the asymptote is 0.
     #[must_use]
     pub fn rosin_woodhouse_galluzzo_2025_eq13() -> Self {
-        const COEFFICIENT: f64 = 0.2;
-        const OFFSET_M_S: f64 = 0.011;
-        const EXPONENT: f64 = 0.4;
+        use rosin_thermal::finite_memory::{COEFFICIENT, EXPONENT, OFFSET_M_S};
         Self::ShiftedPower {
             static_mu: COEFFICIENT * det::pow(OFFSET_M_S, -EXPONENT),
             kinetic_mu: 0.0,
@@ -1152,12 +1162,20 @@ impl DryInterfaceSystemCard {
     ) -> Result<FrictionQueryReceipt, TriboError> {
         self.validate_state(state)?;
         let slip_speed_mps = slip.speed()?;
-        let mismatch = (slip_speed_mps - state.slip_speed_mps).abs();
-        if mismatch > EPSILON * slip_speed_mps.max(state.slip_speed_mps).max(1.0) {
+        if (slip_speed_mps == 0.0) != (state.slip_speed_mps == 0.0) {
             return Err(TriboError::InvalidInput {
                 field: "state.slip_speed_mps",
             });
         }
+        let mismatch = (slip_speed_mps - state.slip_speed_mps).abs();
+        if mismatch > EPSILON * slip_speed_mps.max(state.slip_speed_mps) {
+            return Err(TriboError::InvalidInput {
+                field: "state.slip_speed_mps",
+            });
+        }
+        self.applicability
+            .slip_speed_mps
+            .require_contains(slip_speed_mps, "slip_speed_mps")?;
         let response = self
             .friction_law
             .evaluate(&self.interface, normal_force_n, slip)?;
@@ -1712,6 +1730,13 @@ pub fn flash_temperature_candidate(
     input: FlashTemperatureInput,
 ) -> Result<FlashTemperatureEstimate, TriboError> {
     interface.validate()?;
+    flash_temperature_with_provenance(interface.provenance.clone(), input)
+}
+
+pub(crate) fn flash_temperature_with_provenance(
+    provenance: InputProvenance,
+    input: FlashTemperatureInput,
+) -> Result<FlashTemperatureEstimate, TriboError> {
     let dwell_time_s = match input.exposure {
         FlashExposure::Traverse { length_m, speed_mps } => {
             checked_div(length_m, speed_mps, "flash_dwell_time_s")?
@@ -1771,7 +1796,7 @@ pub fn flash_temperature_candidate(
             dwell_time_s,
             surface_a_heat_flux_w_per_m2,
             surface_b_heat_flux_w_per_m2,
-            provenance: interface.provenance.clone(),
+            provenance,
         },
     ))
 }
@@ -1895,7 +1920,12 @@ impl DissipationStep {
             "dissipation_channels",
         )
         .map_err(|_| TriboError::InvalidDissipationStep { field: "channels" })?;
-        if (channels - self.total_work_j).abs() > EPSILON * self.total_work_j.max(1.0) {
+        let closure_tol = if self.total_work_j == 0.0 {
+            0.0
+        } else {
+            EPSILON * self.total_work_j
+        };
+        if (channels - self.total_work_j).abs() > closure_tol {
             return Err(TriboError::InvalidDissipationStep { field: "closure" });
         }
         Ok(())
@@ -1962,7 +1992,12 @@ impl WorkLedger {
             other_work_j,
             "work_ledger_channels",
         )?;
-        if (channels - dissipated_work_j).abs() > EPSILON * dissipated_work_j.max(1.0) {
+        let closure_tol = if dissipated_work_j == 0.0 {
+            0.0
+        } else {
+            EPSILON * dissipated_work_j
+        };
+        if (channels - dissipated_work_j).abs() > closure_tol {
             return Err(TriboError::InvalidDissipationStep {
                 field: "ledger_closure",
             });
@@ -1972,6 +2007,39 @@ impl WorkLedger {
         self.surface_b_heat_j = surface_b_heat_j;
         self.other_work_j = other_work_j;
         Ok(())
+    }
+
+    pub(crate) fn from_checked_totals(
+        dissipated_work_j: f64,
+        surface_a_heat_j: f64,
+        surface_b_heat_j: f64,
+        other_work_j: f64,
+    ) -> Result<Self, TriboError> {
+        nonnegative_finite(dissipated_work_j, "dissipated_work_j")?;
+        nonnegative_finite(surface_a_heat_j, "surface_a_heat_j")?;
+        nonnegative_finite(surface_b_heat_j, "surface_b_heat_j")?;
+        nonnegative_finite(other_work_j, "other_work_j")?;
+        let channels = checked_add(
+            checked_add(surface_a_heat_j, surface_b_heat_j, "work_ledger_channels")?,
+            other_work_j,
+            "work_ledger_channels",
+        )?;
+        let closure_tol = if dissipated_work_j == 0.0 {
+            0.0
+        } else {
+            EPSILON * dissipated_work_j
+        };
+        if (channels - dissipated_work_j).abs() > closure_tol {
+            return Err(TriboError::InvalidDissipationStep {
+                field: "ledger_closure",
+            });
+        }
+        Ok(Self {
+            dissipated_work_j,
+            surface_a_heat_j,
+            surface_b_heat_j,
+            other_work_j,
+        })
     }
 }
 

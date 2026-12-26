@@ -356,12 +356,20 @@ bindings; it runs no solves and admits no scenarios itself.
   uniform temperatures and regional enthalpies; pre-v15 payloads declaring
   regional initialization refuse. Actual heat exchange, conductivity-domain
   checks and conservation remain execution responsibilities.
-- `FSIM_VERSION = 15`. Readers refuse other versions
+- `FSIM_VERSION = 18`. Readers refuse other versions
   (`fsim-unsupported-version`); `migrate_envelope` is the only path from an
   older envelope, applies a registered `MigrationRule`, and returns a
-  `ProjectMigrationReceipt` (old/new hashes + rule, `verifies()`). The
-  registered rules preserve released v1–v6 inputs through named optional
-  accretions; a synthetic version-0 proof rule also exercises the machinery.
+  `ProjectMigrationReceipt` (old/new hashes + rule, `verifies()`). Version 18
+  adds the optional `(scenario-assembly ...)` section lowering to `Scenario`,
+  `AssemblyInput` / frozen v2 `AssemblyDescription`, and optional `Performance`
+  via `MigrationRule::ScenarioAssemblyV18`. After field validation, declared
+  assemblies must lower successfully. Performance validation uses the same
+  bounded MIDI importer as lowering, so malformed files and notes outside
+  the configuration chart refuse even when the hex is well formed. The
+  input limit is 65,536 decoded bytes. Pre-v18 payloads declaring
+  `(scenario-assembly ...)` refuse migration. The registered rules preserve
+  released v1–v17 inputs through named optional accretions; a synthetic
+  version-0 proof rule also exercises the machinery.
 - The defaultable fields are exactly two, and every applied default is
   receipted: power-row `duty` (`1.0`, continuous dissipation is the
   conservative assumption) and a declared fan curve's `min-flow` (the
@@ -813,3 +821,15 @@ projects. Static coordinates replaced by an authored history refuse as random
 inputs; other inputs, including the retained convection coefficient, remain
 available. Structural admission does not validate the physical data or imply
 a continuous-time extremum or a derivative of the scheduled trajectory.
+
+## No-Silent-Defaults Policy Registry (bead frankensim-extreal-program-f85xj.17.7)
+
+- `DefaultPolicyEntry`, `ADMITTED_DEFAULTS`, `lookup_default_policy(field)`, and
+  `audit_default_receipts(defaults)` define the exhaustive closed set of
+  project fields eligible for lenient-mode receipted defaults
+  (`power.dissipation[*].duty` and `cooling.fans[*].curve.min-flow`).
+- Strict parsing (`parse_sexpr` / `parse_json`) refuses every applied default
+  with `fsim-default-in-strict-mode`; `audit_default_receipts` fails closed on
+  any unregistered field (`project-unregistered-default`) or blank/tampered
+  receipt (`project-malformed-default-receipt`).
+- Conformance test: `tests/project.rs::g0_no_silent_defaults_doctrine_registry_refusal_battery_and_sloppy_repair`.

@@ -1,0 +1,368 @@
+// A kinematic portrait in the same frame as the two arms. The form is
+// illustrative. No head or fabric dynamics enter a contact force.
+import * as T from "three";
+import {Surface} from "../celloHands";
+import study from "../../../../data/anatomy/human/study-head.tsv?raw";
+
+const V=T.Vector3;
+type Vec=T.Vector3;
+const {sin,cos,PI,abs}=Math;
+const {smoothstep:step,lerp}=T.MathUtils;
+
+export type Seat={
+  left:Vec;right:Vec;up:Vec;
+  jaw:Vec;crown:Vec;look:Vec;
+  bearing:{point:Vec;normal:Vec};
+  /** An upright player's coat hangs straight, is lit to its hem, and ends this far above the shoulders' level [mm, negative].
+   *  Without it the coat leans over a raised knee and is lost in the shade of an instrument. */
+  hem?:number;
+  /** Where the collar sits, towards the player's right [mm]. By default it leans 29 mm towards a raised left shoulder. */
+  throat?:number;
+};
+type Shoulders={left:{shoulder:Vec;elbow:Vec};right:{shoulder:Vec;elbow:Vec}};
+
+function surface(parent:T.Group,name:string,p:number[],c:number[],faces:number[],roughness:number){
+  const g=new T.BufferGeometry();
+  g.setAttribute("position",new T.Float32BufferAttribute(p,3));
+  g.setAttribute("color",new T.Float32BufferAttribute(c,3));
+  g.setIndex(faces);
+  g.computeVertexNormals();
+  const m=new T.Mesh(g,new T.MeshStandardMaterial({vertexColors:true,roughness,side:T.DoubleSide}));
+  m.castShadow=m.receiveShadow=true;
+  m.name=name;
+  parent.add(m);
+  return m;
+}
+
+function portrait(parent:T.Group,{jaw,crown,look,throat=-29}:Seat,frame:T.Matrix4){
+  // Local left, posterior, superior. Fit the jaw patch, then rotate
+  // about that point rather than about the centre of the head.
+  const up=crown.clone().normalize(),left=up.clone().cross(look).normalize();
+  const back=up.clone().cross(left);
+  const rows=study.trimEnd().split("\n");
+  const data=(i:number)=>rows[i]!.split("\t");
+  const start=rows.findIndex(r=>r.startsWith("vertices\t"))+1;
+  const end=start+Number(data(start-1)[1]);
+  const p:number[]=[],c:number[]=[],faces:number[]=[],wash:number[]=[];
+  const color=new T.Color();
+  const chin=new V(.021,-.112,.151);
+  const rotation=new T.Matrix4().makeBasis(left,back,up);
+  const neckFrame=frame.clone().invert(),point=new V();
+  for(let i=start;i<end;i++){
+    const [x,y,z,rgb]=data(i);
+    const h=Number(z)*.0001;
+    point.set(Number(x)*.0001,Number(y)*.0001,h).sub(chin).applyMatrix4(rotation).add(jaw);
+    // Bend the lower neck into the collar, leaving the jaw fixed.
+    if(h<.166){
+      const t=(1-step(h,.108,.166))*step(Number(y),-880,-640);
+      point.applyMatrix4(neckFrame);
+      const a=Math.atan2(point.x-.001*throat-.003,point.y+.009);
+      point.x=lerp(point.x,.001*throat+.053*sin(a),t);
+      point.y=lerp(point.y,.008+.054*cos(a),t);
+      point.z=lerp(point.z,.096+(h-.093)*1.53,t);
+      point.applyMatrix4(frame);
+    }
+    point.toArray(p,p.length);
+    color.setHex(parseInt(rgb!,16)).toArray(c,c.length);
+    // Trim the neutral cast where the neck opens to the muscle layer.
+    // Keep the underside of the jaw over the chin rest.
+    const ink=.19+.81*color.r;
+    const edge=step(h,.13,.185);
+    wash.push(.51*ink,.52*ink,.46*ink,edge);
+  }
+  for(let i=end+1;i<rows.length;i++){
+    const f=data(i);
+    faces.push(Number(f[0]),Number(f[1]),Number(f[2]));
+  }
+  const face=surface(parent,"Portrait",p,c,faces,.59);
+  const head=new T.BufferGeometry();
+  for(const key of ["position","normal"])head.setAttribute(key,face.geometry.getAttribute(key));
+  head.setIndex(face.geometry.index);
+  head.setAttribute("color",new T.Float32BufferAttribute(wash,4));
+  const outline=new T.Mesh(head,new T.MeshStandardMaterial({
+    roughness:.84,vertexColors:true,alphaTest:.11
+  }));
+  outline.name="Jaw and head contour";
+  parent.add(outline);
+  const landmark=(x:number,y:number,z:number)=>
+    new V(x,y,z).multiplyScalar(.001).sub(chin).applyMatrix4(rotation).add(jaw);
+  return {face,outline,landmark};
+}
+
+export function playerTorso(parent:T.Group,seat:Seat){
+  const root=new T.Group();
+  parent.add(root);
+  root.name="Shoulder study";
+  // Cut flat panels in the chest frame, in mm. A raised shoulder lifts
+  // the outside of the jacket but leaves the collar on the neck.
+  const right=seat.right.clone().sub(seat.left).normalize();
+  const front=seat.up.clone().cross(right).normalize();
+  const up=right.clone().cross(front);
+  const origin=seat.left.clone().lerp(seat.right,.5);
+  const {face,outline,landmark}=portrait(root,seat,new T.Matrix4().makeBasis(right,front,up).setPosition(origin));
+  const drawStudy=girdle(root,origin,right,front,up,seat.up,landmark);
+  let dress:ReturnType<typeof tailor>|undefined;
+  return (pose?:Shoulders,layer:"skin"|"bones"|"tendons"="skin")=>{
+    root.visible=!!pose;
+    if(!pose)return;
+    face.visible=layer==="skin";
+    outline.visible=!face.visible;
+    if(face.visible)dress??=tailor(root,seat,origin,right,front,up);
+    dress?.(face.visible?pose:undefined);
+    drawStudy(face.visible?undefined:pose,layer==="tendons");
+  };
+}
+
+// Attach the neck to the same head landmarks used by the outer surface.
+// Origins and insertions follow NBK532881 (sternocleidomastoid), NBK518994
+// (trapezius) and NBK525991 (pectoralis). Thickness, curvature and the
+// exposed extent are illustrative. Loads are only available in the hands.
+function girdle(root:T.Group,origin:Vec,right:Vec,front:Vec,up:Vec,vertical:Vec,
+                head:(x:number,y:number,z:number)=>Vec){
+  const bones=new T.Group();
+  root.add(bones);
+  const s=new Surface(bones,.66,true,false,0xffffff,1950);
+  const tissue=new Surface(root,.61,false,true,0xffffff,3600);
+  const at=(x:number,y:number,z:number)=>origin.clone()
+    .addScaledVector(right,x*.001).addScaledVector(front,y*.001).addScaledVector(up,z*.001);
+  const between=(a:Vec,b:Vec,t:number)=>a.clone().lerp(b,t);
+  const ivory=0xead4b5,disc=0x8fb5b8;
+  const atlas=head(0,2,177);
+  const spine=(t:number)=>between(at(-11,-53,22),atlas,t)
+    .addScaledVector(front,.026*sin(PI*t));
+  const hyoid=head(0,-59,129);
+  {
+    s.begin();
+    // Recess the column behind the anterior neck. The transverse
+    // processes run laterally, the spinous processes posteriorly.
+    for(let j=-5;j<7;j++){
+      const t=j/7,point=(f:number)=>j<0?at(-11,-53+1.7*j,22+24*(j+f)):spine(t+f/7);
+      const a=point(0),b=point(.79),p=point(.4);
+      const w=.016-.00055*j,alpha=.8*step(j,-6,-2);
+      const base=(h:number)=>p.clone().addScaledVector(front,-h);
+      s.tube([[a,w,.012,.73,alpha],[point(.18),w*.89,.01,.65,alpha],
+        [point(.62),w*.91,.01,.74,alpha],[b,w,.013,.81,alpha]],right,ivory,14);
+      if(j<6)s.tube([[b,w*.94,.011,.7,alpha],[point(1),w*.94,.011,.68,alpha]],right,disc,14);
+      s.tube([[base(.007),w*.9,.009,.8,alpha],[base(.021),w*.72,.008,.6,alpha],
+        [base(.043).addScaledVector(up,-.009),.003,.004,.77,alpha]],right,ivory,10);
+      for(const k of [-1,1])s.tube([[base(.012),.009,.009,.55,alpha],
+        [base(.016).addScaledVector(right,k*(w+.012)),.004,.004,.8,alpha]],up,ivory,9);
+    }
+    // The hyoid turns with the jaw. Its greater horns run posteriorly.
+    for(const side of [-1,1])s.tube([[hyoid,.004],[head(-side*12,-57,130),.004],
+      [head(-side*17,-48,131),.0025],[head(-side*18,-31,134),.002]],up,ivory,10);
+    s.finish();
+  }
+  return (pose:Shoulders|undefined,muscle:boolean)=>{
+    bones.visible=!!pose;
+    tissue.begin();
+    if(!pose||!muscle){tissue.finish();return}
+    const lateral=pose.right.shoulder.clone().sub(pose.left.shoulder).normalize();
+    const anterior=vertical.clone().cross(lateral).normalize();
+    const sternum=between(pose.left.shoulder,pose.right.shoulder,.5)
+      .addScaledVector(anterior,.086).addScaledVector(vertical,-.019);
+    for(const side of [-1,1]){
+      const {shoulder,elbow}=side<0?pose.left:pose.right;
+      const clavicle=(f:number)=>between(sternum,shoulder,f)
+        .addScaledVector(vertical,.044*f*f).addScaledVector(anterior,.013*sin(2*PI*f));
+      const mastoid=head(-side*59,-18,199);
+      // Deep to the long strap, the anterior and middle scalenes
+      // spread from the first rib onto the transverse processes
+      // (NBK544222). Match the same ellipse drawn in clavicles().
+      for(const middle of [true,false]){
+        const t=middle?.59:.39;
+        const arc=.19+t*(PI-.37),z=-.015+.032*t-.012*sin(PI*t);
+        const rib=sternum.clone().addScaledVector(lateral,side*.064*sin(arc))
+          .addScaledVector(vertical,z).addScaledVector(anterior,.073*(cos(arc)-1)-.17*z);
+        for(const j of (middle?[0,2,4,6]:[1,2,3,4])){
+          const upper=spine((j+.4)/7).addScaledVector(right,side*(.028-.00055*j))
+            .addScaledVector(front,middle?-.018:-.010);
+          const swell=between(rib,upper,.29).addScaledVector(right,side*.006);
+          tissue.tube([[rib,.006,.004,.69],[swell,.011,.009,.83],
+            [between(swell,upper,.63),.009,.007,.79],[upper,.004,.003,.54]],
+            right,middle?0x90342a:0xab4333,10);
+        }
+      }
+      // The sternohyoid sits either side of midline (NBK539726).
+      const low=sternum.clone().addScaledVector(lateral,side*.013).addScaledVector(anterior,-.008);
+      const high=head(-side*8,-57,129);
+      tissue.tube([[low,.008,.003,.67],[between(low,high,.3),.009,.005,.89],
+        [between(low,high,.72),.008,.005,.82],[high,.006,.002,.66]],lateral,0xac4d3a,12);
+      // Two separated heads become a continuous strap under the ear.
+      for(const lower of [true,false]){
+        const base=clavicle(lower?.093:.27);
+        const along=(t:number)=>between(base,mastoid,t)
+          .addScaledVector(right,side*(lower?.009:.017)*sin(PI*t))
+          .addScaledVector(front,.006*sin(PI*t));
+        const end=lower?.17:.12;
+        tissue.tube([[base,.004,.003,.77],[along(end),lower?.004:.012,.004,.9]],
+          right,ivory,12);
+        tissue.tube([[along(end-.02),lower?.004:.011,.003,.89],
+          [along(.33),.013,.007,.91],[along(.63),.014,.008,1],
+          [along(.89),.009,.005,.87],[mastoid,.005,.003,.8]],
+          right,lower?0xaa4837:0x97362e,18);
+      }
+      // The upper trapezius descends to the lateral clavicle. Blend
+      // the middle fibres into the scapular spine as the arm rises.
+      for(let j=0;j<5;j++){
+        const u=j/4;
+        const from=between(head(-side*19,37,201),at(-9,-99,-57),u);
+        const end=clavicle(.84+.10*sin(PI*u)-.16*u)
+          .addScaledVector(front,-.006-.057*u).addScaledVector(up,-.019*u);
+        const along=(t:number)=>between(from,end,t)
+          .addScaledVector(up,-.043*(1-u)*sin(PI*t))
+          .addScaledVector(front,-.024*sin(PI*t));
+        tissue.tube([[from,.017,.003,.48],[along(.25),.029,.009,.67],
+          [along(.53),.026,.011,.89],[along(.78),.018,.009,.96],
+          [end,.012,.004,.75]],up,j%2?0xa14838:0x92372d,14);
+      }
+      // Fan into the moving humerus. The superior fibres follow
+      // the clavicle, the lower ones come off the costal cartilages.
+      for(let j=0;j<8;j++){
+        const f=j/7;
+        const start=j<2?clavicle(.38-.22*j).addScaledVector(up,-.008)
+          :sternum.clone().addScaledVector(lateral,side*.019).addScaledVector(vertical,-.021*(j-1))
+            .addScaledVector(anterior,.004*(j-1));
+        const end=between(shoulder,elbow,.29-.13*f).addScaledVector(front,.016);
+        const along=(t:number)=>between(start,end,t)
+          .addScaledVector(front,(.025+.016*f)*sin(PI*t))
+          .addScaledVector(up,-.011*sin(PI*t));
+        const a=1-.41*f*f;
+        tissue.tube([[start,.009,.003,.66*a],[along(.16),.015,.007,.83*a],
+          [along(.4),.014,.011,.98*a],[along(.67),.012,.009,.94*a],
+          [along(.84),.006,.005,.77*a]],up,j%2?0xab4939:0x963c31,14);
+        tissue.tube([[along(.82),.006,.004,.86*a],[end,.0035,.002,.74]],up,ivory,10);
+      }
+    }
+    tissue.finish();
+  };
+}
+
+function tailor(root:T.Group,seat:Seat,origin:Vec,right:Vec,front:Vec,up:Vec){
+  const p:number[]=[],c:number[]=[],faces:number[]=[],weights:number[]=[];
+  const point=new V(),color=new T.Color(),relative=new V();
+  const {point:contact,normal}=seat.bearing;
+  const n=normal.clone().normalize(),upright=seat.hem!==undefined,hem=seat.hem??-690,collar=seat.throat??-29;
+  function vertex(x:number,y:number,z:number,tint:number,shade=1){
+    // The rib cage turns under the fixed neck. Draw the material over
+    // the raised clavicle up to the tangent at the support footprint.
+    const lean=upright?0:Math.min(0,z)*(.12+.25*(1-step(z,-422,-39)));
+    point.copy(origin).addScaledVector(right,.001*(x+lean)).addScaledVector(front,.001*y).addScaledVector(up,.001*z);
+    relative.copy(point).sub(contact);
+    const d=relative.dot(n),r=relative.addScaledVector(n,-d).length();
+    const lift=step(y,0,53)*step(z,-42,43)*(1-step(r,.017,.113));
+    const excess=d+.00009+.7*r*r;
+    point.addScaledVector(n,-excess*lift-Math.max(0,excess)*(1-lift)*(1-step(r,.057,.11)));
+    point.toArray(p,p.length);
+    const fade=upright?1:step(z,-475,-188);
+    color.setHex(tint).multiplyScalar(shade*fade).toArray(c,c.length);
+    weights.push(Math.sign(x)*step(abs(x),56,163)*step(z,-204,-36)*(1-lift));
+  }
+  function panel(n:number,m:number,fn:(u:number,v:number)=>void,reverse=false){
+    const offset=p.length/3;
+    for(let i=0;i<=n;i++)for(let j=0;j<=m;j++){
+      fn(i/n,j/m);
+      if(!i||!j)continue;
+      const d=offset+i*(m+1)+j,a=d-m-2;
+      if(reverse)faces.push(a,d,d-1,a,a+1,d);
+      else faces.push(a,d-1,d,a,d,a+1);
+    }
+  }
+  const wool=0x192629,satin=0x131c20,linen=0xeee3cc;
+  // Half sections from waist to clavicle.
+  const cuts=[
+    [-690,190,127],[-388,168,109],[-265,166,104],[-181,172,103],[-126,180,106],
+    [-64,187,104],[-31,195,103],[19,209,102],[49,206,100],[67,186,97],
+    [79,149,90],[97,99,82],[128,76,72]
+  ];
+  function at(z:number,k:number){
+    const i=cuts.findIndex(r=>r[0]!>=z);
+    if(i<=0)return cuts[i===0?0:cuts.length-1]![k]!;
+    const a=cuts[i-1]!,b=cuts[i]!;
+    return lerp(a[k]!,b[k]!, (z-a[0]!)/(b[0]!-a[0]!));
+  }
+  function fold(x:number,z:number){
+    const t=z+x*.33;
+    const flank=step(abs(x),57,148);
+    const crease=(1-step(z,-180,-45))*step(z,-450,-240);
+    return flank*(1.2*sin(t*.037)*sin(x*.04-z*.052)+1.6*sin(z*.066+x*.031)
+      +crease*3.4*sin(.06*(t+.0018*x*x)));
+  }
+  function bib(z:number){return 57*step(z,-221,65)}
+  function depth(x:number,z:number){
+    return at(z,2)*Math.pow(Math.max(0,1-(abs(x)/at(z,1))**2.4),.47);
+  }
+  function throat(z:number){return collar*step(z,-40,130)}
+  for(const side of [-1,1]){
+    panel(92,64,(u,v)=>{
+      const z=lerp(hem,127,1-(1-u)**1.6),w=at(z,1),s=bib(z);
+      const a=lerp(Math.asin(s/w),PI,v);
+      const x=side*w*sin(a),y=cos(a),f=fold(x,z);
+      const seam=1-.22*(1-step(abs(x),1,5));
+      vertex(throat(z)+x,Math.sign(y)*depth(x,z)+f,z,wool,seam*(.94+.046*f-.1*step(z,-92,46)*step(abs(x),120,185)));
+    },side<0);
+    // A turned-over satin facing. Pull the notch towards the sleeve.
+    panel(102,20,(u,v)=>{
+      const z=lerp(-258,105,u);
+      const notch=1-.33*step(z,2,23)*(1-step(z,23,27));
+      const w=(14+64*step(z,-258,6)-53*step(z,28,105))*notch;
+      const x=side*(bib(z)-4+w*v);
+      vertex(throat(z)+x,depth(x,z)+4+6*sin(v*PI)+.5*fold(x,z),z,satin,
+        .7+.33*sin(PI*v)+.38*step(v,.94,1));
+    },side>0);
+  }
+  // Pleated shirt and collar, the two ends folded down into the lapel.
+  panel(48,48,(u,v)=>{
+    const z=lerp(-245,110,u),x=(v*2-1)*(bib(z)+1);
+    const pleat=step(abs(x),9,13);
+    vertex(throat(z)+x,depth(x,z)+1.5+.7*cos(x*.79)*pleat,z,linen,
+      (.85+.08*cos(x*.79)*pleat)*(.8+.2*step(abs(x),8,11))*(1-.48*step(z,27,69)));
+  });
+  for(const z of [-222,-102,-54,-6,42]){
+    const coat=z<-200,r=coat?10:5;
+    panel(10,24,(u,v)=>{
+      const a=2*PI*v,b=(u-.5)*PI,x=r*cos(b)*sin(a)+(coat?6:0);
+      const h=z+r*cos(b)*cos(a);
+      vertex(throat(z)+x,depth(x,h)+(coat?10:3)+3*sin(b),h,
+        !coat&&u>.45&&u<.71?0xa88d5d:0x090e12,.82+.18*sin(b));
+    });
+  }
+  panel(16,84,(u,v)=>{
+    const a=lerp(-PI,PI,v),r=lerp(78,63,u);
+    vertex(collar+r*sin(a),8+r*cos(a),100+u*42,linen,.65+.3*u);
+  });
+  for(const s of [-1,1]){
+    panel(16,24,(u,v)=>{
+      const x=lerp(9+21*u,63-8*u,v);
+      const z=lerp(132-7*v,53+53*v,u);
+      vertex(throat(z)+s*x,depth(x,z)+5+4*sin(v*PI),z,linen,.93+.07*v);
+    },s<0);
+    panel(32,28,(u,v)=>{
+      const x=12+43*u,z=87+(2*v-1)*(12+16*u);
+      vertex(collar+5+s*x,119+6*sin(PI*u)+cos(4*PI*v)*(5-u*3)-.18*x,z,0x10161b,.8+.3*sin(v*2*PI));
+    },s<0);
+  }
+  panel(18,16,(u,v)=>{
+    const x=2*v-1,h=2*u-1;
+    vertex(collar+5+12*x,124+6*(1-x*x)-3*h*h,87+14*h,0x111c21);
+  });
+  const jacket=surface(root,"Evening coat",p,c,faces,.73);
+  const attr=jacket.geometry.getAttribute("position");
+  const dl=new V(),dr=new V();
+  return (pose?:Shoulders)=>{
+    jacket.visible=!!pose;
+    if(!pose)return;
+    if(point.subVectors(pose.left.shoulder,seat.left).equals(dl)
+      &&point.subVectors(pose.right.shoulder,seat.right).equals(dr))return;
+    dl.subVectors(pose.left.shoulder,seat.left);
+    dr.subVectors(pose.right.shoulder,seat.right);
+    for(let i=0;i<weights.length;i++){
+      const w=weights[i]!;
+      if(w===0)continue;
+      point.fromArray(p,3*i).addScaledVector(w>0?dr:dl,abs(w));
+      attr.setXYZ(i,point.x,point.y,point.z);
+    }
+    attr.needsUpdate=true;
+    jacket.geometry.computeVertexNormals();
+  };
+}

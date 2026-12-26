@@ -16,8 +16,6 @@
 //! (exercised here via a dev-dependency in conformance tests).
 
 pub mod acoustic;
-/// Reduced physical sources lowered to the common acoustic descriptions.
-pub mod reed_source;
 pub mod bc;
 pub mod design;
 pub mod ensemble;
@@ -27,6 +25,7 @@ mod flux;
 pub mod frame;
 pub mod gesture;
 pub mod ir;
+pub mod kitchen;
 pub mod payload;
 pub mod performance;
 #[cfg(feature = "rans-rung")]
@@ -37,12 +36,18 @@ pub mod rans_card;
 pub mod rans_solver;
 #[cfg(feature = "rans-rung")]
 pub mod rans_validation;
-pub mod scenario;
+/// Reduced physical sources lowered to the common acoustic descriptions.
+pub mod reed_source;
 mod sample;
 /// Executable samples of the existing typed scalar payloads.
 pub mod scalar;
+pub mod scenario;
 pub mod sensor;
 pub mod signal;
+/// Geometry-bound spatial scalar, vector, and tensor boundary-condition fields,
+/// normalization certificates, chart-seam checks, moving-boundary transforms,
+/// conservative transfer, and solver-facing admitted tokens (bead `frankensim-sj31i.40`).
+pub mod spatial_bc;
 /// Executable Cartesian samples of the existing typed tensor payloads.
 pub mod tensor;
 /// Executable Cartesian samples of the existing typed vector payloads.
@@ -56,8 +61,8 @@ pub use acoustic::{
 };
 pub use bc::{BcKind, BcValue, BoundaryCondition, Compat, Physics};
 pub use ensemble::{
-    DEFAULT_REALIZATION_BUDGET, Realization, RealizationBudget, SpectralDiscretization, SpectrumModel,
-    StochasticEnsemble,
+    DEFAULT_REALIZATION_BUDGET, Realization, RealizationBudget, SpectralDiscretization,
+    SpectrumModel, StochasticEnsemble,
 };
 pub use entity::{
     Binding, BindingRow, BindingTable, ContactSide, Correspondence, DEFAULT_ENTITY_BUDGET, Datum,
@@ -210,6 +215,11 @@ impl std::error::Error for ScenarioError {}
 /// Generic scenario-bound physical assembly descriptions and shared parameter paths.
 pub mod assembly;
 pub use assembly::{
-    AssemblyBudget, AssemblyDescription, AssemblyError, AssemblyInput, ConfigurationState,
-    ParameterKey, ParameterPath, StateProvenance,
+    ASSEMBLY_DESCRIPTION_ARTIFACT_KIND, ASSEMBLY_DESCRIPTION_SCHEMA_VERSION,
+    AssemblyAttachmentReceipt, AssemblyAttachmentRule, AssemblyBudget, AssemblyDescription,
+    AssemblyError, AssemblyInput, AssemblyMigrationReceipt, AssemblyMigrationRule,
+    ConfigurationState, LEGACY_ASSEMBLY_DESCRIPTION_SCHEMA_VERSION, MigratedAssembly, ParameterKey,
+    ParameterPath, SECTION_DRAFT_AERO, SECTION_DRAFT_ASSEMBLY, SECTION_DRAFT_MECHANICS,
+    SECTION_DRAFT_NUCLEAR,
+    StateProvenance,
 };

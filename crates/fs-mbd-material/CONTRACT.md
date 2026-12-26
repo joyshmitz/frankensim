@@ -1,8 +1,74 @@
 # fs-mbd-material
 
+## Purpose and layer
+
 L3 composition boundary from immutable material data and volume geometry to
 `fs-mbd::articulated::SpatialInertia`. The numerical `fs-mbd` owner remains
 independent of material databases; no replacement dynamics solver is introduced.
+
+## Public types and semantics
+
+The `resolve_body` function resolves one or more material regions into the
+original rigid-body inertia representation.
+`VolumeMoments` carries the geometry integrals used in that construction.
+The source-bound bindings below reuse those owners in native dynamics.
+
+## Invariants
+
+Regions partition the represented mass. Sources remain attached to resolved
+state, and tensor combination preserves the specified frame and centroid.
+Physical store changes and spatial motion remain separate ledger terms.
+
+## Error model
+
+`MaterialInertiaError` covers invalid geometry/material admission and
+inertia assembly. Coupled surfaces add their own source, solve and budget
+refusals and retain accepted state when a candidate fails.
+
+## Determinism class
+
+Unique region keys fix the inertia reduction order. Trajectory replay also
+depends on the chosen solver, source histories and numerical controls.
+
+## Cancellation behavior
+
+Checkpointed geometry and dynamics paths poll the supplied gate. The
+spacing of checkpoints depends on the operation.
+
+## Unsafe boundary
+
+Unsafe Rust is denied by the crate root.
+
+## Feature flags
+
+`hydrostatic-equilibrium`, `dissipative-coupling`,
+`electrothermal-coupling`, `thermoelastic-coupling` and `flexcomp-deformables`
+enable their respective solver-backed composition surfaces (`flexcomp-deformables`
+exposes `flexcomp_lower::{mjcf_flexcomp_to_grid_spec, mjcf_flexcomp_to_direct_solid_spec,
+compile_mjcf_flexcomp, compile_mjcf_flexcomp_with_meshes, compile_mjcf_document_flexcomps,
+mjcf_flexcomp_to_shell_spec, mjcf_flexcomp_to_shell_spec_with_meshes, compile_mjcf_flexcomp_shell,
+compile_mjcf_flexcomp_shell_with_meshes, CompiledMjcfFlexComp, compile_mjcf_flexcomp_any,
+compile_mjcf_flexcomp_any_with_meshes, compile_mjcf_document_flexcomps_any}`
+lowering 3D MJCF `<flexcomp dim="3" type="grid|box|direct|mesh">` grids, inline tetrahedral meshes,
+and star-shaped `<asset><mesh>` + `origin` solids into `CompiledFlexCompSolid` (with K4
+isochoric 3D stretch plasticity from `<elasticity yield="..."/>`) and 2D
+`<flexcomp dim="2" type="grid|square|box|ellipsoid|cylinder|disc|direct|mesh">` shells into `CompiledFlexCompShell`
+(including watertight zero-pole-singularity closed manifold `box`/`ellipsoid`/`cylinder` shells ready for K7 pneumatic cavity gas, circular/elliptical `disc` membranes, `scale` on `direct`, H1 $CR_1$ bending + K2 crease plasticity from `<elasticity yield="..."/>` + K3 `EdgeTriMesh` + K6 persistent AL contact
++ L8 dynamic BVH refit/self-collision) with exact pose composition, 2D and 3D MuJoCo `GridID` pins,
+and conserved total mass.
+
+## Conformance tests
+
+`tests/body.rs` checks independent volume and inertia references.
+`tests/heated_mechanism.rs` and `tests/rotor_kinetics.rs` exercise
+source-bound trajectories, original histories and thermal coupling.
+
+## No-claim boundaries
+
+Rigidity, geometry coverage and the applicability and uncertainty of
+material sources remain model and caller obligations.
+
+## Rigid body resolution
 
 `resolve_body` requires a unique key, volume moments, material card, complete
 state point and source selection for every region. Only density is required.
@@ -2565,3 +2631,40 @@ observer, conduction/boundary admission, material temperature law and numerical
 rotor/pHS/math owners. Only unrelated runtime/assembly and unused thermal entry
 adapters are omitted. DSR/RCH are unavailable; no full-workspace or DSR gate,
 measured-material validation or coupled passivity certificate is claimed.
+
+
+## Contact-Footprint Enthalpy and Reversible Shear Transport (`contact_footprint`)
+
+Added for bead `frankensim-m9s9n` (`crates/fs-mbd-material/src/contact_footprint.rs`,
+`tests/contact_footprint_transport.rs`).
+
+### Composition and Physics
+- Attaches conserved thermal enthalpy (via `fs_thermal::enthalpy::DepositionSimulation`,
+  `ContactPatchUpdate`, and `DepositionObserver`) and two-region reversible tangential
+  shear strain (via `fs_tribo::partial_slip::PartialSlipLaw`) directly to material cells
+  on both moving solids (`SolidSide::A` and `SolidSide::B`), supporting both
+  `TrackTopology::Open` strips and `TrackTopology::PeriodicLoop` returning belts/rotors.
+- Computes canonical geometric overlap maps across contact birth, translation,
+  splitting, merging, periodic wrap-around, and lift-off via caller-declared
+  `MaterialVelocityStationMap`s and disjoint `ContactFootprintSegment`s.
+- Updates cross-body thermal contact links atomically via `replace_contact_patches`,
+  preserving exact exposed-area accounting and internal longitudinal conduction.
+- Evaluates temperature-dependent Coulomb friction (`FrictionTemperatureLaw`) from
+  material-point `fs-thermal` temperatures and closes the global First-Law energy
+  balance `(Delta H + Delta E_el + D_num) - (W_mech + Q_ext_ambient) = 0` to machine
+  precision by routing exact non-negative pre-contact series-spring mismatch heat
+  (`Q_mismatch >= 0`), sub-cell convex merge/remap variance heat (`Q_remap >= 0`),
+  optional free-surface relaxation heat (`Q_free_relax >= 0`), and microslip friction
+  heat (`Q_friction >= 0`) directly into the owning material cells while reporting
+  `fs-tribo` backward-Euler numerical dissipation separately.
+
+### Explicit No-Claim Boundaries
+- One-dimensional along-track material coordinates (`s`) with uniform contact width `w`
+  and declared active thermal layer depth `d` per solid; no 3-D subsurface depth mesh
+  or thermoelastic normal-pressure feedback is claimed.
+- First-order operator splitting within each step (start-of-step temperatures drive
+  friction; `fs-thermal` handles exact CFL substepping); time and mesh accuracy require
+  independent `(dt, N)` refinement.
+- All caloric laws, thermal conductivities, contact resistances, compliance splits,
+  heat partitions, and friction-temperature laws are caller-declared inputs; zero
+  waveform/audio targets or empirical output fitting are present.

@@ -30,10 +30,14 @@ fn goal_model(config: Config) -> String {
     let (objective, unit) = objective_metadata(config.goal);
     let (kind, compliance_limit, volume_limit) = match config.goal {
         AffineLoadSpaceDesignGoal3::WorstCompliance { volume_limit } => (
-            "worst-compliance", "null".into(), format!("{volume_limit:.17e}"),
+            "worst-compliance",
+            "null".into(),
+            format!("{volume_limit:.17e}"),
         ),
         AffineLoadSpaceDesignGoal3::MinimumMaterial { .. } => (
-            "minimum-material", format!("{:.17e}", config.cap_j), "null".into(),
+            "minimum-material",
+            format!("{:.17e}", config.cap_j),
+            "null".into(),
         ),
     };
     format!(
@@ -43,23 +47,34 @@ fn goal_model(config: Config) -> String {
 }
 
 fn has_dead_load(spec: &Spec) -> bool {
-    spec.affine_dead_load.is_some_and(|law|
-        law.body_n_m3.iter().any(|value| *value != 0.0) || law.surface.is_some())
+    spec.affine_dead_load
+        .is_some_and(|law| law.body_n_m3.iter().any(|value| *value != 0.0) || law.surface.is_some())
 }
 
 /// The authored reference preload is independent of occupancy and uncertainty.
 /// Its displacement is combined with native material self-weight in the common
 /// offset; the uncertain basis columns remain separate native solves.
 fn dead_load_model(spec: &Spec) -> String {
-    let Some(law) = spec.affine_dead_load else { return "null".into(); };
-    let surface = law.surface.map_or_else(|| "null".into(), |surface| {
-        let (kind, pa) = match surface.force {
-            loading::Force::Pressure(value) => ("pressure", format!("{value:.17e}")),
-            loading::Force::Traction(value) => ("traction", format!("{value:?}")),
-        };
-        format!("{{\"kind\":{kind:?},\"pa\":{pa},\"x_fraction\":{:?}}}", surface.x_fraction)
-    });
-    format!("{{\"body_n_m3\":{:?},\"surface\":{surface}}}", law.body_n_m3)
+    let Some(law) = spec.affine_dead_load else {
+        return "null".into();
+    };
+    let surface = law.surface.map_or_else(
+        || "null".into(),
+        |surface| {
+            let (kind, pa) = match surface.force {
+                loading::Force::Pressure(value) => ("pressure", format!("{value:.17e}")),
+                loading::Force::Traction(value) => ("traction", format!("{value:?}")),
+            };
+            format!(
+                "{{\"kind\":{kind:?},\"pa\":{pa},\"x_fraction\":{:?}}}",
+                surface.x_fraction
+            )
+        },
+    );
+    format!(
+        "{{\"body_n_m3\":{:?},\"surface\":{surface}}}",
+        law.body_n_m3
+    )
 }
 
 pub(super) fn measurement(
@@ -101,16 +116,26 @@ pub(super) fn measurement(
     let (_, objective_unit) = objective_metadata(config.goal);
     let (objective_value, normalized_objective, cap_fields) = match config.goal {
         AffineLoadSpaceDesignGoal3::WorstCompliance { volume_limit } => (
-            e.worst_compliance, e.maximum,
-            format!("\"compliance_reference_j\":{:.17e},\"compliance_limit_j\":null,\"compliance_feasible\":null,\"volume_limit_fraction\":{volume_limit:.17e},\"volume_feasible\":{}",
-                config.cap_j, p.dilated_volume_fraction.is_finite() && p.dilated_volume_fraction <= volume_limit),
+            e.worst_compliance,
+            e.maximum,
+            format!(
+                "\"compliance_reference_j\":{:.17e},\"compliance_limit_j\":null,\"compliance_feasible\":null,\"volume_limit_fraction\":{volume_limit:.17e},\"volume_feasible\":{}",
+                config.cap_j,
+                p.dilated_volume_fraction.is_finite() && p.dilated_volume_fraction <= volume_limit
+            ),
         ),
         AffineLoadSpaceDesignGoal3::MinimumMaterial { volume_scale, .. } => (
-            p.dilated_volume_fraction, p.dilated_volume_fraction / volume_scale,
-            format!("\"compliance_reference_j\":{:.17e},\"compliance_limit_j\":{:.17e},\"compliance_feasible\":{},\"volume_limit_fraction\":null,\"volume_feasible\":null",
-                config.cap_j, config.cap_j, e.worst_compliance.is_finite()
-                    && e.worst_compliance >= 0.0 && e.worst_compliance <= config.cap_j
-                    && (0.0..=1.0).contains(&e.maximum)),
+            p.dilated_volume_fraction,
+            p.dilated_volume_fraction / volume_scale,
+            format!(
+                "\"compliance_reference_j\":{:.17e},\"compliance_limit_j\":{:.17e},\"compliance_feasible\":{},\"volume_limit_fraction\":null,\"volume_feasible\":null",
+                config.cap_j,
+                config.cap_j,
+                e.worst_compliance.is_finite()
+                    && e.worst_compliance >= 0.0
+                    && e.worst_compliance <= config.cap_j
+                    && (0.0..=1.0).contains(&e.maximum)
+            ),
         ),
     };
     Ok(format!(
@@ -252,7 +277,10 @@ pub(super) fn persist(
         )
     })?;
     if state.gradient.goal != config.goal {
-        return Err(fail("cli-study-sdf3-goal-output", "retained gradient experiment belongs to another design goal"));
+        return Err(fail(
+            "cli-study-sdf3-goal-output",
+            "retained gradient experiment belongs to another design goal",
+        ));
     }
     let goal = goal_model(config);
     let (objective, objective_unit) = objective_metadata(config.goal);
@@ -311,8 +339,13 @@ pub(super) fn persist(
         let _ = write!(
             table,
             "<tr><td>{}</td><td>{:.8e}</td><td>{:.8e}</td><td>{:.8e}</td><td>{:.8e}</td><td>{:.8e}</td><td>{}</td></tr>",
-            row.iteration, row.objective, row.dilated_volume_fraction, row.worst_compliance,
-            row.maximum, row.constraint, row.feasible
+            row.iteration,
+            row.objective,
+            row.dilated_volume_fraction,
+            row.worst_compliance,
+            row.maximum,
+            row.constraint,
+            row.feasible
         );
     }
     let rows =
@@ -411,17 +444,27 @@ pub(super) fn persist(
         format!(",\"grid_refinement\":{json}")
     });
     let refinement_html = refinement.as_ref().map_or("", |(_, html)| html.as_str());
-    let (compliance_limit, volume_limit, objective_material, constraint_material) = match config.goal {
-        AffineLoadSpaceDesignGoal3::WorstCompliance { volume_limit } => (
-            "null".into(), format!("{volume_limit:.17e}"), "eroded", "dilated-inventory-and-eroded-physics",
-        ),
-        AffineLoadSpaceDesignGoal3::MinimumMaterial { .. } => (
-            format!("{:.17e}", config.cap_j), "null".into(), "dilated", "eroded",
-        ),
-    };
+    let (compliance_limit, volume_limit, objective_material, constraint_material) =
+        match config.goal {
+            AffineLoadSpaceDesignGoal3::WorstCompliance { volume_limit } => (
+                "null".into(),
+                format!("{volume_limit:.17e}"),
+                "eroded",
+                "dilated-inventory-and-eroded-physics",
+            ),
+            AffineLoadSpaceDesignGoal3::MinimumMaterial { .. } => (
+                format!("{:.17e}", config.cap_j),
+                "null".into(),
+                "dilated",
+                "eroded",
+            ),
+        };
     let dead_load = dead_load_model(spec);
     let (force_set, dead_offset) = if has_dead_load(spec) {
-        ("f=f_dead+B*rho_eroded+Fq, ||q||_2<=1", "authored-reference-load")
+        (
+            "f=f_dead+B*rho_eroded+Fq, ||q||_2<=1",
+            "authored-reference-load",
+        )
     } else {
         ("f=B*rho_eroded+Fq, ||q||_2<=1", "zero")
     };
@@ -476,12 +519,18 @@ pub(super) fn persist(
     let (title, requirement, ratio_label) = match config.goal {
         AffineLoadSpaceDesignGoal3::WorstCompliance { volume_limit } => (
             "3-D minimum worst compliance with self-weight and uncertain loads",
-            format!("Dilated volume fraction must be at most {volume_limit:.8e}. Worst compliance is minimized in joules; {:.8e} J is its optimizer normalization reference and is not a physical compliance limit. Every declared signed-response and sampled-strength bound and the joint constraint remain active.", config.cap_j),
+            format!(
+                "Dilated volume fraction must be at most {volume_limit:.8e}. Worst compliance is minimized in joules; {:.8e} J is its optimizer normalization reference and is not a physical compliance limit. Every declared signed-response and sampled-strength bound and the joint constraint remain active.",
+                config.cap_j
+            ),
             "Worst compliance / reference",
         ),
         AffineLoadSpaceDesignGoal3::MinimumMaterial { .. } => (
             "3-D minimum material with self-weight and uncertain loads",
-            format!("Dilated material is minimized while worst compliance must be at most {:.8e} J. Every declared signed-response and sampled-strength bound and the joint constraint remain active.", config.cap_j),
+            format!(
+                "Dilated material is minimized while worst compliance must be at most {:.8e} J. Every declared signed-response and sampled-strength bound and the joint constraint remain active.",
+                config.cap_j
+            ),
             "Worst compliance / limit",
         ),
     };
@@ -568,15 +617,14 @@ pub(super) fn persist(
         producer.to_hex()
     );
     let budgets = format!(
-        "{{\"wall_s\":{},\"memory_bytes\":{},\"linear_iterations\":{},\"per_solve_iterations\":{},\"quadrature_boxes\":{},\"quadrature_points\":{},\"max_optimizer_evaluations\":{},\"consumed_wall_s\":{},\"work\":{work},\"optimizer_work\":{optimizer}}}",
+        "{{\"wall_s\":{},\"memory_bytes\":{},\"linear_iterations\":{},\"per_solve_iterations\":{},\"quadrature_boxes\":{},\"quadrature_points\":{},\"max_optimizer_evaluations\":{},\"work\":{work},\"optimizer_work\":{optimizer}}}",
         spec.wall_s,
         spec.memory,
         spec.linear,
         spec.per_solve,
         spec.boxes,
         spec.points,
-        config.options.optimizer.max_evaluations,
-        state.spent.wall_s
+        config.options.optimizer.max_evaluations
     );
     let trace = hash_domain(
         "org.frankensim.cli.sdf3-affine-load-space.trace.v1",
@@ -590,11 +638,11 @@ pub(super) fn persist(
             format!(",\"grid_refinement\":{}", context.json())
         });
     ledger.begin()?;
-    let result = (|| -> Result<Outcome> {
+    let result = (|| -> Result<checkpoint::Persist> {
         let op = ledger.begin_op(Some(spec.id.as_bytes()),
             &ir_for(AFFINE_LOAD_SPACE3_DRIVER, spec.id, state.optimizer.iterations),
             &FiveExplicits { seed: &spec.seed.to_le_bytes(), versions: &versions, budget: &budgets,
-                capability: "{\"ops\":[\"optimization.marquee-topopt\",\"geometry.sdf\",\"physics.cutfem\"]}" }, 0)?;
+                capability: "{\"ops\":[\"optimization.marquee-topopt\",\"geometry.sdf\",\"physics.cutfem\"]}" }, STUDY_OP_START_T)?;
         if let Some(previous) = previous {
             ledger.link(op, &previous, EdgeRole::In)?;
         }
@@ -616,7 +664,7 @@ pub(super) fn persist(
             let _ = write!(refs, ",{name:?}:\"{}\"", artifact.hash.to_hex());
         }
         let receipt = format!(
-            "{{\"schema\":{STUDY_RUN_RECEIPT_SCHEMA:?},\"driver\":{AFFINE_LOAD_SPACE3_DRIVER:?},\"study_id\":{:?},\"status\":{:?},\"optimization_status\":{:?},\"source\":{:?},\"iterations_completed\":{},\"target_iterations\":{},\"iteration_limit_this_invocation\":{limit},\"trace_hash\":{:?},\"consumed_wall_s\":{},\"work\":{work},\"optimizer_work\":{optimizer},\"selected_design\":{selection:?},\"selected_feasible\":{feasible},\"stop\":{stop},\"predecessor\":{predecessor},\"resume_supported\":true,\"resume_mode\":{:?},\"producer\":{:?}{refinement_context}{refs}}}",
+            "{{\"schema\":{STUDY_RUN_RECEIPT_SCHEMA:?},\"driver\":{AFFINE_LOAD_SPACE3_DRIVER:?},\"study_id\":{:?},\"status\":{:?},\"optimization_status\":{:?},\"source\":{:?},\"iterations_completed\":{},\"target_iterations\":{},\"iteration_limit_this_invocation\":{limit},\"trace_hash\":{:?},\"work\":{work},\"optimizer_work\":{optimizer},\"selected_design\":{selection:?},\"selected_feasible\":{feasible},\"stop\":{stop},\"predecessor\":{predecessor},\"resume_supported\":true,\"resume_mode\":{:?},\"producer\":{:?}{refinement_context}{refs}}}",
             spec.id.to_hex(),
             state.status,
             state.optimization_status,
@@ -624,31 +672,10 @@ pub(super) fn persist(
             state.optimizer.iterations,
             spec.updates,
             trace.to_hex(),
-            state.spent.wall_s,
             resume::MODE,
             producer.to_hex()
         );
-        let stored = ledger.put_artifact(RECEIPT_KIND, receipt.as_bytes(), None)?;
-        ledger.link(op, &stored.hash, EdgeRole::Out)?;
-        ledger.seal_artifact_output(&stored.hash, op)?;
-        ledger.finish_op(op, OpOutcome::Ok, None, 1)?;
-        Ok(Outcome {
-            pointer: format!("study-{}", stored.hash.to_hex()),
-            receipt,
-            status: state.status,
-        })
+        checkpoint::seal_or_reuse_receipt(ledger, op, receipt, state.spent.wall_s, state.status)
     })();
-    match result {
-        Ok(value) => match ledger.commit() {
-            Ok(()) => Ok(value),
-            Err(e) => {
-                ledger.rollback()?;
-                Err(e.into())
-            }
-        },
-        Err(e) => {
-            ledger.rollback()?;
-            Err(e)
-        }
-    }
+    checkpoint::commit_or_reuse(ledger, result, state.status)
 }

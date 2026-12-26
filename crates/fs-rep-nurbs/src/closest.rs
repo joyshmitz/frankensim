@@ -440,33 +440,45 @@ struct SurfaceBasePlan {
     final_control_count_v: u128,
 }
 
-pub(crate) fn surface_base_work_units(surface: &NurbsSurface<f64>) -> Result<u128, NurbsError> {
+pub(crate) fn surface_base_work_units_with_poll(
+    surface: &NurbsSurface<f64>,
+    checkpoint: &mut impl FnMut(Option<u64>) -> bool,
+) -> Result<Option<u128>, NurbsError> {
     let source_admission_work = surface_source_admission_work(surface)?;
     enforce_base_work(source_admission_work, "surface source admission")?;
-    let base_plan = surface_base_plan_from_admitted(surface.admit()?, source_admission_work)?;
+    let scan_work = checked_sum(
+        &[
+            source_admission_work,
+            2 * (surface.knots_u.knots.len() as u128 + surface.knots_v.knots.len() as u128),
+        ],
+        "surface admission and planning scan",
+    )?;
+    let scan_work = u64::try_from(scan_work).map_err(|_| NurbsError::Domain {
+        what: "surface planning scan cannot be charged in u64 work units".to_string(),
+    })?;
+    if checkpoint(Some(scan_work)) {
+        return Ok(None);
+    }
+    let mut should_cancel = || checkpoint(None);
+    let SurfaceAdmissionRun::Complete { admitted } = surface.admit_with_poll(&mut should_cancel)?
+    else {
+        return Ok(None);
+    };
+    let ClosestWorkRun::Complete(base_plan) = surface_base_plan_from_admitted_with_poll(
+        admitted,
+        source_admission_work,
+        &mut should_cancel,
+    )?
+    else {
+        return Ok(None);
+    };
     let (_, _, worst_heap_height) = surface_queue_shape(base_plan.seed_leaves, CLOSEST_MAX_SPLITS)?;
     let seed_heap_work = surface_seed_heap_work(base_plan.seed_leaves, worst_heap_height)?;
     checked_sum(
         &[base_plan.work_units, seed_heap_work],
         "surface base and worst-case seed-heap work",
     )
-}
-
-fn surface_base_plan_from_admitted(
-    surface: AdmittedNurbsSurface<'_, f64>,
-    source_admission_work: u128,
-) -> Result<SurfaceBasePlan, NurbsError> {
-    let mut never_cancel = || false;
-    match surface_base_plan_from_admitted_with_poll(
-        surface,
-        source_admission_work,
-        &mut never_cancel,
-    )? {
-        ClosestWorkRun::Complete(plan) => Ok(plan),
-        ClosestWorkRun::Cancelled => Err(NurbsError::Domain {
-            what: "non-cancelling closest-surface planning observed cancellation".to_string(),
-        }),
-    }
+    .map(Some)
 }
 
 fn surface_base_plan_from_admitted_with_poll(
@@ -711,25 +723,20 @@ fn enforce_surface_retained_envelope(
     converted_bytes: u128,
     frontier_bytes: u128,
     final_eval_workspace_bytes: u128,
-) -> Result<(), NurbsError> {
-    let conversion_peak = source_bytes
-        .checked_add(conversion_peak_allocated_bytes)
-        .ok_or_else(|| NurbsError::Domain {
-            what: "closest-surface conversion peak accounting overflows u128".to_string(),
-        })?;
+) -> Result<u128, NurbsError> {
     let traversal_peak = checked_sum(
-        &[source_bytes, converted_bytes, frontier_bytes],
-        "closest-surface traversal retained bytes",
+        &[converted_bytes, frontier_bytes, final_eval_workspace_bytes],
+        "closest-surface traversal and evaluation retained bytes",
     )?;
-    let final_eval_peak = traversal_peak
-        .checked_add(final_eval_workspace_bytes)
-        .ok_or_else(|| NurbsError::Domain {
-            what: "closest-surface final-evaluation peak accounting overflows u128".to_string(),
-        })?;
+    let scratch_bytes = conversion_peak_allocated_bytes.max(traversal_peak);
     enforce_retained_bytes(
-        conversion_peak.max(traversal_peak).max(final_eval_peak),
+        checked_sum(
+            &[source_bytes, scratch_bytes],
+            "closest-surface retained bytes",
+        )?,
         "surface",
-    )
+    )?;
+    Ok(scratch_bytes)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -974,26 +981,6 @@ pub(crate) fn surface_subdivision_work_per_split(
     )
 }
 
-fn surface_seed_leaf_count(surface: &NurbsSurface<f64>) -> Result<u128, NurbsError> {
-    let spans_u = surface
-        .knots_u
-        .knots
-        .windows(2)
-        .filter(|pair| pair[1] > pair[0])
-        .count() as u128;
-    let spans_v = surface
-        .knots_v
-        .knots
-        .windows(2)
-        .filter(|pair| pair[1] > pair[0])
-        .count() as u128;
-    spans_u
-        .checked_mul(spans_v)
-        .ok_or_else(|| NurbsError::Domain {
-            what: "closest-surface seed-leaf accounting overflows u128".to_string(),
-        })
-}
-
 fn surface_geometric_work_per_split(order_u: u128, order_v: u128) -> Result<u128, NurbsError> {
     let controls = order_u
         .checked_mul(order_v)
@@ -1039,6 +1026,8 @@ struct SurfaceClosestPlan {
 struct SurfaceClosestExecutionPlan {
     base: SurfaceBasePlan,
     subdivision: SurfaceClosestPlan,
+    #[cfg(feature = "nurbs-sdf")]
+    scratch_bytes: u128,
 }
 
 fn surface_queue_shape(
@@ -1171,7 +1160,7 @@ fn preflight_surface_closest_with_poll(
     )?;
     let final_eval_workspace_bytes =
         surface_final_eval_workspace_bytes(base.order_u, base.order_v)?;
-    enforce_surface_retained_envelope(
+    let _scratch_bytes = enforce_surface_retained_envelope(
         base.source_bytes,
         base.conversion_peak_allocated_bytes,
         base.converted_bytes,
@@ -1184,25 +1173,30 @@ fn preflight_surface_closest_with_poll(
     Ok(ClosestWorkRun::Complete(SurfaceClosestExecutionPlan {
         base,
         subdivision,
+        #[cfg(feature = "nurbs-sdf")]
+        scratch_bytes: _scratch_bytes,
     }))
 }
 
-pub(crate) fn preflight_surface_subdivision(
-    surface: &NurbsSurface<f64>,
+pub(crate) fn preflight_surface_subdivision_with_poll(
+    surface: AdmittedNurbsSurface<'_, f64>,
     max_splits: u32,
-) -> Result<(), NurbsError> {
-    let order_u = (surface.knots_u.degree as u128)
-        .checked_add(1)
-        .ok_or_else(|| NurbsError::Domain {
-            what: "closest-surface u-order accounting overflows u128".to_string(),
-        })?;
-    let order_v = (surface.knots_v.degree as u128)
-        .checked_add(1)
-        .ok_or_else(|| NurbsError::Domain {
-            what: "closest-surface v-order accounting overflows u128".to_string(),
-        })?;
-    let seed_leaves = surface_seed_leaf_count(surface)?;
-    surface_closest_plan(order_u, order_v, seed_leaves, max_splits).map(|_| ())
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<Option<()>, NurbsError> {
+    let knots_u = surface.knots_u();
+    let knots_v = surface.knots_v();
+    let ClosestWorkRun::Complete(spans_u) = nonempty_span_count_with_poll(knots_u, should_cancel)
+    else {
+        return Ok(None);
+    };
+    let ClosestWorkRun::Complete(spans_v) = nonempty_span_count_with_poll(knots_v, should_cancel)
+    else {
+        return Ok(None);
+    };
+    let seed_leaves = checked_product(&[spans_u, spans_v], "closest-surface seed leaves")?;
+    let order_u = knots_u.degree() as u128 + 1;
+    let order_v = knots_v.degree() as u128 + 1;
+    surface_closest_plan(order_u, order_v, seed_leaves, max_splits).map(|_| Some(()))
 }
 
 fn push_heap_within_admitted_capacity<T>(
@@ -2503,6 +2497,7 @@ pub(crate) fn closest_point_surface_in_region_with_poll(
     tol: f64,
     max_splits: u32,
     region: Option<&mut SurfaceRegionPredicate<'_>>,
+    lease: Option<&fs_alloc::OperationMemoryLease>,
     should_cancel: &mut impl FnMut() -> bool,
 ) -> Result<Option<DistanceBracketEstimate>, NurbsError> {
     validate_closest_request(q, tol, max_splits)?;
@@ -2510,6 +2505,8 @@ pub(crate) fn closest_point_surface_in_region_with_poll(
         ClosestWorkRun::Complete(plan) => plan,
         ClosestWorkRun::Cancelled => return Ok(None),
     };
+    let _scratch =
+        crate::reserve_geometry_bytes(lease, "nurbs-closest-surface", plan.scratch_bytes)?;
     // The conversion, evaluation and orchestration callbacks are invoked
     // sequentially. A checkpoint borrow ends before any nested kernel runs.
     let gate = std::cell::RefCell::new(should_cancel);
@@ -2858,9 +2855,9 @@ mod tests {
         enforce_curve_retained_envelope, enforce_surface_retained_envelope,
         hull_lower_bound_with_poll, preflight_curve_closest, preflight_curve_closest_with_poll,
         preflight_surface_closest, preflight_surface_closest_with_poll,
-        preflight_surface_subdivision, seed_patches_with_poll, split_bezier_with_poll,
+        preflight_surface_subdivision_with_poll, seed_patches_with_poll, split_bezier_with_poll,
         split_patch_u_with_poll, split_patch_v_with_poll, subdivision_frontier_bytes,
-        surface_base_work_units, surface_conversion_peak_allocated_bytes,
+        surface_base_work_units_with_poll, surface_conversion_peak_allocated_bytes,
         surface_final_eval_workspace_bytes, surface_storage_bytes, to_bezier_surface,
         to_bezier_surface_with_poll,
     };
@@ -3758,13 +3755,20 @@ mod tests {
             weights.push(weight_row);
         }
         let surface = NurbsSurface::new(knots.clone(), knots, &points, &weights).expect("surface");
-        let work = surface_base_work_units(&surface).expect("work estimate");
+        let work = surface_base_work_units_with_poll(&surface, &mut |_| false)
+            .expect("work estimate")
+            .expect("uninterrupted plan");
         assert!(
             work <= CLOSEST_MAX_BASE_WORK_UNITS,
             "a 5x5 cubic patch grid is ordinary work, not a cubic-in-total-grid refusal: {work}"
         );
         assert!(
-            preflight_surface_subdivision(&surface, u32::MAX).is_err(),
+            preflight_surface_subdivision_with_poll(
+                surface.admit().expect("sealed surface"),
+                u32::MAX,
+                &mut || false,
+            )
+            .is_err(),
             "the public surface path must price its worst-case retained frontier"
         );
 

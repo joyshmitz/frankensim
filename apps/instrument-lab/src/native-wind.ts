@@ -3,7 +3,9 @@ import "./native-wind.css";
 import reedExampleSource from "../../../crates/fs-couple/examples/reed-two-medium-tone-hole.performance?raw";
 import flueExampleSource from "../../../crates/fs-couple/examples/flue-nolle.performance?raw";
 import fluteD4Source from "../../../data/instruments/descriptions/flute/flute-d4.performance?raw";
-import clarinetG3Source from "../../../data/instruments/descriptions/clarinet/performances/BbClar.mf.G3.performance?raw";
+import clarinetFingeringIndex from "../../../data/instruments/descriptions/clarinet/performances/index.tsv?raw";
+import { CLARINET_STUDY_DIRECTORY, clarinetStudyStarters, clarinetTransitionStarters } from "./native-clarinet-studies.mjs";
+import { brassStudyStarters } from "./native-brass-studies.mjs";
 import voiceTractSource from "../../../data/instruments/descriptions/voice/tom1999-a-C3-speech-comf-flanagan.performance?raw";
 import flueDgSource from "../../../crates/fs-couple/examples/flue-dg-baffled.performance?raw";
 import resolvedDgSource from "../../../crates/fs-couple/examples/resolved-dg.performance?raw";
@@ -49,15 +51,25 @@ import plateMeshSource from "../../../crates/fs-couple/examples/plate-mesh.perfo
 import { nativeWindStatus, renderNativePerformance, type NativeWindStatus, type NativeWindAttachment, type NativeWindGasSources, type NativeStringProfiles, type NativeCoatingStrainGuard, type NativeFiniteGasStringSources, type NativeMaterialManifest, type NativeRenderer } from "./native-wind-client.mjs";
 import { el } from "./util";
 import { createNativeGasControls } from "./native-wind-gases";
-import { NATIVE_GAS_LIBRARY, loadNativeGasSource, mergeNativeGasSource } from "./native-gas-library.mjs";
+import { NATIVE_GAS_LIBRARY, loadNativeGasSource, mergeNativeGasSource, prepareNativeVoiceExperiment } from "./native-gas-library.mjs";
 import { createNativeMaterialManifests } from "./native-material-manifests";
+import tractMeasurements from "../../../data/instruments/descriptions/players/kaburagi2021-saxophonists-tract-area-functions.tsv?raw";
+import { applyMeasuredTract, measuredTracts, supportsMeasuredTract } from "./native-player-tract.mjs";
 import { createNativeAtmosphereControls } from "./native-atmosphere";
+import { createNativeGestureControls } from "./native-gestures";
+import { createVoiceTracePanel } from "./native-voice-trace.ts";
+import { createLipWindowPanel } from "./native-lip-windows.ts";
+import { createPassivePanel } from "./native-passive.ts";
+import { createWindTracePanel } from "./native-flue-trace.ts";
+import { nativeGestureTracks, editNativeGestureTrack } from "./native-gesture-records.mjs";
+import whistleD5 from "../../../data/instruments/descriptions/tin-whistle/release/d5-resumed.performance?raw";
 import { createNativeStringProfiles } from "./native-string-profiles";
 import { createNativeFiniteGasStringControls } from "./native-finite-gas-string";
 import { createNativeComparisonPanel } from "./native-comparison";
-import { MAX_ATTACHMENTS, MAX_REQUEST_BYTES, editableAttachmentText, editedAttachmentBytes, prepareNativeTextExperiment, serializeNativeExperiment, validateInput } from "./native-experiment.mjs";
+import { MAX_ATTACHMENTS, MAX_REQUEST_BYTES, editableAttachmentText, editedAttachmentBytes, performanceRenderer, prepareNativeTextExperiment, serializeNativeExperiment, validateInput } from "./native-experiment.mjs";
 import stringStarterSources from "./native-string-starters.json";
 import reedStarterSources from "./native-reed-starters.json";
+import bassDescription from "../../../data/instruments/descriptions/double-bass/description.tsv?raw";
 
 // Bundle the original text assets, loading only those used by the chosen
 // experiment. The native compiler still owns parsing and material resolution.
@@ -70,14 +82,38 @@ const starterSourceFiles = import.meta.glob<string>([
   "../../../data/matdb/seed-v1/cello-g-strings-whole-lampis-2024/*.tsv",
   "../../../data/matdb/seed-v1/bow-hair-horse-pitteroff-woodhouse-acustica1998/*.tsv",
   "../../../data/matdb/seed-v1/violin-*-shell/*.tsv",
+  "../../../data/matdb/seed-v1/violin-*-shell-declared-lowband/*.tsv",
+  "../../../data/matdb/seed-v1/bass-strings-thomastik-spirocore-orchestra-catalogue-2019/*.tsv",
+  "../../../data/instruments/geometry/double-bass-johannsson-shell/bass-h19-*.{tsv,assembly}",
+  "../../../data/instruments/geometry/double-bass-johannsson-shell/bass-shell-lb-eq13-*.material-strings",
   "../../../data/matdb/seed-v1/violin-string-dominant-*-pickering1985-section/*.tsv",
   "../../../data/instruments/geometry/violin-cannone-guarneri-1743-esrf2026/shell-assembly-h8.tsv",
 ], {query: "?raw", import: "default"});
+// The instrument description pairs each open string with its own bridge
+// point. Only the shell mesh and material compilation bindings are shared.
+const bassRows = new Map<string, string>();
+for (const line of bassDescription.split(/\r?\n/)) {
+  const [key, value] = line.split("\t");
+  if (key && value && !key.startsWith("#")) bassRows.set(key, value);
+}
+const {"double-bass": bassMaterials, ...stringMaterials} = stringStarterSources;
+const bassNotes = (bassRows.get("instrument.default_notes")?.split(",") ?? []).flatMap(note => {
+  const name = bassRows.get(`note.${note}.performance`);
+  const options = bassRows.get(`note.${note}.assembly_options`);
+  const table = bassRows.get("instrument.shell_table");
+  return name && options && table ? [{note, name, options, table}] : [];
+});
 const materialStarters: Readonly<Record<string, {
   sources: Readonly<Record<string, string>>;
   materialManifests: NativeMaterialManifest[];
   stringProfiles?: NativeStringProfiles;
-}>> = {...stringStarterSources, ...reedStarterSources};
+}>> = {...stringMaterials, ...reedStarterSources,
+  ...Object.fromEntries(bassNotes.map(({name, options, table}) => [name, {
+    ...bassMaterials, sources: {...bassMaterials.sources,
+      [bassMaterials.stringProfiles.shellTablePath]: table,
+      [bassMaterials.stringProfiles.shellOptionsPath]: options},
+  }])),
+};
 
 // Bundle the existing gas source tables lazily. The library declares complete
 // source triples; the browser neither copies nor evaluates their coefficients.
@@ -87,17 +123,66 @@ const gasSourceFiles = import.meta.glob<string>([
   "../../../data/matdb/seed-v1/*-nasa9-mcbride2002/*.tsv",
   "../../../data/matdb/seed-v1/*-transport-{lemmon2004,laesecke2017-huber2016,hurly-mehl2007,kestin1984,quinones2012-assael2012,iapws2008-2011}/*.tsv",
 ], {query:"?raw", import:"default"});
+const readGasSource = async (path: string): Promise<string> => {
+  const read = gasSourceFiles[`../../../${path}`];
+  if (!read) throw new Error(`Original gas source is unavailable: ${path}`);
+  return read();
+};
 
-const EXAMPLES = [
-  {
-    name: "reed-two-medium-tone-hole.performance",
-    label: "Reed — two-medium tone hole",
-    renderer: "wind",
-    source: reedExampleSource,
-    decimate: false,
-    intro: "Starter: two-medium tone hole — a short boundary diagnostic with a reed and three tube sections in different gas regions. Change the gas mixtures, temperature, geometry or gestures in the description.",
-    help: "ambient sets the inlet and chimney gas; a segment’s gas entry overrides its local medium; exterior sets the surrounding gas. The interior and exterior must share a static pressure because this boundary model omits mean flow. This short numerical fixture is not a measured clarinet or oboe.",
-  },
+const initialExample = {
+  name: "reed-two-medium-tone-hole.performance",
+  label: "Reed — two-medium tone hole",
+  renderer: "wind",
+  source: reedExampleSource,
+  decimate: false,
+  intro: "Starter: two-medium tone hole — a short boundary diagnostic with a reed and three tube sections in different gas regions. Change the gas mixtures, temperature, geometry or gestures in the description.",
+  help: "ambient sets the inlet and chimney gas; a segment’s gas entry overrides its local medium; exterior sets the surrounding gas. The interior and exterior must share a static pressure because this boundary model omits mean flow. This short numerical fixture is not a measured clarinet or oboe.",
+};
+const clarinetFiles = import.meta.glob<string>("../../../data/instruments/descriptions/clarinet/performances/*.performance", {query: "?raw", import: "default"});
+const voiceRigs = import.meta.glob<string>("../../../data/instruments/descriptions/voice/dvtd-*-rig-*.performance", {query: "?raw", import: "default"});
+const voiceWords = import.meta.glob<string>("../../../data/instruments/descriptions/voice/dvtd-s1-*-C3-{vcv,word}.performance", {query: "?raw", import: "default"});
+const readClarinet = async (path: string): Promise<string> => {
+  const read = clarinetFiles[`../../../${path}`];
+  if (!read) throw new Error(`Original clarinet performance is unavailable: ${path}`);
+  return read();
+};
+const brassTables = import.meta.glob<string>("../../../data/instruments/descriptions/{trombone,trumpet,horn,tuba}/description.tsv",
+  {query: "?raw", import: "default", eager: true});
+const brassHeads = import.meta.glob<string>("../../../data/instruments/descriptions/{trombone,trumpet,horn,tuba}/*.head",
+  {query: "?raw", import: "default"});
+const brassStudies = ["trombone", "trumpet", "horn", "tuba"].flatMap(family =>
+  brassStudyStarters(family, brassTables[`../../../data/instruments/descriptions/${family}/description.tsv`]!, async path => {
+    const read = brassHeads[`../../../${path}`];
+    if (!read) throw new Error(`Original brass head is unavailable: ${path}`);
+    return read();
+  }));
+
+type NativeStarter = Omit<typeof initialExample, "source"> & {
+  source: string | (() => Promise<string>);
+  group?: string;
+  canonicalPath?: string;
+};
+
+// Each condition retains the exact D5 source, including the original ramp durations and tail.
+function whistleStudy(condition: "held" | "short" | "resumed", label:string): NativeStarter {
+  return {
+    name: `d5-${condition}.performance`,
+    canonicalPath: "data/instruments/descriptions/tin-whistle/release/d5-resumed.performance",
+    group: "Clare D whistle · D5 release study", label, renderer:"wind", decimate:false,
+    source: async () => {
+      const blow = nativeGestureTracks(whistleD5)?.tracks[0];
+      if (blow?.kind !== "pressure-pa" || blow.events.length !== 4) throw new Error("Missing D5 breath sequence.");
+      if (condition === "resumed") return whistleD5;
+      return editNativeGestureTrack(whistleD5, blow, {initial:blow.initial,
+        events:[blow.events[0]!, blow.events[condition === "short" ? 1 : 3]!]});
+    },
+    intro: label + ". The same whistle, gas, 288 kHz mechanics and 250 ms window are used in all three runs.",
+    help: "Select Record flue pressure, flow and work, render the held breath and keep trace A. Render the short breath and inspect inlet pressure from 81 to 120 ms. Compare the short and resumed runs for re-entry. These are modelled commands. The held versus short difference includes the change in drive and cannot establish damping.",
+  };
+}
+
+const EXAMPLES: NativeStarter[] = [
+  initialExample,
   {
     name: "flue-nolle.performance",
     label: "Flute — Nolle/Price jet",
@@ -125,15 +210,12 @@ const EXAMPLES = [
     intro: "The existing D4 flute study, with its complete bore network, gas mixture and blowing gesture. Change its atmosphere or source data and compare the native microphone pressure with the unchanged reference.",
     help: "This is the original reference description: 288 kHz mechanics and 48 kHz output, with an exterior that follows its declared gas. Its jet card is a published-parameter estimate, not resolved turbulent flow or a qualified measured flute. Changing the atmosphere does not add missing jet physics. Geometry, excitation, output scale and all numerical budgets remain explicit in the source.",
   },
-  {
-    name: "data/instruments/descriptions/clarinet/performances/BbClar.mf.G3.performance",
-    label: "Clarinet — G3 reference study",
-    renderer: "wind",
-    source: clarinetG3Source,
-    decimate: false,
-    intro: "The existing G3 clarinet study, retaining its bore and tone-hole geometry, tongue contact, breath source and pressure gesture. Render the original description, then change its physical inputs for a comparison.",
-    help: "The original ambient pack uses the shared woodwind breath data built into the native renderer. To replace that pack, author an ambient thermochemical or mixture record in the source editor; Regional atmosphere then exposes the explicit record. This study still uses a single-mode lumped reed and does not resolve cane geometry, lips, the vocal tract or wall motion. Its unchanged 48 kHz description is a reference study, not a realism qualification.",
-  },
+  whistleStudy("held", "D5 · hold until 210 ms"),
+  whistleStudy("short", "D5 · release at 70 ms"),
+  whistleStudy("resumed", "D5 · release at 70 ms, resume at 120 ms"),
+  ...clarinetTransitionStarters(readClarinet),
+  ...clarinetStudyStarters(clarinetFingeringIndex, readClarinet),
+  ...brassStudies,
   {
     name: "data/instruments/descriptions/voice/tom1999-a-C3-speech-comf-flanagan.performance",
     label: "Voice — measured vocal-tract study",
@@ -143,6 +225,21 @@ const EXAMPLES = [
     intro: "The existing Tom et al. vocal-tract study, with its original area measurements, fold parameters, yielding wall and pressure history. Change the ambient gas or physical source records and render the native mouth-pressure radiation.",
     help: "The source keeps its provenance comments and declared 48 kHz output with 96 kHz mechanics. The fold remains the existing lumped two-mass model; this does not add tissue geometry, nasal branches or head diffraction. Shared mixture or attached thermochemical sources drive fold flow, tract losses and the exterior microphone. No spectral fit, retuning or playback-level matching is applied to your edits.",
   },
+  ...Object.entries(voiceWords).map(([path, source]) => ({
+    name: path.slice("../../../".length),
+    label: "Voice — DVTD · sung /" + path.split("dvtd-s1-")[1]!.split("-")[0] + "/ · C3",
+    renderer: "voice", source, decimate: false,
+    intro: "Dresden Vocal Tract Dataset, subject 1. The tract moves between measured shapes. The pressure, timing and fold tension are authored inputs. C3 is the target pitch.",
+    help: "Open Player gestures to edit breath pressure, fold opening, tension or tract timing. Rendering at 48 kHz requires music_render and the xtask material compiler for the five gas species. These studies can exceed the local server’s default 60-second limit. Save experiment to keep the full set of inputs.",
+  })),
+  ...Object.entries(voiceRigs).sort(([a], [b]) => a.localeCompare(b, "en", {numeric:true})).map(([path, source]) => ({
+    name: path.slice("../../../".length),
+    label: path.split("/").pop()!.replace(/^dvtd-s1-11-bass-s-rig-/, "/s/ · ").replace(/^dvtd-s1-12-schoen-sh-rig-/, "/ʃ/ · ")
+      .replace(/mW(-stevens)?\.performance$/, (_, stevens) => stevens ? " mW · Stevens" : " mW"),
+    renderer: "voice-rig", source, decimate: false,
+    intro: "Dresden Vocal Tract Dataset, subject 1. A stationary flow rig drives air through a fixed opening and a measured tract. This is an unvoiced research study.",
+    help: "Set FSIM_VOICE_RIG on the local server to the voice_rig executable. The original /s/ cards run at 40 kHz and /ʃ/ at 26 kHz. Edit the pressure at the tap or the chamber atmosphere, then compare the reported flow and pressure. The rig uses no external gas packs.",
+  })),
   {
     name: "resolved-thermoviscous.performance",
     label: "Resolved flow — 3-D thermoviscous field and radiating bore",
@@ -395,6 +492,17 @@ const EXAMPLES = [
     intro: "Starter: one material-derived string, body and cavity, with a physical preload and bow gesture. The original wire and body sources are included and compile when you render. Edit their attached tables or open your own complete material-string performance.",
     help: "The string performer accepts the same full material cards as the reed and wall solvers, along with legacy claim packs. Replace an attached source at its declared path to change the solved material without browser coefficients. Optional profiles add body geometry, fingers/frets and contact heat. This is a numerical integration fixture, not a measured violin, cello or bass.",
   },
+  ...bassNotes.map(({note, name}) => ({
+    name, group: "Double bass · open strings", label: `Double bass — bowed ${note}`,
+    renderer: "strings", decimate: false,
+    source: async () => {
+      const read = starterSourceFiles[`../../../${name}`];
+      if (!read) throw new Error(`Original bass performance is unavailable for ${note}.`);
+      return read();
+    },
+    intro: `Open ${note} on a single Spirocore string with its own bridge point, horsehair bow and shared shell model. Record connection forces to inspect the attack before the compact pressure observer.`,
+    help: "This offline study maps a maker’s double-bass dimensions onto a scaled violin outline. It extrapolates wood properties at low frequencies and specifies no intrinsic string loss. The 256 requested modes and 5 kHz search limit do not establish the retained bandwidth. Check the native solve before interpreting high frequencies.",
+  })),
   {
     name: "material_strings/cannone-dominant-g3.material-strings",
     label: "Violin — il Cannone shell and four material strings",
@@ -402,7 +510,7 @@ const EXAMPLES = [
     source: cannoneStringSource,
     decimate: true,
     intro: "Offline il Cannone G3 study, with its original 8 mm shell assembly, four material strings and six material-source tables. Change the shell geometry, assembly choices, material data or atmosphere; the native renderer rebuilds their shared physical response.",
-    help: "The original two-second study retains 144 kHz mechanics, 30 body modes in the 15–2000 Hz window, and all four coupled strings. It uses sourced substitute tonewoods, homogenized string sections, an authored Stribeck bow law, a lumped cavity and a compact pressure observer. This is an existing bounded model, not full-band or measured-instrument qualification. Full violin runs can take an hour or more on the documented host; configure an explicit offline budget such as --timeout-ms 7200000 (two hours, within the four-hour cap). The source table and assembly options own body and cavity dimensions.",
+    help: "The original two-second study retains 144 kHz mechanics, 30 body modes in the 15–2000 Hz window, and all four coupled strings. It uses sourced substitute tonewoods, homogenized string sections, an authored Stribeck bow law, a lumped cavity and a compact pressure observer. This model does not establish full-band or measured-instrument accuracy. A full solve can exceed an hour on the documented host. Use a shorter study within your compute budget. The source table and assembly options own body and cavity dimensions.",
   },
   {
     name: "material_strings/measured-cello-g.material-strings",
@@ -511,34 +619,55 @@ const message = (error: unknown): string => error instanceof Error ? error.messa
 
 /** A source editor and native render client. Synthesis stays in the Rust renderer. */
 export function createNativeWindPanel(): HTMLElement {
-  let selectedExample = EXAMPLES[0]!;
+  let selectedExample: typeof EXAMPLES[number] = initialExample;
   const renderer = el("select", {id: "native-performance-renderer", class: "btn"},
     el("option", {value: "wind"}, "Wind — reeds, jets and material valves"),
     el("option", {value: "lip"}, "Brass — lip valve, bore and radiated pressure"),
     el("option", {value: "voice"}, "Voice — glottal source and vocal tract"),
+    el("option", {value: "voice-rig"}, "Research — voice flow rig at its original sample rate"),
     el("option", {value: "resolved"}, "Resolved flow — physical gas fields and spatial duct"),
     el("option", {value: "strings"}, "Strings — materials, bow/contact and shared body"),
     el("option", {value: "plate"}, "Plate — mesh, material sections and physical forces"),
     el("option", {value: "finite-gas-string"}, "Heated string — electrical, thermal and finite-gas feedback"));
   const selectedRenderer = (): NativeRenderer =>
     renderer.value === "strings" || renderer.value === "resolved" || renderer.value === "finite-gas-string"
-      || renderer.value === "lip" || renderer.value === "voice" || renderer.value === "plate" ? renderer.value : "wind";
+      || renderer.value === "lip" || renderer.value === "voice" || renderer.value === "voice-rig" || renderer.value === "plate" ? renderer.value : "wind";
   const rendererAvailable = (next: NativeWindStatus | null): boolean => {
     const selected = selectedRenderer();
     return Boolean(next?.available && (selected === "wind"
       ? next.renderers?.wind !== false : next.renderers?.[selected] === true));
   };
-  const starter = el("select", { id: "native-wind-starter", class: "btn" },
-    ...EXAMPLES.map((example) => el("option", { value: example.name }, example.label)));
+  const starter = el("select", { id: "native-wind-starter", class: "btn" });
+  const clarinetGroup = el("optgroup", {label: "Buffet Prestige B♭ clarinet fingerings"});
+  const rigGroup = el("optgroup", {label: "DVTD voice flow rigs · research"});
+  const starterGroups = new Map<string, HTMLOptGroupElement>();
+  for (const example of EXAMPLES) {
+    const option = el("option", {value: example.name}, example.label);
+    if (example.group) {
+      let group = starterGroups.get(example.group);
+      if (!group) {
+        group = el("optgroup", {label: example.group});
+        starterGroups.set(example.group, group);
+        starter.append(group);
+      }
+      group.append(option);
+    } else if (example.renderer === "voice-rig") {
+      if (!rigGroup.parentNode) starter.append(rigGroup);
+      rigGroup.append(option);
+    } else if (example.name.startsWith(CLARINET_STUDY_DIRECTORY + "/")) {
+      if (!clarinetGroup.parentNode) starter.append(clarinetGroup);
+      clarinetGroup.append(option);
+    } else starter.append(option);
+  }
   const introduction = el("p", { class: "nw-intro" }, selectedExample.intro);
   const sourceHelp = el("p", { id: "native-wind-source-help" }, selectedExample.help);
   const canonical = el("a", { href: exampleUrl(selectedExample.name), target: "_blank", rel: "noopener" }, "Canonical example");
   const source = el("textarea", { id: "native-wind-source", class: "nw-source", rows: "15",
     spellcheck: "false", autocapitalize: "off", autocomplete: "off", wrap: "off",
     "aria-describedby": "native-wind-source-help" });
-  source.value = selectedExample.source;
+  source.value = initialExample.source;
   // A textarea normalizes CRLF. Keep the loaded UTF-8 text until the user edits it.
-  let loadedSource = selectedExample.source;
+  let loadedSource = initialExample.source;
   let loadedEditorValue = source.value;
   const currentSource = (): string => source.value === loadedEditorValue ? loadedSource : source.value;
   const sourceInfo = el("span", { class: "small muted" });
@@ -596,10 +725,57 @@ export function createNativeWindPanel(): HTMLElement {
     el("div", {class:"btn-row"}, gasSourceChoice, addGasSource));
   const profiles = createNativeStringProfiles(() => edited());
   const finiteGasString = createNativeFiniteGasStringControls(() => edited());
-  const atmosphere = createNativeAtmosphereControls(currentSource, next => {
+  const writeSource = (next: string): void => {
     source.value = next; loadedSource = next; loadedEditorValue = source.value;
     edited();
-  }, () => controls());
+  };
+  const atmosphere = createNativeAtmosphereControls(currentSource, writeSource, () => controls());
+  const passive = createPassivePanel();
+  const gestures = createNativeGestureControls(currentSource, writeSource, () => controls());
+  const tracts = measuredTracts(tractMeasurements);
+  const posture = el("select", {"aria-label":"Measured player posture"}, ...tracts.map(p => {
+    const [participant, tube, register] = p.name.split("_");
+    return el("option", {value:p.name}, `Player ${participant} · ${tube} tube · ${register} note`);
+  }));
+  const existingReference = el("option", {value:"existing"}, "Keep the source’s player-tract pressure reference");
+  const pressureSite = el("select", {"aria-label":"Pressure reference for the player tract"},
+    el("option", {value:""}, "Choose pressure reference…"), existingReference,
+    el("option", {value:"mouth"}, "Mouth pressure"), el("option", {value:"lung"}, "Pressure at the far end"));
+  const tau = el("input", {type:"number", min:"0", step:"any", "aria-label":"Mouth-pressure regulation time in seconds"});
+  const timing = el("label", {}, "Regulation time (s)", tau);
+  const glottis = el("input", {type:"checkbox"});
+  const glottisLabel = el("span");
+  const sourceDetails = el("p", {class:"small muted"});
+  const applyTract = el("button", {type:"button", class:"btn"}, "Apply player tract");
+  const tractStatus = el("p", {class:"small", role:"status", "aria-live":"polite"});
+  const tractInputs = el("fieldset", {class:"nw-gas-fields"}, el("legend", {}, "Measured player vocal tract"),
+    el("p", {class:"small muted"}, "Use a saxophonist’s measured airway upstream of the valve. The study used a saxophone mouthpiece on an 18 or 28 cm tube. Selecting a posture replaces the tract sections in the performance source. ",
+      el("a", {href:"https://doi.org/10.1250/ast.42.83", target:"_blank", rel:"noopener"}, "Kaburagi et al. (2021)")),
+    el("label", {}, "MRI profile", posture), sourceDetails,
+    el("label", {}, glottis, " ", glottisLabel),
+    el("label", {}, "Where the gesture pressure acts", pressureSite), timing, applyTract, tractStatus);
+  const chosenTract = () => tracts.find(p => p.name === posture.value)!;
+  const refreshTractChoice = (): void => {
+    const p = chosenTract();
+    sourceDetails.textContent = `40 sections · ${(p.lengthM * 100).toFixed(1)} cm from the glottis to the mouthpiece.`;
+    const measuredAt = p.glottis.posture.split("_").slice(1).join(" ");
+    glottisLabel.textContent = p.glottis.posture === p.name ? "Include glottis measured in this posture"
+      : `Use this player’s glottis from the ${measuredAt} posture as a proxy`;
+    timing.hidden = pressureSite.value !== "mouth";
+  };
+  posture.addEventListener("change", () => { glottis.checked = false; refreshTractChoice(); });
+  pressureSite.addEventListener("change", refreshTractChoice);
+  refreshTractChoice();
+  applyTract.addEventListener("click", () => {
+    const p = chosenTract();
+    try {
+      if (!pressureSite.value) throw new Error("Choose where the performance’s blowing pressure acts.");
+      const pressure = pressureSite.value === "mouth" ? {kind:"mouth" as const, tauS:tau.valueAsNumber}
+        : {kind:pressureSite.value === "lung" ? "lung" as const : "existing" as const};
+      writeSource(applyMeasuredTract(currentSource(), p, pressure, glottis.checked));
+      tractStatus.textContent = `Applied ${p.name} to the performance source.`;
+    } catch (error) { tractStatus.textContent = message(error); }
+  });
   // Reuse the same record editor for original attached gas files. Applying the
   // gas draft changes this editor; Apply source edit publishes bytes and identity
   // together through replaceAttachedSource, preserving every source association.
@@ -623,6 +799,9 @@ export function createNativeWindPanel(): HTMLElement {
   playback.hidden = true;
   cancel.hidden = true;
   const comparison = createNativeComparisonPanel(() => audio.pause());
+  const folds = createVoiceTracePanel();
+  const windTrace = createWindTracePanel();
+  const lips = createLipWindowPanel(audio);
   audio.addEventListener("play", () => comparison.stop());
 
   let status: NativeWindStatus | null = null;
@@ -644,7 +823,7 @@ export function createNativeWindPanel(): HTMLElement {
   const controls = (): void => {
     const active = rendering !== null;
     const otherEdit = active || loadingFile || editingAttachment !== null;
-    const locked = otherEdit || atmosphere.hasDraft();
+    const locked = otherEdit || atmosphere.hasDraft() || gestures.hasDraft();
     render.disabled = locked || checking !== null || !rendererAvailable(status) || Boolean(status?.busy) || !source.value.trim();
     cancel.hidden = !active;
     check.disabled = active || checking !== null;
@@ -654,17 +833,28 @@ export function createNativeWindPanel(): HTMLElement {
     reset.disabled = locked;
     starter.disabled = locked;
     renderer.disabled = locked;
-    attach.disabled = locked;
+    const rig = selectedRenderer() === "voice-rig";
+    folds.controls.hidden = selectedRenderer() !== "voice";
+    folds.setDisabled(locked);
+    windTrace.update(selectedRenderer(), currentSource(), decimate.checked, locked);
+    lips.controls.hidden = selectedRenderer() !== "lip";
+    lips.setDisabled(locked);
+    attach.disabled = locked || rig;
     const heated = selectedRenderer() === "finite-gas-string";
-    const sourceClock = heated || ["lip", "voice", "plate"].includes(selectedRenderer());
+    const sourceClock = heated || rig || ["lip", "voice", "plate"].includes(selectedRenderer());
     decimate.disabled = locked || sourceClock;
     decimation.hidden = sourceClock;
     gas.setDisabled(locked);
-    gasSourceChoice.disabled = addGasSource.disabled = locked;
+    gasSourceChoice.disabled = addGasSource.disabled = locked || rig;
+    gasLibrary.hidden = rig;
     materials.setDisabled(locked);
     materials.setAvailable(status?.supportsMaterialManifests === true);
-    atmosphere.setDisabled(otherEdit);
+    tractInputs.hidden = selectedRenderer() !== "wind" || !supportsMeasuredTract(currentSource());
+    tractInputs.disabled = locked;
+    atmosphere.setDisabled(otherEdit || gestures.hasDraft());
+    gestures.setDisabled(otherEdit || atmosphere.hasDraft());
     atmosphere.element.hidden = heated;
+    passive.hidden = selectedRenderer() !== "wind";
     profiles.element.hidden = selectedRenderer() !== "strings";
     profiles.setDisabled(locked || selectedRenderer() !== "strings");
     finiteGasString.element.hidden = !heated;
@@ -680,7 +870,13 @@ export function createNativeWindPanel(): HTMLElement {
     render.textContent = active ? "Rendering…" : "Render WAV";
   };
   const edited = (): void => {
+    tractStatus.textContent = "";
+    existingReference.disabled = !/^[ \t]*player_tract[ \t]/m.test(currentSource());
+    if (existingReference.disabled && pressureSite.value === "existing") pressureSite.value = "";
+    else if (!existingReference.disabled && !pressureSite.value) pressureSite.value = "existing";
+    refreshTractChoice();
     atmosphere.refresh(currentSource());
+    gestures.refresh(currentSource());
     sourceInfo.textContent = `${sourceName} · ${new TextEncoder().encode(currentSource()).byteLength.toLocaleString()} bytes`;
     if (renderedSource !== null) {
       renderedFrom.textContent = currentSource() === renderedSource && attachmentIdentity() === renderedAttachmentIdentity && decimate.checked === renderedDecimate && gas.identity() === renderedGasIdentity && selectedRenderer() === renderedRenderer && profiles.identity() === renderedProfileIdentity && finiteGasString.identity() === renderedFiniteGasIdentity && materials.identity() === renderedMaterialIdentity
@@ -690,6 +886,8 @@ export function createNativeWindPanel(): HTMLElement {
     controls();
   };
   const clearPreview = (): void => {
+    folds.clear();
+    lips.clear();
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
@@ -730,7 +928,9 @@ export function createNativeWindPanel(): HTMLElement {
       connection.textContent = !rendererAvailable(next) ? "Selected native renderer unavailable"
         : next.busy ? "Local renderer is busy" : "Local renderer ready";
       if (!rendererAvailable(next)) {
-        showResult("Configure the selected native executable in the local Instrument Lab server to render and listen. You can edit the source here.");
+        showResult(selectedRenderer() === "voice-rig"
+          ? "Set FSIM_VOICE_RIG to the absolute path of the voice_rig example before starting the local server."
+          : "Configure the selected native executable in the local Instrument Lab server to render and listen. You can edit the source here.");
       } else if (next.busy) {
         showResult("Another render is running. Check the renderer again when it finishes.");
       } else {
@@ -789,12 +989,20 @@ export function createNativeWindPanel(): HTMLElement {
       try {
         const native = await renderNativePerformance(submitted, submittedFiles, connected, {renderer:submittedRenderer,
           decimate:submittedDecimate, gasSources:submittedGas, stringProfiles:submittedProfiles,
-          coatingStrainGuard:submittedCoatingGuard,
+          coatingStrainGuard:submittedCoatingGuard, glottalTrace:submittedRenderer === "voice" && folds.record.checked,
+          flueTrace:windTrace.capture === "flue", reedTrace:windTrace.capture === "reed", bridgeTrace:windTrace.capture === "bridge",
           finiteGasString:submittedFiniteGas, materialManifests:submittedMaterials}, controller.signal);
         if (rendering !== controller || controller.signal.aborted) return;
         let details = submittedFiles.length
           ? "Rendered source files: " + submittedFiles.map(file => `${file.path} · ${file.bytes.byteLength.toLocaleString()} bytes · SHA-256 ${file.sha256}`).join("\n")
           : "This render used no attached source files.";
+        if (native.voiceRig) {
+          const rig = native.voiceRig, flow = rig.mean_glottal_flow_last_2_s_m3_s;
+          const span = rig.samples > 2 * rig.output_rate_hz ? "the final 2 s" : "the full render";
+          details = `Research rig · ${rig.output_rate_hz.toLocaleString()} Hz · ${rig.rms_pa.toPrecision(5)} Pa RMS`
+            + (flow === null ? "" : ` · mean flow over ${span} ${flow.toPrecision(5)} m³/s`)
+            + ` · ${rig.clipped} of ${rig.samples} samples clipped.`;
+        }
         if (submittedMaterials) details += "\nCompiled material sources: " + submittedMaterials.map(binding =>
           `${binding.packPath} from ${binding.manifestPath}` + (binding.materialState
             ? ` · material ${binding.materialState.chemistry} / ${binding.materialState.phase} / ${binding.materialState.process} / revision ${binding.materialState.revision}`
@@ -824,6 +1032,10 @@ export function createNativeWindPanel(): HTMLElement {
         audio.src = nextUrl;
         download.href = nextUrl;
         download.download = `${sourceName.replace(/\.[^.]*$/, "") || "physical"}-render.wav`;
+        if (native.voiceTrace) folds.show(native.voiceTrace, download.download.slice(0, -4), submitted);
+        const mechanics = native.flueTrace ?? native.reedTrace ?? native.bridgeTrace;
+        if (mechanics) windTrace.rendered(mechanics, download.download.slice(0, -4));
+        if (native.lipWindows) lips.show(native.lipWindows, download.download.slice(0, -4));
         if (native.history) {
           historyUrl = URL.createObjectURL(native.history);
           historyDownload.href = historyUrl;
@@ -832,7 +1044,18 @@ export function createNativeWindPanel(): HTMLElement {
         }
         playback.hidden = false;
         edited();
-        showResult(`Render complete${native.receipt ? ` at ${native.receipt.sampleRateHz.toLocaleString()} Hz` : ""}. Listen above or keep this result as reference A to compare a material or atmosphere change below.`);
+        if (native.voiceRig) {
+          const clipped = native.voiceRig.clipped > 0;
+          showResult(clipped ? "The rig WAV clipped. Increase full_scale_pa and render again."
+            : "Rig render complete. Flow and pressure readings are shown beside the WAV.", clipped);
+        } else if (mechanics) {
+          showResult((mechanics.kind === "reed" ? "Reed" : "Flue") + " render complete. Inspect the mechanical trace below or keep trace A to compare another breath.");
+        } else if (submittedRenderer === "lip") {
+          const clipped = native.receipt?.clippedSamples;
+          showResult(clipped ? `Brass WAV clipped on ${clipped} samples. Increase full_scale_pa and render again.`
+            : native.lipWindows ? "Brass render complete. Inspect the mouthpiece pressure and lip gap below."
+            : "Brass render complete. This renderer returned audio without lip measurements.", Boolean(clipped));
+        } else showResult(`Render complete${native.receipt ? ` at ${native.receipt.sampleRateHz.toLocaleString()} Hz` : ""}. Listen or keep this result as reference A to compare a gesture, material or atmosphere change below.`);
       } catch (error) {
         if (rendering !== controller) return;
         showResult(controller.signal.aborted
@@ -858,20 +1081,28 @@ export function createNativeWindPanel(): HTMLElement {
   source.addEventListener("input", edited);
   open.addEventListener("click", () => file.click());
   const loadExample = async (example: typeof EXAMPLES[number]): Promise<void> => {
-    if (rendering || loadingFile || editingAttachment || atmosphere.hasDraft()) return;
+    if (rendering || loadingFile || editingAttachment || atmosphere.hasDraft() || gestures.hasDraft()) return;
     const previousStarter = canonical.hidden ? "" : selectedExample.name;
     loadingFile = true; controls();
     showResult("Loading the original performance and its physical sources…");
     try {
+      const description = typeof example.source === "function" ? await example.source() : example.source;
       const inputs = materialStarters[example.name];
-      const experiment = inputs ? await prepareNativeTextExperiment(example.source, inputs.sources, {
-        renderer: example.renderer as NativeRenderer, decimate: example.decimate,
-        materialManifests: inputs.materialManifests, stringProfiles: inputs.stringProfiles,
-      }, async path => {
-        const read = starterSourceFiles[`../../../${path}`];
-        if (!read) throw new Error(`Original starter source is unavailable: ${path}`);
-        return read();
-      }) : {attachments: [] as NativeWindAttachment[], materialManifests: undefined, stringProfiles: undefined};
+      let experiment;
+      if (example.renderer === "voice") {
+        experiment = await prepareNativeVoiceExperiment(description, readGasSource);
+      } else if (inputs) {
+        experiment = await prepareNativeTextExperiment(description, inputs.sources, {
+          renderer: example.renderer as NativeRenderer, decimate: example.decimate,
+          materialManifests: inputs.materialManifests, stringProfiles: inputs.stringProfiles,
+        }, async path => {
+          const read = starterSourceFiles[`../../../${path}`];
+          if (!read) throw new Error(`Original starter source is unavailable: ${path}`);
+          return read();
+        });
+      } else {
+        experiment = {attachments: [], materialManifests: undefined, stringProfiles: undefined, gasSources: undefined};
+      }
       const nextAttachments = await Promise.all(experiment.attachments.map(async attached => {
         const digest = await crypto.subtle.digest("SHA-256", new Uint8Array(attached.bytes));
         const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -880,22 +1111,27 @@ export function createNativeWindPanel(): HTMLElement {
       // Publish the model only after all original sources, paths and bindings
       // have loaded. A failed chunk keeps the user's current experiment intact.
       selectedExample = example;
-      source.value = example.source; loadedSource = example.source; loadedEditorValue = source.value;
+      source.value = description; loadedSource = description; loadedEditorValue = source.value;
       sourceName = example.name.split("/").pop()!;
       renderer.value = example.renderer; starter.value = example.name;
       introduction.textContent = example.intro; sourceHelp.textContent = example.help;
-      canonical.href = exampleUrl(example.name); canonical.hidden = false;
+      canonical.href = exampleUrl(example.canonicalPath ?? example.name); canonical.hidden = false;
       attachments = nextAttachments;
       decimate.checked = example.decimate;
       materials.load(experiment.materialManifests);
-      gas.reset(); profiles.reset(); finiteGasString.reset();
+      profiles.reset(); finiteGasString.reset();
       drawAttachments();
+      gas.load(experiment.gasSources);
       profiles.load(experiment.stringProfiles);
       edited();
       await checkConnection();
-      showResult(inputs
-        ? `${attachments.length} original source files loaded with their material compilation and profile bindings. Edit a table, atmosphere or gesture, then render with the native material compiler configured.`
-        : "Example loaded. Edit the source or render it.");
+      if (experiment.gasSources) {
+        showResult(`${attachments.length} original gas files loaded for ${experiment.gasSources.components.length} species. Edit a gesture or atmosphere, then render with the native material compiler configured.`);
+      } else {
+        showResult(inputs
+          ? `${attachments.length} original source files loaded with their material compilation and profile bindings. Edit a table, atmosphere or gesture, then render with the native material compiler configured.`
+          : "Example loaded. Edit the source or render it.");
+      }
     } catch (error) {
       starter.value = previousStarter;
       showResult(`Example was not loaded: ${message(error)} Your current sources are unchanged.`, true);
@@ -909,7 +1145,7 @@ export function createNativeWindPanel(): HTMLElement {
     void loadExample(selected);
   });
   renderer.addEventListener("change", () => {
-    if (["finite-gas-string", "lip", "voice", "plate"].includes(selectedRenderer())) decimate.checked = false;
+    if (["finite-gas-string", "lip", "voice", "voice-rig", "plate"].includes(selectedRenderer())) decimate.checked = false;
     edited(); void checkConnection();
   });
   const refreshSourcePaths = (): void => {
@@ -965,7 +1201,7 @@ export function createNativeWindPanel(): HTMLElement {
     controls();
   };
   addGasSource.addEventListener("click", () => {
-    if (rendering || loadingFile || editingAttachment || atmosphere.hasDraft()) return;
+    if (rendering || loadingFile || editingAttachment || atmosphere.hasDraft() || gestures.hasDraft()) return;
     const id = gasSourceChoice.value;
     const entry = NATIVE_GAS_LIBRARY.find(item => item.id === id);
     if (!entry) return;
@@ -974,11 +1210,7 @@ export function createNativeWindPanel(): HTMLElement {
     catch (error) { showResult(message(error), true); return; }
     loadingFile = true; controls();
     showResult(`Loading original ${entry.label} material sources…`);
-    void loadNativeGasSource(id, async path => {
-      const read = gasSourceFiles[`../../../${path}`];
-      if (!read) throw new Error(`Original gas source is unavailable: ${path}`);
-      return read();
-    }).then(async added => {
+    void loadNativeGasSource(id, readGasSource).then(async added => {
       const merged = mergeNativeGasSource(attachments, bindings, added, status?.maximumAttachments);
       const nextAttachments = await Promise.all(merged.attachments.map(async file => {
         const previous = attachments.find(item => item === file);
@@ -1170,16 +1402,34 @@ export function createNativeWindPanel(): HTMLElement {
     }
     loadingFile = true;
     controls();
-    void selected.arrayBuffer().then((bytes) => {
+    void selected.arrayBuffer().then(async (bytes) => {
       const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      const detected = performanceRenderer(text);
+      const switching = detected !== undefined && detected !== selectedRenderer();
+      if (switching) {
+        if (attachments.length && !window.confirm(`Open ${selected.name} with a different renderer? This replaces the current performance and clears its ${attachments.length} attached files and bindings from the editor. Cancel to keep the current experiment.`)) return;
+        renderer.value = detected;
+        decimate.checked = false;
+        attachments = [];
+        materials.load(undefined);
+        profiles.reset(); finiteGasString.reset();
+        drawAttachments();
+        gas.load(undefined);
+      }
       source.value = text;
       loadedSource = text;
       loadedEditorValue = source.value;
       sourceName = selected.name;
       starter.value = ""; canonical.hidden = true;
-      introduction.textContent = `Loaded performance: ${selected.name}. Existing source attachments and profile choices are retained.`;
-      showResult("Performance loaded. Edit the source or render it.");
+      introduction.textContent = `Loaded performance: ${selected.name}. ` + (switching
+        ? "The renderer was selected from the file. Attach any required physical sources."
+        : "Existing source attachments and profile choices are retained.");
+      sourceHelp.textContent = detected
+        ? "The original performance is ready to edit. Check its clock, gas and material sources before rendering."
+        : "Unrecognized performance header. Check the source and select the matching renderer before rendering.";
       edited();
+      if (switching) await checkConnection();
+      else showResult(detected ? "Performance loaded. Edit the source or render it." : sourceHelp.textContent, !detected);
     }).catch(() => {
       showResult("This performance could not be read as UTF-8 text. Your previous source is still in the editor.", true);
     }).finally(() => {
@@ -1210,20 +1460,22 @@ export function createNativeWindPanel(): HTMLElement {
       sourceHelp,
       el("p", {}, "Wind and material-string descriptions use their original native loaders. Attach the exact material packs and artifacts named by the source, including subdirectory paths. Changing a pack changes its physical properties; missing data and unsupported states remain native refusals. Keep the same declared pressure scale when comparing renders."),
       el("p", {}, "Material strings retain their authored output clock, including 44.1, 96, 192 and 384 kHz when admitted by the native solver. Leave native decimation unchecked to keep those original samples. For supported integer multiples above 48 kHz, native decimation filters the accepted pressure to 48 kHz while the mechanics keep their original timestep. Downloads and pressure measurements preserve the returned clock; browser playback support may differ."),
-      el("p", {}, "Rendering uses the local music_render, material_strings or finite_gas_string executable. The heated string performer evolves its material and finite atmosphere together and returns synchronized CSV observations with the WAV. The hosted review page can show and edit the source; audio is available through the local renderer server. Wind and material-string decimation retains the original mechanics; heated strings require a declared 48 kHz clock. Brass uses an original frankensim-lip-performance-v1 file from your native render workflow and keeps its declared output rate. Voice keeps its native 48 kHz output and authored mechanics substeps. Both share the atmosphere and source-pack controls."),
+      el("p", {}, "Rendering uses the local music_render, voice_rig, material_strings or finite_gas_string executable. The heated string performer evolves its material and finite atmosphere together and returns synchronized CSV observations with the WAV. The hosted review page can show and edit the source. Audio is available through the local renderer server. Wind and material-string decimation retains the original mechanics. Heated strings require a declared 48 kHz clock."),
+      el("p", {}, "Choose a steady trombone, trumpet, horn or tuba study, or open a native brass performance with your own gestures. Brass keeps the declared output rate. Voice uses 48 kHz with authored mechanics substeps, and voice flow rigs keep their original clocks."),
       el("p", {}, "Open experiment loads a complete native source packet, including its original material files, manifest bindings, gas associations and specimen profiles. Save experiment keeps the current configuration in that same format; neither action renders sound. The material-string launcher can prepare these packets directly from a physical assembly."),
       el("p", {}, canonical,
         " · ", el("a", {href: "https://github.com/Dicklesworthstone/frankensim/tree/main/crates/fs-couple/examples/material_strings", target: "_blank", rel: "noopener"}, "String source-pack instructions"),
         " · ", el("a", {href: "https://github.com/Dicklesworthstone/frankensim/blob/main/crates/fs-couple/examples/material_strings/MEASURED_STRINGS.md", target: "_blank", rel: "noopener"}, "Measured string source recipe"),
         " · ", el("a", {href: "https://github.com/Dicklesworthstone/frankensim/tree/main/crates/fs-couple/examples/finite_gas_string", target: "_blank", rel: "noopener"}, "Heated string source-pack instructions"),
         " · ", el("a", { href: "https://github.com/Dicklesworthstone/frankensim/tree/main/apps/instrument-lab#native-wind-and-string-renderer", target: "_blank", rel: "noopener" }, "Local renderer setup"))),
-    atmosphere.element,
+    atmosphere.element, tractInputs, gestures.element, passive,
     el("div", { class: "nw-source-head" }, el("label", { for: "native-wind-source" }, "Performance source"),
       sourceInfo),
     source, attachmentPanel, attachmentEditor, materials.element, profiles.element, finiteGasString.element, gasLibrary, gas.element, decimation,
+    folds.controls, lips.controls, windTrace.controls,
     el("div", { class: "btn-row nw-actions" }, render, cancel, openExperiment, saveExperiment, open, attach, reset, check,
       file, experimentFile, attachmentFile, replacementFile),
-    result, playback, comparison.element);
+    result, playback, folds.view, lips.view, windTrace.view, comparison.element);
   drawAttachments();
   edited();
   void checkConnection();

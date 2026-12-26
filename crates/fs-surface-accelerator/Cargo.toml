@@ -1,0 +1,45 @@
+[package]
+name = "fs-surface-accelerator"
+version = "0.0.1"
+edition = "2024"
+publish = false
+description = "Grid operators, initial states and reference pressure traces for batches of coupled surfaces in fs-vkplate."
+
+# The main workspace does not link this tool's optional device bindings.
+[workspace]
+
+[package.metadata.frankensim]
+layer = "TOOL"
+
+[[bin]]
+name = "render-gpu"
+path = "src/main.rs"
+
+[features]
+default = ["gpu"]
+# Metal on macOS; on other systems cudarc loads the CUDA driver and NVRTC at run time (no CUDA toolkit
+# needed to build, none needed to run on the CPU); the kernel is compiled for the GPU found at start-up.
+gpu = ["cuda", "metal"]
+cuda = ["dep:cudarc"]
+metal = ["dep:metal"]
+
+[dependencies]
+fs-vkplate = { path = "../fs-vkplate" }
+
+[dev-dependencies]
+fs-blake3 = { path = "../fs-blake3" }
+fs-evidence = { path = "../fs-evidence" }
+fs-matdb = { path = "../fs-matdb" }
+fs-qty = { path = "../fs-qty" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "=0.33.0", optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+cudarc = { version = "=0.19.9", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13020"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false

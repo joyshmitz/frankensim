@@ -190,6 +190,7 @@ pub(super) struct KrylovKernel {
     /// `sum_i b_row[i] port_cols_phi2[col][i] / dt`, formed once at build.
     pub(super) impedance: Vec<f64>,
     build_estimate: f64,
+    lossless: bool,
     stats: Arc<KrylovStats>,
     scratch: Scratch,
 }
@@ -227,7 +228,7 @@ fn small_phi(h: &[f64], ld: usize, m: usize) -> Result<[Vec<f64>; 4], DuctError>
     a[m * d + m + 1] = 1.0;
     a[(m + 1) * d + m + 2] = 1.0;
     let shift = series_shift(&a, d, 1.0);
-    let (e, _, _, _) = series_phis(&a, d, 1.0, shift)?;
+    let e = series_exponential(&a, d, 1.0, shift)?;
     let col = |c: usize| -> Vec<f64> { (0..m).map(|i| e[i * d + c]).collect() };
     Ok([col(0), col(m), col(m + 1), col(m + 2)])
 }
@@ -466,6 +467,7 @@ impl<M: DgMedium> DgDuct<M> {
             port_cols_phi2: Vec::new(),
             impedance: Vec::new(),
             build_estimate: 0.0,
+            lossless: self.is_lossless_operator(),
             stats: Arc::new(KrylovStats::default()),
             scratch: Scratch::default(),
         };
@@ -596,7 +598,15 @@ impl DgPropagator {
                 }
             }
         }
-        self.finish_series_step(state, &kernel.ports, &efforts, e_prev, next_tilde, &int_tilde)
+        self.finish_series_step(
+            state,
+            &kernel.ports,
+            &efforts,
+            e_prev,
+            next_tilde,
+            &int_tilde,
+            kernel.lossless,
+        )
     }
 
     /// Measured use of the Krylov kernel (dimension, substeps, nonzeros), or `None` on the dense and

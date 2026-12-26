@@ -3322,13 +3322,13 @@
       "id": "fs-la:gemm-build-fingerprint",
       "owner": "crates/fs-la/build_identity_support.rs",
       "version_const": "GEMM_BUILD_FINGERPRINT_IDENTITY_VERSION",
-      "version": 2,
-      "domain": "frankensim.fs-la.gemm-build-fingerprint.v2",
+      "version": 3,
+      "domain": "frankensim.fs-la.gemm-build-fingerprint.v3",
       "encoder": "gemm_build_fingerprint",
       "digest": "fs-blake3",
       "encoding": "typed-binary",
-      "implementation_fingerprint": "v2-4f6a988e574b08a60459b9cc6d491071da40dce9f8970c2f8cc5987475fe9415",
-      "byte_schema_fingerprint": "v2-9b61e6383d017259e428905f20ae68610f951feeeae93f3ec973a571df74df86",
+      "implementation_fingerprint": "v3-4f6a988e574b08a60459b9cc6d491071da40dce9f8970c2f8cc5987475fe9415",
+      "byte_schema_fingerprint": "v3-9b61e6383d017259e428905f20ae68610f951feeeae93f3ec973a571df74df86",
       "coupling_surface": "fs-la:gemm-build-fingerprint",
       "sources": ["GemmBuildIdentityInput"],
       "encoder_helpers": ["gemm_build_fingerprint_with_domain"],
@@ -3367,12 +3367,12 @@
       "schema_dependencies": ["fs-la:depgraph-receipt"],
       "source_fields": ["GemmBuildIdentityInput.canonical_payload:semantic"],
       "source_bindings": [
-        "GemmBuildIdentityInput.canonical_payload>embedded-payload-schema-v3+build-environment+dependency-graph-evidence+source-closure+external-constellation-inputs+compiler-wrapper-executable-identities"
+        "GemmBuildIdentityInput.canonical_payload>embedded-payload-schema-v4+build-environment+dependency-graph-evidence+source-closure+external-constellation-inputs+compiler-wrapper-executable-identities"
       ],
-      "external_semantic_fields": ["artifact-domain-v2"],
+      "external_semantic_fields": ["artifact-domain-v3"],
       "semantic_fields": [
-        "artifact-domain-v2",
-        "embedded-payload-schema-v3",
+        "artifact-domain-v3",
+        "embedded-payload-schema-v4",
         "build-environment",
         "dependency-graph-evidence",
         "source-closure",
@@ -3381,7 +3381,8 @@
       ],
       "excluded_fields": [
         "source-discovery-order:canonical-path-sort-only",
-        "repository-git-metadata:provenance-only-not-codegen-input"
+        "repository-git-metadata:provenance-only-not-codegen-input",
+        "ambient-path:resolution-only-not-codegen-input"
       ],
       "consumers": [
         "FS_LA_GEMM_BUILD_FINGERPRINT",
@@ -3389,8 +3390,8 @@
         "fs-session:gemm-tune-row-receipt"
       ],
       "mutations": [
-        "artifact-domain-v2:crates/fs-la/tests/build_identity_support.rs#gemm_build_identity_domain_moves_fingerprint",
-        "embedded-payload-schema-v3:crates/fs-la/tests/build_identity_support.rs#embedded_payload_schema_moves_gemm_build_fingerprint",
+        "artifact-domain-v3:crates/fs-la/tests/build_identity_support.rs#gemm_build_identity_domain_moves_fingerprint",
+        "embedded-payload-schema-v4:crates/fs-la/tests/build_identity_support.rs#embedded_payload_schema_moves_gemm_build_fingerprint",
         "build-environment:crates/fs-la/tests/build_identity_support.rs#optional_fields_separate_absent_empty_and_literal_sentinel",
         "dependency-graph-evidence:crates/fs-la/tests/build_identity_support.rs#depgraph_evidence_moves_gemm_build_fingerprint",
         "source-closure:crates/fs-la/tests/build_identity_support.rs#source_fields_are_order_independent_and_content_sensitive",
@@ -3399,7 +3400,8 @@
       ],
       "nonsemantic_mutations": [
         "source-discovery-order:crates/fs-la/tests/build_identity_support.rs#source_fields_are_order_independent_and_content_sensitive",
-        "repository-git-metadata:crates/fs-la/tests/build_identity_support.rs#external_identity_excludes_repository_git_metadata"
+        "repository-git-metadata:crates/fs-la/tests/build_identity_support.rs#external_identity_excludes_repository_git_metadata",
+        "ambient-path:crates/fs-la/tests/build_identity_support.rs#build_identity_excludes_raw_ambient_path"
       ],
       "field_guard": "classify_gemm_build_identity_fields",
       "transport_guard": "gemm_build_fingerprint",
@@ -7611,13 +7613,13 @@
       "id": "fs-package:coverage-decision",
       "owner": "crates/fs-package/src/coverage.rs",
       "version_const": "COVERAGE_DECISION_IDENTITY_VERSION",
-      "version": 8,
-      "domain": "fs-package:v8:coverage-decision",
+      "version": 10,
+      "domain": "fs-package:v10:coverage-decision",
       "encoder": "coverage_report_hash",
       "digest": "blake3-derive-key",
       "encoding": "typed-binary",
-      "implementation_fingerprint": "v8-221ad38e2def2d2cc2f686eab7c4f7aae8d0a2c7c73e26bb48b23a34303baef1",
-      "byte_schema_fingerprint": "v8-61b520d6ce50a881fd7d0112144b7fa787173b0d3323698191663cfd7fbb7a1a",
+      "implementation_fingerprint": "v10-221ad38e2def2d2cc2f686eab7c4f7aae8d0a2c7c73e26bb48b23a34303baef1",
+      "byte_schema_fingerprint": "v10-e9f78ba61a8ff93e4a57ff3aa39747927b62feb04906932b9a276766061bb27c",
       "coupling_surface": "fs-package:coverage-decision",
       "sources": ["PackageCoverageReport", "CoverageDecisionRow"],
       "encoder_helpers": ["coverage_report_hash_with_domain", "CoverageDecisionRow::from_tuple"],
@@ -7635,6 +7637,17 @@
         "crates/fs-crosswalk/src/lib.rs#CROSSWALK_VERSION",
         "crates/fs-crosswalk/src/lib.rs#SUPPORTED_PACKAGE_FORMAT",
         "crates/fs-package/src/lib.rs#FORMAT_VERSION"
+      ],
+      "schema_types": [
+        "crates/fs-crosswalk/src/lib.rs#PackageConcept",
+        "crates/fs-package/src/lib.rs#AdmissionClass",
+        "crates/fs-package/src/lib.rs#EvidencePackage",
+        "crates/fs-package/src/lib.rs#PackageReport",
+        "crates/fs-package/src/lib.rs#SignatureStatus",
+        "crates/fs-package/src/lib.rs#VerificationReceipt",
+        "crates/fs-package/src/lib.rs#VerifiedPackage",
+        "crates/fs-package/src/origin.rs#SignaturePurpose",
+        "crates/fs-package/src/origin.rs#VerificationCapabilities"
       ],
       "schema_dependencies": ["fs-package:verification-receipt"],
       "source_fields": [
@@ -7786,13 +7799,13 @@
       "id": "fs-package:presence-decision",
       "owner": "crates/fs-package/src/coverage.rs",
       "version_const": "PRESENCE_DECISION_IDENTITY_VERSION",
-      "version": 8,
-      "domain": "fs-package:v8:presence-decision",
+      "version": 10,
+      "domain": "fs-package:v10:presence-decision",
       "encoder": "presence_report_hash",
       "digest": "blake3-derive-key",
       "encoding": "typed-binary",
-      "implementation_fingerprint": "v8-80ef1bb68c699314edb53239ba4888ca9011345f5d3c8cc52433ec163c58190a",
-      "byte_schema_fingerprint": "v8-f096176e79f6c0ac140ccc365a3c394d000053de3fae0615e3ee491b2fee2695",
+      "implementation_fingerprint": "v10-80ef1bb68c699314edb53239ba4888ca9011345f5d3c8cc52433ec163c58190a",
+      "byte_schema_fingerprint": "v10-1abd3ffdf5e053e79f91863db8e2bf762e13a5fa01df8d56c36138eb1829910f",
       "coupling_surface": "fs-package:presence-decision",
       "sources": ["PackagePresenceReport", "ConceptPresence"],
       "encoder_helpers": [
@@ -7823,6 +7836,16 @@
         "crates/fs-crosswalk/src/lib.rs#CROSSWALK_VERSION",
         "crates/fs-crosswalk/src/lib.rs#SUPPORTED_PACKAGE_FORMAT",
         "crates/fs-package/src/lib.rs#FORMAT_VERSION"
+      ],
+      "schema_types": [
+        "crates/fs-package/src/lib.rs#AdmissionClass",
+        "crates/fs-package/src/lib.rs#EvidencePackage",
+        "crates/fs-package/src/lib.rs#PackageReport",
+        "crates/fs-package/src/lib.rs#SignatureStatus",
+        "crates/fs-package/src/lib.rs#VerificationReceipt",
+        "crates/fs-package/src/lib.rs#VerifiedPackage",
+        "crates/fs-package/src/origin.rs#SignaturePurpose",
+        "crates/fs-package/src/origin.rs#VerificationCapabilities"
       ],
       "schema_dependencies": ["fs-package:verification-receipt"],
       "source_fields": [
@@ -13070,20 +13093,20 @@
       "id": "xtask:constellation-bootstrap-provenance",
       "owner": "xtask/src/bootstrap_provenance.rs",
       "symbol": "write_bootstrap_provenance",
-      "version": 3,
-      "domain": "org.frankensim.xtask.constellation-bootstrap-provenance.v3",
-      "implementation_fingerprint": "v3-f9a67aa6b4140e22cd68247ab423bfdfc6cf51350d28f0566729257263c0ed80",
-      "byte_schema_fingerprint": "v3-17d156029f9a4499b427e8e3445b79b1c12a039f7b319e956ac91c4f4ba3b0c9",
+      "version": 4,
+      "domain": "org.frankensim.xtask.constellation-bootstrap-provenance-writer.v4",
+      "implementation_fingerprint": "v4-f0836cb18568d09665be3dc6c5238e75edc3ba608a89f772c060645895c0a38a",
+      "byte_schema_fingerprint": "v4-b6cb2d8d0eca6a5f452047b70faf05082dfbd9593737531423fb5d657a513f7b",
       "schema_children": []
     },
     {
       "id": "xtask:constellation-lock",
-      "owner": "xtask/src/main.rs",
+      "owner": "xtask/src/constellation_lock_writer.rs",
       "symbol": "write_constellation_lock",
-      "version": 2,
-      "domain": "org.frankensim.xtask.constellation-lock-writer.v2",
-      "implementation_fingerprint": "v2-33ec39fde7adf9ce622133b72c8a5c025ce684a5f1b67b1bc0b0e6996e6fb469",
-      "byte_schema_fingerprint": "v2-0506292308ea8d37878e36047ad94e137f681acd824745bc8ffb63d4ab46a801",
+      "version": 3,
+      "domain": "org.frankensim.xtask.constellation-lock-writer.v3",
+      "implementation_fingerprint": "v3-28523d116c2f4cbeeeb555025ab503e8855cd61faaa04599f00c69e09b37b7f6",
+      "byte_schema_fingerprint": "v3-3c77d4e2ae92be6e118ab76d8101daf891dd6c109deedba36a61907ca1c29517",
       "schema_children": []
     }
   ],

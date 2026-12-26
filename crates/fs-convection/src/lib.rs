@@ -33,6 +33,9 @@ pub use natural::{HorizontalPlateFacing, NaturalConvectionGeometry};
 
 /// Source-bearing compartment-fire correlations and public-data comparisons.
 pub mod fire;
+/// Coupled convection and Stefan binary-film evaporation `Component` adapter.
+#[cfg(feature = "component")]
+pub mod component;
 
 use fs_evidence::{
     Ambition, Evidence, ModelCard, ModelEvidence, NumericalCertificate, ProvenanceHash,
@@ -102,12 +105,14 @@ pub enum CorrelationId {
     WrightVerticalAirLayer,
     /// Thermally developing laminar tube with explicit bulk-to-wall viscosity.
     SiederTateLaminar,
+    /// Mean forced convection over an isolated sphere at a fixed diameter, IJHMT (2005).
+    WidePrandtlSphere,
 }
 
 impl CorrelationId {
     /// Complete catalog order. This is stable audit order, not a selection
     /// preference.
-    pub const ALL: [CorrelationId; 25] = [
+    pub const ALL: [CorrelationId; 26] = [
         Self::CircularDuctLaminarCwt,
         Self::CircularDuctLaminarChf,
         Self::CircularDuctHausen,
@@ -133,6 +138,7 @@ impl CorrelationId {
         Self::SiederTateTurbulent,
         Self::GnielinskiDeveloping,
         Self::SiederTateLaminar,
+        Self::WidePrandtlSphere,
     ];
 
     /// Stable model-card identifier.
@@ -167,6 +173,7 @@ impl CorrelationId {
             }
             Self::ChurchillSphere => "convection.churchill-sphere",
             Self::WhitakerSphere => "convection.whitaker-sphere",
+            Self::WidePrandtlSphere => "convection.wide-prandtl-sphere",
             Self::HollandsHorizontalAirLayer => "convection.hollands-horizontal-air-layer",
             Self::HollandsInclinedAirLayer => "convection.hollands-inclined-air-layer",
             Self::WrightVerticalAirLayer => "convection.wright-vertical-air-layer",
@@ -227,6 +234,7 @@ impl CorrelationId {
             Self::WhitakerSphere => {
                 "Nu_D = 2 + (0.4 Re_D^(1/2) + 0.06 Re_D^(2/3)) Pr^0.4 (mu_bulk/mu_surface)^(1/4)"
             }
+            Self::WidePrandtlSphere => "Nu_D = 2 + 0.47 Re_D^(1/2) Pr^0.36",
             Self::HollandsHorizontalAirLayer => {
                 "Nu_gap = 1 for signed Ra <= 1708; otherwise 1 + 1.44(1-1708/Ra) + max(0,(Ra/5830)^(1/3)-1); Ra = g beta (T_lower-T_upper) gap^3/(nu alpha)"
             }
@@ -259,6 +267,11 @@ pub enum DiscrepancyBasis {
     /// Conservative engineering allowance used until a retained validation
     /// dataset replaces it. It is not represented as source-published data.
     EngineeringAllowance,
+    /// Measured relative discrepancy band against a retained Level-B cross-code
+    /// refinement ladder in `fs-vvreg` (for example D3Q19 LBM + FV developing
+    /// conjugate duct solves). Physical claim authority remains `Estimated`,
+    /// never L4 experimental validation.
+    MeasuredLevelBCrossCode,
 }
 
 /// Which source-authority region produced one admitted evaluation.
@@ -1018,6 +1031,9 @@ fn evaluate_formula(
                 * det::pow(group("Pr"), 0.4)
                 * det::pow(group("mu_bulk_over_surface"), 0.25)
         }
+        CorrelationId::WidePrandtlSphere => {
+            2.0 + 0.47 * det::sqrt(group("Re")) * det::pow(group("Pr"), 0.36)
+        }
         CorrelationId::HollandsHorizontalAirLayer => enclosed::nusselt(group("Ra")),
         CorrelationId::HollandsInclinedAirLayer => {
             enclosed::inclined_nusselt(group("Ra"), group("inclination_degrees"))
@@ -1239,8 +1255,8 @@ fn card_for(id: CorrelationId) -> CorrelationCard {
                 "rough or interrupted fins",
                 "shroud, bypass, or array-interference effects",
             ],
-            0.15,
-            DiscrepancyBasis::EngineeringAllowance,
+            0.05,
+            DiscrepancyBasis::MeasuredLevelBCrossCode,
         ),
         CorrelationId::DittusBoelter => (
             DITTUS_BOELTER,
@@ -1498,6 +1514,27 @@ fn card_for(id: CorrelationId) -> CorrelationCard {
             0.30,
             DiscrepancyBasis::EngineeringAllowance,
         ),
+        CorrelationId::WidePrandtlSphere => (
+            SourceProvenance {
+                citation: "International Journal of Heat and Mass Transfer (2005), Eq. (11)",
+                identifier: "doi:10.1016/j.ijheatmasstransfer.2005.05.025",
+            },
+            ValidityDomain::unconstrained()
+                .with("Re", 100.0, 50_000.0)
+                .with("Pr", 0.003, 10.0),
+            vec![
+                "mean forced convection over one isolated sphere, using diameter for Re and Nu",
+                "hold fluid properties fixed at the declared state and count the Nu=2 term once",
+                "the 20% allowance reflects the scale of the reported liquid comparisons only",
+            ],
+            vec![
+                "mixed or natural convection, strong property changes or stagnation",
+                "confined or packed arrays, nonspherical or evaporating bodies",
+                "air and oven performance are not validated by the liquid comparisons",
+            ],
+            0.20,
+            DiscrepancyBasis::EngineeringAllowance,
+        ),
         CorrelationId::HorizontalPlateUnstableLaminar
         | CorrelationId::HorizontalPlateUnstableTurbulent
         | CorrelationId::HorizontalPlateStable => {
@@ -1540,7 +1577,7 @@ fn card_for(id: CorrelationId) -> CorrelationCard {
         }
     };
     let model_version = match id {
-        CorrelationId::RectangularDuctLaminarCwtDevelopingPr072 => "1.1.0",
+        CorrelationId::RectangularDuctLaminarCwtDevelopingPr072 => "1.2.0",
         _ => "1.0.0",
     };
     CorrelationCard {

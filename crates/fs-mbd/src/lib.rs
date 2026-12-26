@@ -20,41 +20,98 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Joint generalized fluid added-mass assembly for hinged and articulated rigid bodies.
+pub mod added_mass;
+/// Offline cross-term added-mass extraction panel.
+pub mod added_mass_panel;
 pub mod articulated;
 pub mod articulated_contacts;
 pub mod articulated_impact;
 /// Full-inertia rigid assembly, separation, and inelastic latching.
 pub mod assembly;
+/// Atomic fixed-step composition of declared multi-channel mechanical wrenches.
+pub mod channel_mechanics;
+/// Typed multi-channel mechanical composition declarations and exactly-once energy receipts.
+pub mod channel_ports;
+/// Replay-to-native cinematic trajectory export and content-addressed manifest.
+pub mod cinematic_export;
 pub mod component;
+/// Confined compression and interface shear of compressible ground under a lugged drum.
+pub mod compressible_ground;
+/// Crossover-class human-in-the-loop neuromuscular/remanent pilot controller.
+pub mod crossover_pilot;
 pub mod daimler;
 pub mod davinci;
+/// Bounded dynamic unilateral-contact rigid-disc solver over FRep geometry and tribology.
+pub mod disc_contact;
 /// Coupled normal/Coulomb events on native rigid-body momenta.
 pub mod frictional_impact;
 pub mod goddard;
 /// Conservative uniform and spatial gravity on the native rigid-body state.
+/// Type-adapter seam between `fs-mbd` rigid-body state and `fs-geom` frames.
+pub mod geom_adapter;
 pub mod gravity;
 pub mod howe;
+/// Commercial kitchen multi-agent crew, `20.5" x 26"` speed-rack & dynamic door-swing spatial-contact flow (`KM6.4`).
+pub mod kitchen_flow;
+/// Anthropometric 3D commercial kitchen staff whole-body IK, two-handed tool-grasp manipulation,
+/// bidirectional physics coupling, zero-collision locomotion & `fldt.catering.sim_replay.v2` (`KM10.6`).
+pub mod kitchen_human;
 /// Exact held linear drag, spherical spin decay and integrated source work.
+/// Unilateral launch-rail constraint with force-based release.
+pub mod launch_rail;
 pub mod linear_drag;
+/// Rigid multibody core: PGA canonicalization, certified inertia, Krawczyk enclosures, and 3 integrator lanes.
+pub mod mbd_core;
+/// Shared `Arc<ArticulatedModel>` and per-world mutable `ArticulatedData`.
+pub mod model_data;
+/// Persistent Moreau--Jean Signorini--Coulomb contact stepper with witness migration.
+pub mod moreau_jean;
+/// Coordinate and admission adapter for finite-patch normal contact laws.
+pub mod normal_contact;
 pub mod otis;
 pub mod otto;
+/// Partitioned integrator, time-scale certificates, and articulated contact/impact/stops.
+pub mod partitioned;
+/// Finite-patch contact kinematics, curvature metadata, and surface-order creepage.
+pub mod patch_kinematics;
+/// Deterministic multi-cue perceptual sensor/delay model over rigid-body motion.
+pub mod pilot_perception;
 pub mod planar_drive;
+/// Terrain heightfield grid and launch-rail clearance pre-launch support.
+pub mod prelaunch;
+/// Fixed-step 6-DOF Lie-group rigid-body spine and geared/passive rotor dynamics.
+pub mod rigid_spine;
 /// Full-inertia RATTLE projection for rigid material-point constraints.
 pub mod rigid_rattle;
 pub mod robot_models;
 pub mod rocket;
+/// Generic world-frame rolling and contour-loss contact wrench adapter over `fs-tribo`.
+pub mod rolling_contact;
+/// Ideal-conservative contact-constrained rolling-disc rigid-body baseline.
+pub mod rolling_disc_baseline;
 pub mod roomba;
 /// Full-mass rotor-bearing spectra, forced response and momentum-aware trajectories.
 pub mod rotordynamics;
 pub mod salisbury;
+/// Deterministic state ring buffer and record/replay ledger.
+pub mod state_replay;
+/// Finite-patch tangential partial-slip and smooth friction contact adapter.
+pub mod tangential_contact;
+/// Three-stage robotics sensors, lazy `rne_post_constraint`, and `ContactSensor`.
+pub mod sensors;
 /// World-held torques and forces at rotating material points.
 pub mod spatial_loads;
 /// Complete finite-mass sphere-pair flight, frictional impact, and recoil.
 pub mod sphere_pair;
 /// Ballistic sphere/plane impacts, sustained support, sliding, and rolling.
 pub mod sphere_plane;
+/// Canonical 15-bit `StateMask` (including `SLEEP`) and packed `extract_state`.
+pub mod state_mask;
 /// Coupled finite-patch friction on native rigid-body momenta.
 pub mod tangential_friction;
+/// Studio/RL telemetry, warning/timer ledgers, branching `SimHistory`, and `StepControl` pacemaker.
+pub mod telemetry;
 pub mod tri_wheel_cluster;
 pub mod versatran;
 
@@ -128,7 +185,8 @@ impl Vec3 {
             // Symmetric TwoProd tails preserve antisymmetry as well as exact
             // cancellation. Near parallelism, ab-cd is exact by Sterbenz's
             // lemma; the tails recover the otherwise lost physical moment.
-            difference + (a.mul_add(b, -ab) - c.mul_add(d, -cd))
+            difference
+                + (fs_math::eft::two_prod_tail(a, b, ab) - fs_math::eft::two_prod_tail(c, d, cd))
         }
         Self::new(
             difference_of_products(self.y, other.z, self.z, other.y),
@@ -216,6 +274,8 @@ pub enum DynamicsError {
     UnsupportedReferenceOffset,
     /// A step duration must be finite and strictly positive.
     InvalidStepDuration,
+    /// A per-second damping loss fraction must be finite and lie in `[0, 1]`.
+    InvalidDampingFraction,
     /// The bounded implicit rotational solve did not converge; reduce the step.
     RotationalSolveFailed,
 }
@@ -248,6 +308,8 @@ impl fmt::Display for DynamicsError {
             Self::InvalidStepDuration => {
                 formatter.write_str("step duration must be finite and positive")
             }
+            Self::InvalidDampingFraction => formatter
+                .write_str("damping loss fraction per second must be finite and lie in [0, 1]"),
             Self::RotationalSolveFailed => formatter.write_str(
                 "implicit rotational midpoint did not converge; reduce the step duration",
             ),
@@ -807,6 +869,223 @@ impl MassProperties {
         )
         .map(|_| ())
     }
+}
+
+/// Relative principal-inertia conditioning ratio floor (`32 * f64::EPSILON`).
+///
+/// Scale-free: a micro-scale MEMS or watch-gear body with principal moments
+/// around `1e-18 kg·m^2` passes conditioning as long as `I_min > 32 * eps * I_max`,
+/// without any dimensional absolute cutoff.
+pub const PRINCIPAL_INERTIA_RELATIVE_FLOOR: f64 = 32.0 * f64::EPSILON;
+
+/// Compute inverse principal inertia `[1/I_x, 1/I_y, 1/I_z]` under a scale-free
+/// relative conditioning test `I_min > 0 && I_min > 32 * f64::EPSILON * I_max`.
+///
+/// Refuses non-finite, non-positive, or relatively singular tensors with
+/// [`DynamicsError::InvalidPrincipalInertia`] while admitting well-conditioned
+/// micro-scale bodies (e.g. `1e-18 kg·m^2`) cleanly.
+pub fn principal_inverse_inertia_conditioned(
+    principal_moments: [f64; 3],
+) -> Result<[f64; 3], DynamicsError> {
+    if principal_moments.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return Err(DynamicsError::InvalidPrincipalInertia);
+    }
+    let i_max = principal_moments[0]
+        .max(principal_moments[1])
+        .max(principal_moments[2]);
+    let i_min = principal_moments[0]
+        .min(principal_moments[1])
+        .min(principal_moments[2]);
+    if !(i_min > PRINCIPAL_INERTIA_RELATIVE_FLOOR * i_max) {
+        return Err(DynamicsError::InvalidPrincipalInertia);
+    }
+    let inv = [
+        1.0 / principal_moments[0],
+        1.0 / principal_moments[1],
+        1.0 / principal_moments[2],
+    ];
+    if inv.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return Err(DynamicsError::InvalidPrincipalInertia);
+    }
+    Ok(inv)
+}
+
+/// Opt-in mass properties for explicitly admitted degenerate point-mass or
+/// collinear-line sub-models where one or more principal rotational axes have
+/// zero or relatively singular moment of inertia.
+///
+/// Unlike [`MassProperties`] (which remains strictly symmetric positive-definite
+/// for 3D solid volumes), [`LockedAxisMassProperties`] locks each singular
+/// principal axis (`I_k == 0` or `I_k <= 32 * eps * I_max`) to exact `0.0`
+/// inverse inertia rather than inventing a fictitious unit-sphere inertia.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LockedAxisMassProperties {
+    mass: f64,
+    principal_moments: [f64; 3],
+    inverse_principal_moments: [f64; 3],
+    locked_axes: [bool; 3],
+    principal_to_body: UnitQuaternion,
+}
+
+impl LockedAxisMassProperties {
+    /// Validate mass and principal moments (`>= 0`), locking any zero or
+    /// relatively singular principal axis to exact `0.0` inverse inertia.
+    pub fn new(
+        mass: f64,
+        principal_moments: [f64; 3],
+        principal_to_body: UnitQuaternion,
+    ) -> Result<Self, DynamicsError> {
+        if !mass.is_finite() || mass <= 0.0 {
+            return Err(DynamicsError::InvalidMass);
+        }
+        if principal_moments.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(DynamicsError::InvalidPrincipalInertia);
+        }
+        let i_max = principal_moments[0]
+            .max(principal_moments[1])
+            .max(principal_moments[2]);
+        let mut inverse_principal_moments = [0.0; 3];
+        let mut locked_axes = [false; 3];
+        for k in 0..3 {
+            let ik = principal_moments[k];
+            if ik == 0.0 || (i_max > 0.0 && ik <= PRINCIPAL_INERTIA_RELATIVE_FLOOR * i_max) {
+                locked_axes[k] = true;
+                inverse_principal_moments[k] = 0.0;
+            } else {
+                let inv = 1.0 / ik;
+                if !inv.is_finite() || inv <= 0.0 {
+                    return Err(DynamicsError::InvalidPrincipalInertia);
+                }
+                inverse_principal_moments[k] = inv;
+            }
+        }
+        Ok(Self {
+            mass,
+            principal_moments,
+            inverse_principal_moments,
+            locked_axes,
+            principal_to_body,
+        })
+    }
+
+    /// Mass in kilograms (`> 0`).
+    #[must_use]
+    pub const fn mass(self) -> f64 {
+        self.mass
+    }
+
+    /// Principal moments `[I_x, I_y, I_z]` in kg·m² (`>= 0`).
+    #[must_use]
+    pub const fn principal_moments(self) -> [f64; 3] {
+        self.principal_moments
+    }
+
+    /// Inverse principal moments `[1/I_x, 1/I_y, 1/I_z]` (`0.0` on locked axes).
+    #[must_use]
+    pub const fn inverse_principal_moments(self) -> [f64; 3] {
+        self.inverse_principal_moments
+    }
+
+    /// Per-axis lock mask (`true` where the principal axis has exact `0.0` inverse inertia).
+    #[must_use]
+    pub const fn locked_axes(self) -> [bool; 3] {
+        self.locked_axes
+    }
+
+    /// Fixed orientation mapping principal coordinates into body coordinates.
+    #[must_use]
+    pub const fn principal_axes_to_body(self) -> UnitQuaternion {
+        self.principal_to_body
+    }
+
+    /// Convert body-frame angular momentum into body-frame angular velocity,
+    /// producing exact zero angular velocity along every locked principal axis.
+    #[must_use]
+    pub fn angular_velocity_body(self, angular_momentum_body: Vec3) -> Vec3 {
+        let p = self
+            .principal_to_body
+            .rotate_world_to_body(angular_momentum_body);
+        let omega_principal = Vec3::new(
+            p.x * self.inverse_principal_moments[0],
+            p.y * self.inverse_principal_moments[1],
+            p.z * self.inverse_principal_moments[2],
+        );
+        self.principal_to_body
+            .rotate_body_to_world(omega_principal)
+    }
+}
+
+/// Convert a physical 1-second velocity loss fraction `c in [0, 1]` into an
+/// effective per-step linear damping rate `r_eff` \[1/s\] such that applying
+/// `v_{k+1} = v_k * (1 - r_eff * dt_s)` over `N = 1 / dt_s` substeps yields
+/// `v(1.0) = v_0 * (1 - c)` identically across arbitrary step sizes `dt_s`.
+///
+/// Uses a 4-term Maclaurin expansion for `c < 1e-8` (avoiding `1 - c`
+/// cancellation) and composes with `fs_math::det::ln` +
+/// `fs_math::decay::decayed_fraction` for cross-ISA determinism. Saturates at
+/// `1 / dt_s` when `c == 1.0`.
+pub fn step_invariant_damping_rate(
+    fraction_lost_per_sec: f64,
+    dt_s: f64,
+) -> Result<f64, DynamicsError> {
+    if !fraction_lost_per_sec.is_finite() {
+        return Err(DynamicsError::NonFinite("fraction_lost_per_sec"));
+    }
+    if !(0.0..=1.0).contains(&fraction_lost_per_sec) {
+        return Err(DynamicsError::InvalidDampingFraction);
+    }
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return Err(DynamicsError::InvalidStepDuration);
+    }
+    if fraction_lost_per_sec == 0.0 {
+        return Ok(0.0);
+    }
+    if fraction_lost_per_sec == 1.0 {
+        let rate = 1.0 / dt_s;
+        if !rate.is_finite() {
+            return Err(DynamicsError::InvalidStepDuration);
+        }
+        return Ok(rate);
+    }
+    let f = fraction_lost_per_sec;
+    let neg_ln_1m = if f < 1.0e-8 {
+        // Exact 4-term Maclaurin series for -ln(1 - f) = f + f^2/2 + f^3/3 + f^4/4
+        // (truncation error <= f^5 / 5 < 2e-41 for f < 1e-8).
+        f * (1.0 + f * (0.5 + f * ((1.0 / 3.0) + f * 0.25)))
+    } else {
+        -fs_math::det::ln(1.0 - f)
+    };
+    let exposure = dt_s * neg_ln_1m;
+    if !exposure.is_finite() || exposure < 0.0 {
+        return Err(DynamicsError::InvalidStepDuration);
+    }
+    let decayed = fs_math::decay::decayed_fraction(exposure);
+    let rate = decayed / dt_s;
+    if !rate.is_finite() || rate < 0.0 {
+        return Err(DynamicsError::InvalidStepDuration);
+    }
+    Ok(rate)
+}
+
+/// Apply one substep of exact step-size-invariant exponential damping to a
+/// scalar velocity component using [`step_invariant_damping_rate`].
+pub fn apply_step_invariant_damping(
+    velocity: f64,
+    fraction_lost_per_sec: f64,
+    dt_s: f64,
+) -> Result<f64, DynamicsError> {
+    if !velocity.is_finite() {
+        return Err(DynamicsError::NonFinite("velocity"));
+    }
+    let rate = step_invariant_damping_rate(fraction_lost_per_sec, dt_s)?;
+    if fraction_lost_per_sec == 1.0 {
+        return Ok(0.0);
+    }
+    let next = velocity * (1.0 - rate * dt_s);
+    if !next.is_finite() {
+        return Err(DynamicsError::NonFinite("damped velocity"));
+    }
+    Ok(next)
 }
 
 /// Momentum-form state of one unconstrained rigid body.
@@ -1691,7 +1970,12 @@ pub fn apply_equal_and_opposite_impulse_at_body_points(
     })
 }
 
-/// Constant external wrench over one step, in declared world/body frames.
+/// External wrench held over one rigid-body step, with mixed-frame storage.
+///
+/// `force_world` is expressed in world axes and `torque_body` is the moment
+/// about the center of mass expressed in body axes. Both components of
+/// [`fs_ga::Wrench`] share a frame, so convert them explicitly when creating
+/// this type. The held body-frame torque co-rotates with the body.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Wrench {
     /// Applied force in newtons, expressed in the world frame.
@@ -1702,10 +1986,48 @@ pub struct Wrench {
 
 impl Wrench {
     /// The zero wrench.
-    pub const ZERO: Self = Self {
-        force_world: Vec3::ZERO,
-        torque_body: Vec3::ZERO,
-    };
+    pub const ZERO: Self = Self::from_world_force_body_torque(Vec3::ZERO, Vec3::ZERO);
+
+    /// Constructs a wrench already expressed in the stored world/body frames.
+    #[must_use]
+    pub const fn from_world_force_body_torque(force_world: Vec3, torque_body: Vec3) -> Self {
+        Self {
+            force_world,
+            torque_body,
+        }
+    }
+
+    /// Converts a force and COM torque expressed in world axes at `orientation`.
+    ///
+    /// The orientation maps body axes to world axes. The conversion rotates
+    /// only the torque and preserves its reference point.
+    #[must_use]
+    pub fn from_world_wrench(
+        force_world: Vec3,
+        torque_world: Vec3,
+        orientation: UnitQuaternion,
+    ) -> Self {
+        Self::from_world_force_body_torque(
+            force_world,
+            orientation.rotate_world_to_body(torque_world),
+        )
+    }
+
+    /// Converts a force and COM torque expressed in body axes at `orientation`.
+    ///
+    /// The orientation maps body axes to world axes. The conversion rotates
+    /// only the force and preserves the torque's reference point.
+    #[must_use]
+    pub fn from_body_wrench(
+        force_body: Vec3,
+        torque_body: Vec3,
+        orientation: UnitQuaternion,
+    ) -> Self {
+        Self::from_world_force_body_torque(
+            orientation.rotate_body_to_world(force_body),
+            torque_body,
+        )
+    }
 
     fn validate(self) -> Result<(), DynamicsError> {
         if !self.force_world.is_finite() {
@@ -2427,6 +2749,61 @@ fn solve_rotation_3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Result<[f64; 3], D
     Ok(x)
 }
 
+/// Exact principal-frame Jacobian `J_L` of the implicit midpoint rotational
+/// momentum equation `L_mid - (h/2) (I^-1 L_mid x L_mid) = L_0 + (h/2) tau`,
+/// so `d(omega_mid_principal) / d(tau_principal) = (h/2) I_p^-1 J_L^-1`.
+pub(crate) fn midpoint_rotation_tangent(
+    before: Vec3,
+    orientation: UnitQuaternion,
+    properties: MassProperties,
+    torque: Vec3,
+    h: f64,
+    direction: Vec3,
+    adjoint: bool,
+) -> Result<Vec3, DynamicsError> {
+    if !h.is_finite() || h <= 0.0 {
+        return Err(DynamicsError::InvalidStepDuration);
+    }
+    properties.validate()?;
+    if !before.is_finite() || !torque.is_finite() || !direction.is_finite() {
+        return Err(DynamicsError::NonFinite("rotational.tangent_input"));
+    }
+    let (after_body, _) = implicit_rotation_step(before, orientation, properties, torque, h, false)?;
+    let mid_p = properties.to_principal(before.scale(0.5).add(after_body.scale(0.5)));
+    let inertia = properties.principal_inertia_body;
+    let inv_i = [1.0 / inertia.x, 1.0 / inertia.y, 1.0 / inertia.z];
+    let a = [
+        0.5 * h * (inv_i[2] - inv_i[1]),
+        0.5 * h * (inv_i[0] - inv_i[2]),
+        0.5 * h * (inv_i[1] - inv_i[0]),
+    ];
+    let jac = [
+        [1.0, -a[0] * mid_p.z, -a[0] * mid_p.y],
+        [-a[1] * mid_p.z, 1.0, -a[1] * mid_p.x],
+        [-a[2] * mid_p.y, -a[2] * mid_p.x, 1.0],
+    ];
+    let dir_p = properties.to_principal(direction);
+    let out_p = if adjoint {
+        let jac_t = [
+            [jac[0][0], jac[1][0], jac[2][0]],
+            [jac[0][1], jac[1][1], jac[2][1]],
+            [jac[0][2], jac[1][2], jac[2][2]],
+        ];
+        let rhs = [dir_p.x * inv_i[0], dir_p.y * inv_i[1], dir_p.z * inv_i[2]];
+        let z = solve_rotation_3(jac_t, rhs)?;
+        Vec3::new(0.5 * h * z[0], 0.5 * h * z[1], 0.5 * h * z[2])
+    } else {
+        let rhs = [0.5 * h * dir_p.x, 0.5 * h * dir_p.y, 0.5 * h * dir_p.z];
+        let dl = solve_rotation_3(jac, rhs)?;
+        Vec3::new(dl[0] * inv_i[0], dl[1] * inv_i[1], dl[2] * inv_i[2])
+    };
+    let out_body = properties.from_principal(out_p);
+    if !out_body.is_finite() {
+        return Err(DynamicsError::NonFinite("rotational.tangent_output"));
+    }
+    Ok(out_body)
+}
+
 fn free_rotation_step_compensated(
     orientation: UnitQuaternion,
     momentum: [Dd; 3],
@@ -2568,6 +2945,34 @@ mod tests {
         let rotated = positive.rotate_body_to_world(Vec3::new(1.0, 0.0, 0.0));
         assert_close(rotated.x, -1.0, EPSILON);
         assert_close(rotated.y, 0.0, EPSILON);
+    }
+
+    #[test]
+    fn wrench_constructors_preserve_mixed_frames_and_round_trip() {
+        let orientation =
+            UnitQuaternion::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), core::f64::consts::FRAC_PI_2)
+                .unwrap();
+        // G0: use a known 90-degree rotation to check each conversion's
+        // direction independently of the round trip.
+        let force_body = Vec3::new(2.0, 3.0, 4.0);
+        let force_world = Vec3::new(-3.0, 2.0, 4.0);
+        let torque_body = Vec3::new(-5.0, 6.0, -7.0);
+        let torque_world = Vec3::new(-6.0, -5.0, -7.0);
+        let mixed = Wrench::from_world_force_body_torque(force_world, torque_body);
+        assert_eq!(mixed.force_world, force_world);
+        assert_eq!(mixed.torque_body, torque_body);
+
+        let from_world = Wrench::from_world_wrench(force_world, torque_world, orientation);
+        let from_body = Wrench::from_body_wrench(force_body, torque_body, orientation);
+        assert_eq!(from_world.force_world, mixed.force_world);
+        assert_eq!(from_body.torque_body, mixed.torque_body);
+        assert!(from_world.torque_body.sub(mixed.torque_body).norm_squared() <= 1.0e-26);
+        assert!(from_body.force_world.sub(mixed.force_world).norm_squared() <= 1.0e-26);
+
+        let recovered_world = orientation.rotate_body_to_world(from_world.torque_body);
+        let recovered_body = orientation.rotate_world_to_body(from_body.force_world);
+        assert!(recovered_world.sub(torque_world).norm_squared() <= 1.0e-26);
+        assert!(recovered_body.sub(force_body).norm_squared() <= 1.0e-26);
     }
 
     #[test]

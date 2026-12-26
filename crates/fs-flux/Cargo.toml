@@ -6,15 +6,20 @@ license-file.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "Incompressible Navier-Stokes, FEEC-native: H(div)-conforming RT0 velocities (exactly divergence-free, pressure-robust), interior-penalty viscous DG, upwind convection, coupled steady and IMEX transient solves, discrete adjoints."
+autotests = false
 
 [package.metadata.frankensim]
 layer = "L3"
 
 [features]
 default = ["continuum", "quarter-wave"]
-continuum = ["cavitation", "surface-surfactant", "dep:fs-exec", "dep:fs-la", "dep:fs-material", "dep:fs-math", "dep:fs-mesh", "dep:fs-qty", "dep:fs-solid", "dep:fs-solver", "dep:fs-sparse", "dep:fs-time", "dep:fs-thermochem"]
+continuum = ["dep:fs-exec", "dep:fs-la", "dep:fs-material", "dep:fs-math", "dep:fs-mesh", "dep:fs-qty", "dep:fs-solid", "dep:fs-solver", "dep:fs-sparse", "dep:fs-time", "dep:fs-thermochem"]
+# Frozen unreached capillary/meniscus module (bead frankensim-rc-1109-root-3gc12.8.4).
+capillary = ["dep:fs-math"]
+# Frozen unreached osmotic membrane transport module (bead frankensim-rc-1109-root-3gc12.8.4).
+osmosis = ["continuum"]
 # Thermodynamic interface forces without the bulk continuum dependency graph.
-surface-surfactant = ["dep:fs-math"]
+surface-surfactant = ["capillary", "dep:fs-math"]
 # Finite aqueous adsorption/desorption on the original surface inventories.
 surface-soluble = ["surface-surfactant", "dep:fs-material", "dep:fs-thermochem"]
 cavitation = ["dep:fs-material", "dep:fs-la", "dep:fs-math"]
@@ -28,6 +33,8 @@ experimental-miscibility = ["dep:fs-thermochem", "dep:fs-qty", "dep:fs-math"]
 experimental-miscibility-material = ["experimental-miscibility", "dep:fs-material"]
 # Reuse the same authored local closures as LBM and conjugate finite volumes.
 experimental-sgs = ["experimental-compressible", "dep:fs-lbm", "dep:fs-math", "dep:fs-thermochem"]
+# Umbrella feature enabling all frozen unreached modules for nightly matrix compilation (.8.4).
+frozen-unreached = ["capillary", "surface-soluble", "osmosis", "cavitation", "caloric-cavitation", "experimental-miscibility", "experimental-miscibility-material"]
 
 [dependencies]
 fs-atmo = { path = "../fs-atmo", optional = true }
@@ -55,9 +62,29 @@ fs-thermochem = { path = "../fs-thermochem" }
 fs-qty = { path = "../fs-qty" }
 
 [[test]]
-name = "material_capillary"
-path = "tests/material_capillary.rs"
+name = "continuum_core"
+path = "tests/continuum_core/main.rs"
 required-features = ["continuum"]
+
+[[test]]
+name = "continuum_transport"
+path = "tests/continuum_transport/main.rs"
+required-features = ["continuum"]
+
+[[test]]
+name = "continuum_rheology"
+path = "tests/continuum_rheology/main.rs"
+required-features = ["continuum"]
+
+[[test]]
+name = "incompressible_sgs"
+path = "tests/incompressible_sgs.rs"
+required-features = ["continuum", "experimental-sgs"]
+
+[[test]]
+name = "moving_boundary_lbm_e5"
+path = "tests/moving_boundary_lbm_e5.rs"
+required-features = ["continuum", "experimental-sgs"]
 
 [[test]]
 name = "miscibility_flow"
@@ -70,39 +97,9 @@ path = "tests/miscibility_material.rs"
 required-features = ["experimental-miscibility-material"]
 
 [[test]]
-name = "ale_gcl"
-path = "tests/ale_gcl.rs"
-required-features = ["continuum"]
-
-[[test]]
-name = "battery"
-path = "tests/battery.rs"
-required-features = ["continuum"]
-
-[[test]]
-name = "gas_film"
-path = "tests/gas_film.rs"
-required-features = ["continuum"]
-
-[[test]]
-name = "reduced_aero"
-path = "tests/reduced_aero.rs"
-required-features = ["continuum"]
-
-[[test]]
-name = "material_flow"
-path = "tests/material_flow.rs"
-required-features = ["continuum"]
-
-[[test]]
-name = "stokes_boundary"
-path = "tests/stokes_boundary.rs"
-required-features = ["continuum"]
-
-[[test]]
-name = "brinkman"
-path = "tests/brinkman.rs"
-required-features = ["continuum"]
+name = "reacting_moving_domain_e6"
+path = "tests/reacting_moving_domain_e6.rs"
+required-features = ["experimental-compressible"]
 
 [[example]]
 name = "pressure_channel"
@@ -112,37 +109,37 @@ required-features = ["continuum"]
 [[example]]
 name = "osmotic_columns"
 path = "examples/osmotic_columns.rs"
-required-features = ["continuum"]
+required-features = ["osmosis"]
 
 [[example]]
 name = "osmotic_filtration"
 path = "examples/osmotic_filtration.rs"
-required-features = ["continuum"]
+required-features = ["osmosis"]
 
 [[example]]
 name = "transient_osmotic_filtration"
 path = "examples/transient_osmotic_filtration.rs"
-required-features = ["continuum"]
+required-features = ["osmosis"]
 
 [[example]]
 name = "donnan_swelling"
 path = "examples/donnan_swelling.rs"
-required-features = ["continuum"]
+required-features = ["osmosis"]
 
 [[example]]
 name = "nonideal_donnan_swelling"
 path = "examples/nonideal_donnan_swelling.rs"
-required-features = ["continuum"]
+required-features = ["osmosis"]
 
 [[example]]
 name = "finite_rate_ionic_swelling"
 path = "examples/finite_rate_ionic_swelling.rs"
-required-features = ["continuum"]
+required-features = ["osmosis"]
 
 [[example]]
 name = "crystal_diffusion"
 path = "examples/crystal_diffusion.rs"
-required-features = ["continuum"]
+required-features = ["osmosis"]
 
 [[example]]
 name = "shock_box"

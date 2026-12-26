@@ -15,7 +15,8 @@ study parsing), fs-exec (CancelGate/legacy-v1 snapshot adapter/TilePool), fs-gov
 fs-ledger (persistence/content hash), fs-blake3 (domain-separated receipt
 identity), fs-evidence (typed requirements, compliance, uncertainty, and V&V
 artifact references), fs-package (exact receipt-schema catalog metadata and
-verified replay roots), fs-plan (cost models), fs-voi (decision-aware evidence
+verified replay roots), fs-plan (cost models), fs-substrate (startup OS limit
+probes), fs-voi (decision-aware evidence
 actions), fs-obs, fs-qty.
 Consumers: the P2 marquee demo, the HELM e2e suite (gp3.11).
 
@@ -224,8 +225,8 @@ Consumers: the P2 marquee demo, the HELM e2e suite (gp3.11).
   envelope for `HybridMachine` and `TheoremCheck` work. Its v1 identity binds
   the closed job-kind tag, exact operator, nonzero integer core-time/memory/
   wall-time/concurrency request, canonical program hash, model family/version,
-  state-schema version, exact model-instance/contract/code hashes, an
-  caller-supplied expected receipt-catalog pin, and the exact resume-family,
+  state-schema version, exact model-instance/contract/code hashes,
+  a caller-supplied expected receipt-catalog pin, and the exact resume-family,
   wire-schema, and descriptor identities. `ResumableModelIdentity` captures a
   `DeclaredResumeSchema` from a validated `ReceiptSchemaDescriptor`.
   `LongJobRequest::try_new` verifies canonical catalog bytes against the
@@ -234,8 +235,32 @@ Consumers: the P2 marquee demo, the HELM e2e suite (gp3.11).
   replayable state bytes, and requires the descriptor's maximum canonical byte
   count to fit within the whole-job memory request. Names and budgets are
   bounded/validated before retention. Catalog-pin authority and provenance are
-  external. This module has no governor mutation surface: it defines request
-  identity and declared resume-schema metadata only.
+  external. `Governor::submit_long_job_once_durable` is the live execution
+  entry point. It re-verifies the issuer grant, compares its exact admitted
+  token to the registered session, checks the operator, and compares the
+  BLAKE3 hash of the supplied canonical text to the job's program hash.
+  The durable slot is caller-keyed and its payload is the whole request
+  digest. A different model, schema, or budget under the slot cannot replay.
+  Current metering and pending long jobs constrain four resource ceilings.
+  Fresh jobs atomically reserve those ceilings and lease cores before the
+  durable claim. Terminal publication or a failed claim releases pending
+  reservations. The cooperative owner receives the current cancellation gate
+  and admitted budget and reports observed charges to the session meter.
+  `Governor::submit_checkpointed_long_job_once_durable` gives the owner a live
+  execution that can register workers and finalize their drain at the exact
+  pending pause. Finalization carries the owner state together with the
+  admitted submission and pause authorities. After durable submission
+  publication, `Governor::record_long_job_checkpoint` checks those authorities
+  before encoding or writing any artifacts. Its solver receipt
+  enters the regular acknowledgement and activation transitions. Once both
+  transitions are durable, `Governor::resume_long_job_once_durable` re-verifies
+  the ledger binding and the owner's model, descriptor, and law tuple.
+  Ledger reads enforce the declared checkpoint byte limit before decoding.
+  The decoder runs under the new generation's reservation and work receives
+  a fresh execution that can track its own workers and later pause. The
+  original caller key selects one dedicated slot
+  per resumed generation. An exact replay returns the original terminal
+  without another decode, execution, or charge.
 - `estimate(study, cost_models, cores)` — the dry run: p10/p50/p90 wall
   from fs-plan quantile models over `:dof`/`:size` features, declared
   memory ask, energy (p50 × cores × 45 W/core), and an HONEST
@@ -890,8 +915,9 @@ armed and runs when an x86 host picks it up.
   establish theorem truth, or establish physical correctness. A catalog row's
   membership does not prove that its state semantics are compatible with the
   declared job kind, model, or owner, and the caller-supplied expected catalog
-  pin is not authenticated here. Those claims require the later governor
-  integration, owner-specific replay adapter, and G4 trajectory evidence.
+  pin still needs a trusted owner source. Ledger replay of a terminal within
+  one generation is wired. Owner-specific checkpoint decode, resume across
+  generations and G4 trajectory evidence remain separate.
 - **Recovered Pending execution remains indeterminate by design**: the durable
   claim proves only that the one authorized caller may have started arbitrary
   `FnOnce` work. fs-session cannot infer or compensate external side effects,
@@ -989,3 +1015,61 @@ armed and runs when an x86 host picks it up.
   once (stored ledger cache rows re-tune on first touch — the same rotation
   class as a build-fingerprint change). Generic TilePool metadata remains
   the separate `frankensim-epic-substrate-wf9.16` boundary.
+- **`epoch` module (`EpochOrchestrator`, bead `frankensim-kdt-root-pgmp3.7.3`)**:
+  `EpochOrchestrator<B>` is an explicit single-threaded (`!Send + !Sync`) L6
+  runner strictly outside `Governor`'s `Send + Sync` mutex state (Round-2
+  TRAP 2.2), chaining immutable sealed physics epochs through the object-safe
+  `EpochSystemBridge` trait (`MemberStateSnapshot` + `EpochOrigin` ABI matching
+  `fs-system`'s `export_member_words` / `with_epoch_origin`). Across every
+  boundary (`CarryForward`, `Relocate`, `Split`, `Merge`, `AdmitBatch`,
+  `RetireServed`), `verify_transfer` enforces exact node bijection, Atkins
+  (2004) cutting-work partitioning (`W_mech = G_c * Delta_A + Q_fric + W_plast`,
+  depositing `Q_fric + beta * W_plast` thermally and debiting
+  `G_c * Delta_A + (1 - beta) * W_plast` non-thermally, flagging blunt crushing
+  when `tip_radius_m > critical_tip_radius_m`), open-boundary
+  mass/energy/elemental closure to `128 * f64::EPSILON * scale`, and
+  Second-Law entropy non-negativity before `commit_next_epoch` is invoked,
+  emitting a BLAKE3 Merkle-chained `EpochTransferReceipt` and `EpochLedger`.
+  No-claim boundary: `EpochOrchestrator` audits bridge-supplied endpoint
+  snapshots at epoch boundaries and verifies its receipt chain, but does not
+  replace in-epoch conservation audits (`fs-ports`/`fs-system`) or authenticate
+  external physical measurements.
+- **`preflight` module (`HostPreflight`, `HostBudgetLedger`, `TransactionalStepDriver`,
+  `ActionableRefusal`, `ActionableSchema`, bead `frankensim-physika-uplift-root-0vyf4.16`)**:
+  - `Rule11Limits::STANDING` enforces `AGENTS.md` `RULE 1.1` defaults
+    (`16 GiB` host memory, `8` concurrent threads, `3600 s` wall time) unless a
+    validated written `OwnerBudgetOverride` (non-blank `approved_by` and
+    `approval_reference`, positive bounds, domain-separated BLAKE3 digest) is
+    supplied explicitly.
+  - `HostPreflight` composes `RULE 1.1` ceilings with `fs-substrate::limits::probe_os_limits`
+    (virtual address-space ceiling `RLIMIT_AS` minus VSIZE and Linux cgroup CPU
+    quota) and integrates directly with `Governor` (`preflight_check`,
+    `open_session_preflighted`, `open_session_preflighted_gated`,
+    `bind_host_preflight`, `host_budget_charge`, `host_budget_reconcile_retained`,
+    `host_budget_snapshot`, `host_budget_pressure_level`,
+    `apply_host_budget_pressure`).
+  - `HostBudgetLedger` enforces overflow-free pre-allocation checks via
+    `count > 0 && bytes_per_item > (limit - used) / count` against BOTH
+    `host_budget` and `available_address_space()` (never wrapping `u64`),
+    maintains exact conservation (`used() + remaining() == host_budget()`) across
+    charges, releases, `reconcile_retained`, retries, and rollbacks, and maps
+    utilization onto `Governor`'s `1..=3` degradation ladder.
+  - `TransactionalStepDriver` drives `TransactionalModule` implementations
+    through `ModuleStepOutcome::{Ok, Overflow, RefineSubsteps}`: on `Overflow`
+    it rolls back uncommitted module rows (preserving upstream committed rows),
+    attempts `2x` geometric growth, falls back to exact `1x` requested capacity
+    if `2x` exceeds remaining budget, refuses with exact `estimate_bytes` when
+    even `1x` exceeds budget, and fails immediately with `ProtocolViolation` if
+    a module signals `Overflow` without requesting larger capacity; on
+    `RefineSubsteps` it checks `subdivisions <= u32::MAX / 2` before doubling
+    and resets back to `initial_subdivisions` upon `Ok`.
+  - `ActionableRefusal` bridges bidirectionally to `Guidance` (`From<&Guidance>`
+    and `to_guidance()`), serializes deterministically to canonical JSON
+    (`{ok, code, module, path, message, fix, estimate: {bytes}}`), and includes
+    true pure-Rust Damerau–Levenshtein `suggest_closest_key` with deterministic
+    lexicographical tie-breaking plus code-generated `ActionableSchema` /
+    `ParamSchema` descriptors (`builtin_schemas`, `lookup_builtin_schema`).
+  - **No-claim boundary:** `HostBudgetLedger` accounts for declared and charged
+    workspace allocations against `RULE 1.1` and startup OS probes; it is an
+    in-process pre-allocation admission ledger, not an OS kernel cgroup
+    hard-kill enforcer or live allocator RSS trap.

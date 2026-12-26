@@ -87,6 +87,15 @@ pub enum AdmissionError {
         /// Second port, as `node.port`.
         b: String,
     },
+    /// Connected ports or a typed conversion disagree on `fs-qty` SI dimensions.
+    Dimensions {
+        /// First port, as `node.port`.
+        a: String,
+        /// Second port, as `node.port`.
+        b: String,
+        /// What failed the dimensional check.
+        detail: String,
+    },
     /// Stream ports disagree on their declared material, enthalpy reference,
     /// or ordered quantity identities/dimensions. An unidentified stream
     /// also cannot be joined to an identified stream.
@@ -242,6 +251,9 @@ impl fmt::Display for AdmissionError {
                     f,
                     "ports `{a}` and `{b}` differ in carrier, width or power metric"
                 )
+            }
+            Self::Dimensions { a, b, detail } => {
+                write!(f, "ports `{a}` and `{b}` fail dimensional admission: {detail}")
             }
             Self::StreamBasis { a, b } => write!(
                 f,
@@ -444,13 +456,55 @@ pub(crate) enum Driver {
 
 impl Driver {
     /// Value of the input given all current outputs and boundary values.
+    #[inline]
     pub(crate) fn value(&self, outputs: &[f64], boundaries: &[Vec<f64>]) -> f64 {
+        self.value_with(|index| outputs[index], boundaries)
+    }
+
+    /// Value and absolute-term magnitude of the input in one pass.
+    #[inline]
+    pub(crate) fn value_and_magnitude(&self, outputs: &[f64], boundaries: &[Vec<f64>]) -> (f64, f64) {
+        match self {
+            Self::Linear(terms) | Self::OnLine { terms, .. } => {
+                let mut sum = 0.0;
+                let mut mag = 0.0;
+                for &(index, coefficient) in terms {
+                    let term = coefficient * outputs[index];
+                    sum += term;
+                    mag += term.abs();
+                }
+                (sum, mag)
+            }
+            Self::Boundary {
+                boundary,
+                component,
+            } => {
+                let v = boundaries[*boundary][*component];
+                (v, v.abs())
+            }
+            Self::Fixed(value) => (*value, value.abs()),
+            _ => {
+                let v = self.value(outputs, boundaries);
+                (v, v.abs())
+            }
+        }
+    }
+
+    /// Value of the input reading outputs through `read_output`, so a parallel
+    /// block can overlay its local outputs over immutable upstream outputs
+    /// without copying the global output vector.
+    #[inline]
+    pub(crate) fn value_with(
+        &self,
+        read_output: impl Fn(usize) -> f64,
+        boundaries: &[Vec<f64>],
+    ) -> f64 {
         match self {
             Self::Unset => f64::NAN,
             Self::Linear(terms) | Self::OnLine { terms, .. } => {
                 let mut sum = 0.0;
                 for &(index, coefficient) in terms {
-                    sum += coefficient * outputs[index];
+                    sum += coefficient * read_output(index);
                 }
                 sum
             }
@@ -461,7 +515,7 @@ impl Driver {
             } => {
                 let mut inverse = *fixed;
                 for &(index, fraction) in terms {
-                    inverse += fraction / outputs[index];
+                    inverse += fraction / read_output(index);
                 }
                 total / inverse
             }
@@ -476,19 +530,30 @@ impl Driver {
     /// Size of the terms that make up the value: the sum of the magnitudes a
     /// linear driver adds, or the magnitude of the value itself. A convergence
     /// test scaled by the value alone cannot be met when the terms cancel.
+    #[inline]
     pub(crate) fn magnitude(&self, outputs: &[f64], boundaries: &[Vec<f64>]) -> f64 {
+        self.magnitude_with(|index| outputs[index], boundaries)
+    }
+
+    /// [`Self::magnitude`] reading outputs through `read_output`.
+    #[inline]
+    pub(crate) fn magnitude_with(
+        &self,
+        read_output: impl Fn(usize) -> f64,
+        boundaries: &[Vec<f64>],
+    ) -> f64 {
         match self {
             Self::Linear(terms) | Self::OnLine { terms, .. } => {
                 let mut sum = 0.0;
                 for &(index, coefficient) in terms {
-                    sum += (coefficient * outputs[index]).abs();
+                    sum += (coefficient * read_output(index)).abs();
                 }
                 sum
             }
             Self::Unset
             | Self::EquivalentTemperature { .. }
             | Self::Boundary { .. }
-            | Self::Fixed(_) => self.value(outputs, boundaries).abs(),
+            | Self::Fixed(_) => self.value_with(read_output, boundaries).abs(),
         }
     }
 
@@ -510,6 +575,15 @@ impl Driver {
 
     /// Derivative of the value with respect to each output it reads.
     pub(crate) fn gradient(&self, outputs: &[f64], out: &mut Vec<(usize, f64)>) {
+        self.gradient_with(|index| outputs[index], out);
+    }
+
+    /// [`Self::gradient`] reading outputs through `read_output`.
+    pub(crate) fn gradient_with(
+        &self,
+        read_output: impl Fn(usize) -> f64,
+        out: &mut Vec<(usize, f64)>,
+    ) {
         out.clear();
         match self {
             Self::Linear(terms) | Self::OnLine { terms, .. } => out.extend_from_slice(terms),
@@ -520,10 +594,10 @@ impl Driver {
             } => {
                 let mut inverse = *fixed;
                 for &(index, fraction) in terms {
-                    inverse += fraction / outputs[index];
+                    inverse += fraction / read_output(index);
                 }
                 for &(index, fraction) in terms {
-                    let t = outputs[index];
+                    let t = read_output(index);
                     out.push((index, total * fraction / (t * t * inverse * inverse)));
                 }
             }

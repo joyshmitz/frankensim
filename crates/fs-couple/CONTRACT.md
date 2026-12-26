@@ -17,6 +17,606 @@
 
 ## New sections (newest first)
 
+### Optional side-port covers and jet receptivity (frankensim-0vpl7)
+
+The `(duct ...)` clause accepts `:cover-radius` and `:rim-width` as
+a pair of lengths. These give the moving disk radius and the radial width
+of the supporting rim. Both apply to every outlet. The default retains the
+free termination. The device passes the independent opening fractions to
+`fs_duct::live_duct` for the air load. See its contract for the height
+approximation and limits. G3 `g3_partial_vent_reads_both_disk_dimensions`
+exercises invalid pairs and the inlet pressure response to partial opening.
+
+The `(jet-edge ...)` clause accepts `:receptivity total` (default) or
+`:receptivity oscillatory`. In the second case only fluctuating transverse
+velocity perturbs the sheet, following the distinction between mean flow
+and acoustic velocity in [Terrien et al., Acoustics 2012](https://www.lam.jussieu.fr/Publications/Conferences/Acoustics_2012_Terrien.pdf#page=3).
+Our uncalibrated approximation replaces the leaky integral `1/(s + w)`
+by `s/(s + w/2)²`, using the same `w = 2π × 55 rad/s`. It rejects a
+constant bias while retaining the first two high-frequency terms. It
+omits static jet deflection by steady crossflow. G1
+`g1_receptivity_rejects_steady_drift_after_the_step_transient` in
+`fs-aeroac` checks convergence to the analytic unit step and decay to zero.
+
+### Rate-free omitted-relaxation bound (`OmissionBound::RateFree`, `frankensim-irp-v5-instrument-realism-pexfp.371`)
+
+`air_path::OmissionBound` now distinguishes `OmissionBound::RateFree { db }` (label
+`"rate-free"`) from `OmissionBound::StandardAirConvention { db }` (label
+`"standard-air-convention"`), with `air_path::relaxation_omission_for_medium` and
+`air_path::relaxation_omission_for_record` backed by
+`fs_material::relaxation::rate_free_vibrational_bound` (zero enumeration-ratchet additions):
+
+- **Selection:** Explicit species records (`GasRecord::Mixture` or `GasRecord::Thermochemical`)
+  whose present species all appear in `known_species_vibrational_modes` receive
+  `OmissionBound::RateFree { db }` (covering Stokes-Kirchhoff plus the exact multi-reservoir
+  complex-`c_v` relaxation envelope). `GasRecord::Legacy` records and mixtures containing any
+  unlisted species retain `OmissionBound::StandardAirConvention { db }`.
+- **Receipt propagation:** `air_path::input::observer_filter` attaches the record-aware omission
+  bound whenever `StokesKirchhoff` or `Lossless` is selected, and `music_render` plate provenance
+  JSON (`plate_input.rs`) emits `omission_bound_kind`, `omission_bound_db`,
+  `molecular_omission_standard_air_convention_db`, and `omission_scope` naming which label applies.
+
+### Harmonic balance and continuation on scalar port graphs (`frankensim-irp-v5-instrument-realism-pexfp.175`)
+
+`port_graph::PortGraphOrbit` implements `fs_orbit::OrbitProblem` and
+`fs_orbit::ContinuableProblem` over any closed scalar `PortGraph` without
+`Dirac` junctions. Nodes are partitioned into pointwise-in-time real nonlinear
+islands (`bind_island`) and frequency-domain linear transfer ports
+(`bind_linear_port`); junction signs (`CommonEffort` / `CommonFlow`) and
+optional positive per-junction coordinate/row scales assemble `P(s) X_n = G_n`
+directly from the graph's declared schemas.
+
+- **Exact parity & threshold reporting:** `build_reed_bore_orbit` binds a
+  quasistatic `fs_phs` Bernoulli reed island and a `fs_duct` Bessel TMM bore
+  admittance over a 2-node `PortGraph` (disclosing `DEFAULT_DC_FLOOR_HZ = 1.0`
+  for the open-pipe `Z(0) -> 0` limit). `linear_hopf_threshold`,
+  `hb_existence_threshold`, and `reed_thresholds` report Hopf onset, nonlinear
+  HB orbit existence, W1a `ReedBoreVoice` port-graph TD onset/extinction sweeps,
+  harmonic/time-step ladder bounds, and hysteresis widths.
+- **Explicit no-claims & refusals:** Dynamic/complex islands refuse explicitly
+  (`bind_complex_island` and `mass_kg > 0` return
+  `JunctionRefusal::Invalid("complex_island_unadjudicated")`) until the
+  `exp(+i omega t)` vs `exp(-i omega t)` convention (DEF-01) is adjudicated for
+  graph-assembled dynamic islands. `Dirac` junctions, non-scalar ports, unbound
+  nodes, and non-positive scales refuse cleanly; harmonic balance remains an
+  acceleration and cross-check, never the sole Q1 time-domain acceptance gate.
+- **Verification (`tests/port_graph_orbit.rs`):** `<= 1e-12` relative parity
+  against hand-written `ReedHb` orbit coefficients and threshold, N = 5/9/13
+  harmonic-truncation convergence, W1a TD onset/extinction and hysteresis
+  comparison, complex-island refusal, and harmonic cap+1 refusal.
+
+### Floating rigid-body multi-span termination junction (`frankensim-wcoys`)
+
+`floating_termination::FloatingTermination` couples `N >= 1` tensioned waveguide spans
+(cables, belt spans, suspended platform tendons, or instrument afterlengths) to a single
+suspended 6-DOF rigid body whose spatial inertia is validated and owned by
+`fs_mbd::articulated::SpatialInertia` (`[angular, linear]` ordering about reference origin `O`)
+and whose traveling-wave terminals obey `fs_vfit::waveguide::network::WaveguideNetwork`'s
+simultaneous scattering algebra (`f_k = a_k + b_k = 2 a_k - Z_k v_k`, `b_k = a_k - Z_k v_k`).
+
+- **Power-preserving kinematics:** Attachment `k` at body-frame offset `r_k` with unit
+  polarization `e_k` defines Jacobian row `g_k = [r_k x e_k, e_k]`, mapping rigid-body
+  velocity `v` to simultaneous attachment velocity `v_k = g_k . v` and pulling back span
+  forces `f` into spatial wrench `w_spans = sum_k f_k g_k = [tau_O, F_O]`. Instantaneous
+  power is preserved identically (`w_spans . v == sum_k f_k v_k`).
+- **Exact midpoint passivity:** Implicit midpoint integration over `dt > 0` solves the
+  constant SPD `6 x 6` operator `A = (2/dt) M + C + (dt/2) K + G^T Z G` via a diagonally
+  equilibrated Cholesky factor computed once at construction. Every accepted step satisfies
+  `dT_body + dV_body + D_body - W_spans_into_body - W_ext == 0` to floating-point roundoff,
+  guarantees monotonic total-energy decay under passive damping (`C >= 0`, passive far-end
+  terminations), and recovers independent fixed reflections (`b_k -> +a_k`, zero cross-talk)
+  at rate `O(1/alpha)` as support stiffness `K = alpha K_0 -> infinity`.
+- **Atomic multi-span composition & receiver seam:** `step_waveguide_pair`,
+  `step_waveguide_networks`, and `step_single_network` validate clocks/impedances and preview
+  all waveguide networks before advancing any wave buffer or rigid-body state.
+  `evaluate_measured_velocity` and `external_load_line` expose measured-velocity kinematics
+  and the exact simultaneous 6-DOF Thevenin load line `(v_free, A^{-1})` before connecting
+  any acoustic receiver.
+- **Verification (`tests/floating_termination.rs`):** Opposite-displacement force cancellation
+  and analytic couple torque on symmetric eccentric lines, in-phase force / zero-torque and
+  cross-span work exchange, lossless conservation and damped passive decay on 3-D asymmetric
+  4-span cable saddles, rigid-support stiffness sweep to fixed reflections, measured-velocity
+  and closed-loop simultaneous receiver feedback closure, `SO(3)` rotation invariance, hostile
+  refusals, atomic rollback on preview failure, and bitwise determinism.
+- **Scope limits (no-claims):** Linearized small-displacement rigid-body kinematics about the
+  reference pose; finite large-angle `SE(3)` geometric stiffness, gyroscopic `omega x (I omega)`
+  torque, unilateral slack/lift-off, and acoustic radiation receivers remain outside this claim.
+
+### Scalar port-graph residuals and analytic tangents (pexfp.164)
+
+`port_graph::JunctionProblem` binds each node's `PortTangent` and accepted
+state for one positive step. It implements `fs_solver::FallibleNonlinearProblem`.
+There is one unknown per common-effort or common-flow junction in declaration
+order. Every endpoint receives that variable and returns its conjugate.
+Binding checks local port order, identifiers, role, kind, SI dimensions and
+scalar pairing. Field, stream, signal, heat and Dirac bindings are outside
+this interface.
+
+The graph uses outward flow. Components count power into the owner. Thus
+the signed gather B applies the law sign for effort inputs and its negative
+for flow inputs. The residual sums −Bᵀ f(Bx) and the Jacobian action sums
+−Bᵀ Df(Bx) Bv in node order. A refused or cancelled evaluation leaves the
+destination untouched. Trials never publish component state. Even a
+converged interface solve requires separate step admission.
+
+G1/G3 `port_graph_tangents` checks three modal banks against a direct solve
+and central differences, a nonlinear capacitor across a constitutive knot,
+and signed storage and cancellation. This covers matrix-free interface
+equations only. The local reed–bore schedule is unchanged. Full-state Schur
+elimination, thermal faces and an accepted global step remain outside this
+claim.
+
+### Glottal cycle and spectrum support (frankensim-5r4d5)
+
+For an admitted pitch, `GlottalQois` counts intervals between upward mean
+crossings. Fewer than three intervals or any interval outside 60–140% of
+the initial YIN period leaves jitter undefined. Equal periods can give a
+measured zero. Spectral slope needs at least two of the six fitted harmonics
+above the numerical and residual floor. G0 and G1 cover both decisions.
+
+`vw_003` renders both folds on the same /u/ tract and round-trips a fresh
+D21 receipt in memory. Both rows include the support counts, fitted peaks
+and residual RMS. Jitter and slope enter the comparison independently when
+both folds support them. The rationale retains one-sided observations.
+The stored decision remains historical. This fixture measures neither an
+onset threshold nor perceived voice quality.
+
+### Open flute jet feedback (.20.31)
+
+Optional `jet_feedback acoustic PATH_M` before `jet_length_domain`
+estimates the through-flow of a free lip jet on a fixed open fingering.
+The one-way length follows the bore to the first open vent, including its
+chimney. Two successive moving averages use the rounded round-trip time
+at the source sound speed. One period rejects the standing harmonics of
+an ideal open cylinder. The second average reduces first-order leakage
+from detuning. This is an approximation for a branched, lossy instrument.
+There is no claim of a measured separation of steady and acoustic flow.
+
+Only accepted velocities through the **previous** step enter this
+estimate. The current trial and the committed jet see the same subtraction.
+The onset seed, physical inlet flow, loss laws and work accounting are
+unchanged. Each averaging stage stores one round trip of f64 velocities,
+bounded by the existing convection history length. The history continues
+through rests. The original full-flow feedback remains the default.
+G3 `g3_acoustic_feedback_changes_the_jet_independent_of_audio_blocks`
+checks limits, response and partition invariance.
+
+### Projected flute edge (.20.29)
+
+Optional `jet_edge ellipse INCIDENCE_RAD` after the window and any
+`jet_forcing_area`, before `jet_length_domain`, uses the mouth aperture
+rectangle as the bounding box of a planar elliptical rim. The free jet
+must fit along the hole and use `jet_cut_width station`, zero relative tilt
+and fixed incidence in [0, π/2). For half axes a across and b along, the
+outside offset at z increases by a sin(incidence) (1 − √(1 − (z/b)²)).
+Eight Gauss–Legendre nodes average the cut across the current span.
+The same split at zero displacement supplies the lumped momentum baseline.
+With `momentum_drive bickley-profile`, each node uses its local flow
+fraction f to compute the change from its own rest momentum. Only then
+are the pressures averaged. Each strip satisfies 0 ≤ dJ/dQ ≤ ρU and
+its cut increases with deflection. The positive quadrature weights
+therefore preserve the same bound for the implicit mouth solve.
+
+G3 `g3_elliptical_edge_preserves_the_flat_limit_and_moves_the_split`
+checks the zero-incidence limit, pressure change, block partition and
+work balance for both drives. The quadrature is approximate, particularly for wide jets
+and narrow shear layers. All slices share one station response and delay.
+The acoustic load remains fixed. No measured rim shape or timbre claim.
+
+### Free lip jet height (.20.28)
+
+An optional `jet_height_min H_MIN_M` immediately after `jet_length_domain`
+prepares a free Kutta sheet for a length-valued `jet-height` track. The
+flue height is the upper bound and reference. The span covers the full
+rectangle of allowed distances and heights in X = W/(0.75 h). Narrowing
+the jet shortens its memory in physical time. The reference history ring
+therefore still suffices at the declared minimum speed. Each interval
+keeps its own convective advance. The cut, swing, flux and noise use the
+current height, while the bore, window, forcing area and reaction stay fixed.
+The v2 and v3 aperture headers give cold widths before controls. Only v3
+also records the accepted cut flow at every frame.
+
+This is a fixed-reference-Re similarity approximation for slow lip motion.
+It neglects moving-wall work, the adjustment of the base profile in flight
+and changes in the stability operator with Reynolds number. G3
+`g3_height_moves_the_free_sheet_and_preserves_earlier_flow` checks a common
+prefix, held control, changed pressure, block invariance and acoustic work.
+It supplies no measured register or timbre claim.
+
+### Accepted flue pressures and work (.20.10)
+
+`music_render wind INPUT OUT --aperture-flows FILE --mouth-work` records
+the network flue's accepted samples as aperture flows v3. The named little
+endian f64 fields follow the v2 aperture and labium values on each mechanical
+step. The solver flow is positive into the bore, opposite to the outward
+mouth observation. The total drive is `jet_pa + noise_pa`. Subtract
+`volume_pa` from `jet_pa` to isolate the added momentum pressure.
+Multiply each series pressure by inlet flow and step duration for work.
+The mouth takes signed storage change, radiation, contraction and numerical
+loss. The bore receives the rest and reports its own storage change, losses
+and exchanges at coupled and driven ports. Energy fields are joules per
+step. A negative instantaneous inlet work can return stored energy.
+
+G3 `g3_mouth_work_observes_the_accepted_network_without_changing_pressure`
+checks observer neutrality, signs and time-domain balance. The observation
+does not assign work to frequencies or model the player's metabolic work.
+
+### Free flute jet span and preparation domain (.20.8, .20.9)
+
+For a forced lip jet over an embouchure, a `jet_length_domain NEAR_M FAR_M`
+row before `control_source` or `controls` fixes the cold response interval.
+The cut-up and all sampled distances must fit. This keeps the spreading
+boundary common to a held note and a later excursion. The legacy inferred
+span still depends on the full schedule when the row is omitted.
+
+The `jet-width` track (`jet_width` path, `length-m`) changes the span H of
+the free sheet at fixed height. Both volume and momentum use the same H,
+so an increased area scales flow without multiplying the exit speed.
+Width enters the existing cut derivative and feedback solve on the control
+tick. The acoustic window, contraction, forcing area and load remain fixed.
+There is no windway, moving side-wall work, transverse edge correction or
+transport delay for changes in H. G3 comparisons in `jet_length_track`
+cover a common prefix, a held control and a changed pressure waveform.
+These controls carry no claim of measured octave thresholds or realism.
+
+### Forced jet operating pressure (IRP.20.1, supersedes the peak convention in part 05)
+
+Network and DG inputs accept `jet_response forced-bickley SPACING WINDOW
+[exit kutta|measured] [reference-pa P]`. P in Pa fixes the response Reynolds
+number and exit profile. Supply an independent operating point for a sampled
+attack. Without P the initial positive pressure or first positive target
+sets the reference. A single rise and hold keeps its old reference. Earlier
+multi-target cards can sound different. To reproduce the old calibration,
+declare its former maximum explicitly. Peak admission still applies, including
+the measured-exit and windway bounds. The sampled pressure drives the original
+variable-speed clock. There is no claim of instantaneous Reynolds adaptation.
+G3 `g3_forced_jet_pressure_prefix` tests compare attacks before a later
+crescendo and check that the two responses then separate.
+
+### Governance moved to `fs-govern` and misplaced mechanisms moved to `fs-mbd` (`frankensim-rc-1109-root-3gc12.10.3`)
+
+- **Governance relocated out of `fs-couple`:** `selector` (1,130 lines) and `bakeoff`
+  (697 lines) — pure `fs-blake3`-only claim/menu/bake-off receipt governance containing zero
+  physics — now live in Layer `UTIL` `crates/fs-govern/src/{selector,bakeoff}.rs` and are
+  re-exported at `fs_couple::{selector,bakeoff}` under `frozen-audio-unreached` for backwards
+  compatibility. The old files in `crates/fs-couple/src/{selector,bakeoff}.rs` are retained as
+  3-line uncompiled archival stubs pending owner written deletion approval under `AGENTS.md`
+  RULE 1 (net `-1,821` lines and `-2` `*Error` types in `fs-couple/src`).
+- **Mechanism elements relocated out of `fs-time` to `fs-mbd` as Components:**
+  `fs_mbd::component::mechanisms::{CompliantGearMesh, BacklashMesh, DryClutch}` implement
+  zero-allocation `fs_ports::Component` v1 rotational gear compliance, finite-gap asymmetric
+  backlash (with compression-only flank dashpots and exact discrete-gradient energy closure),
+  and finite-capacity dry shaft friction clutches (`crates/fs-system/tests/mechanism_components.rs`).
+- **Pack-split architecture decision record (`.10.3` Do 1–2):**
+  1. The universal composition kernel is already split out into Layer `L3` `crates/fs-system/`
+     (established at `4763fba7cb`), with domain-specific commercial kitchen Components already
+     split out into standalone `crates/fs-kitchen/` (`.10.6`).
+  2. Per Owner Ruling 2026-11-11 (`.6.1`/`.9.1`) and 2026-11-13 (`.10.5`), the retained
+     legacy pairing corpus in `fs-couple` is segregated intact to `legacy/fs-couple` rather than
+     shattered into legacy pairing packs, while live acoustic/instrument Components land under
+     `.12.5` in their L3 physics owners (`fs-nlmodal`, `fs-plate`, `fs-duct`, `fs-bem`, `fs-gas`).
+
+### Field-fluid and exotic coupling dispositions (`frankensim-rc-1109-root-3gc12.9.6`)
+
+Every module in the `.9.6` field-fluid and exotic coupling scope has a recorded disposition
+(cross-referenced in `docs/MIGRATION_MOVED_SYMBOLS.tsv` and
+`data/validation/migration_ledger.jsonl`):
+
+| Module | Lines | Triage class | Disposition | Replacement / Rationale |
+| --- | ---: | --- | --- | --- |
+| `piezoelectric` | 10,757 | `I` | **Migrated** (`retained_as_oracle`) | `fs_material::piezoelectric::component::PiezoTransducer` (`Class::ExactLinear`, `PortTangent`, 0 warm allocs, IEEE Std 176 `f_s`/`f_p`/`k_33^2`, order `1.998982`, shunt harvesting) in `crates/fs-system/tests/electrical_family_migration.rs`. |
+| `speaker` | 4,172 | `U` | **Migrated** (`retained_as_oracle`) | Pure 3-domain `fs-system` graph (`Gyrator` + `Mass` + `Spring` + `Damper` + `Force` + `HeatCapacity` + `common_flow_ratios`), verified against sealed-box `f_c` and vented Helmholtz bass-reflex twin-peak/notch Thiele-Small `|Z(jw)|` oracles in `crates/fs-system/tests/electrical_family_migration.rs`. |
+| `cavitation` | 15,527 | `U` | **Frozen** (`.8.4` `frozen-cavitation`) | Zero live assemblies, benchmarks, or production consumers; frozen under non-default feature until an assembly needs it. |
+| `rocket_blowdown` | 15,369 | `U` | **Frozen** (`.8.4` `frozen-rocket-fluids`) | Zero live assemblies or production consumers; frozen under non-default feature. |
+| `shock_loading` | 3,971 | `U` | **Frozen** (`.8.4` `experimental-shock-loading`) | Zero live assemblies or production consumers; frozen under non-default feature. |
+| `superfluid` | 2,724 | `U` | **Frozen** (`.8.4` `superfluid`) | Zero live assemblies or production consumers; frozen under non-default feature. |
+| `phs_orbit` | 29,944 | `U` | **Frozen** (`.8.4` `frozen-orbit`) | Zero live assemblies or production consumers; periodic-orbit analysis belongs to `fs-orbit` once adopted by a live assembly. |
+| `nsf_dg` | 17,964 | `I` | **Retained pending `.12.5`** | General field-fluid coupling is served by `fs_lbm::conjugate::component::VoxelChtDomain` and `fs_lbm::core2::component::ChannelFsi2d`; `nsf_dg` remains solely for in-crate wind-instrument acoustic coupling until `.12.5` ports acoustic engines onto kernel Components. |
+| `dg_port` | 17,316 | `I` | **Retained pending `.12.5`** | Port adapter for `nsf_dg` wind-instrument coupling; retained without extension until `.12.5`. |
+| `mm_line` | 6,706 | `I` | **Retained pending `.12.5`** | Multi-mode duct line coupled to `nsf_dg`/`acoustic_realize`; retained without extension until `.12.5`. |
+
+No frozen or pending-`.12.5` module may be extended with new coupling or `*_with_*` entry points.
+No files are deleted per Owner Ruling 2026-11-11.
+
+### Frozen unreached coupling modules (`frankensim-rc-1109-root-3gc12.8.4`)
+
+All 64 `U`-class modules from `docs/coupling-triage/triage.tsv` (229,670 lines with zero external
+production consumers outside their own tests/examples) are gated behind non-default opt-in features
+and **frozen**:
+
+- **Freeze rule:** No new public or `*_with_*` entry points may be added to any frozen module.
+  Changes are limited to compile repairs and migration onto `fs-ports::Component` v1 owners. A
+  module leaves this freeze only when an assembly or live entry point uses its migrated `Component`
+  replacement. No files are deleted by this freeze.
+- **Feature map** (all newly gated groups also enabled together by `--features frozen-unreached`
+  for the nightly feature matrix):
+  - `frozen-orbit`: `phs_orbit`, `phs_power_resonance`.
+  - `frozen-moisture-porous`: `moisture`, `porous_heating`, `porous_momentum`.
+  - `frozen-rocket-fluids`: `rocket_blowdown`, `molecular_exchange`, `liquid_gas`,
+    `material_immersed`, `liquid_momentum`, `free_surface_wall`, `nsf_thermal`,
+    `bulk_viscous_heating`, `liquid_transfer`, `prescribed_gas`, `molecular_heating`, `solid_gas`,
+    `molecular_shear`.
+  - `frozen-cavitation` (also implied by `cavitation`): `cavitation`.
+  - `frozen-thermo-solids`: `tribothermal`, `laminate_thermal`, `plate_impact`,
+    `rigid_damping_heat`, `assembly_harmonic`, `strip_enthalpy`, `elastic_reflection`,
+    `shell_plastic_enthalpy`, `frame_enthalpy`, `membrane_thermal`, `cut_thermoelastic`,
+    `electrostatic`, `incandescent`, `plate_sustained`, `solid_rational`,
+    `compact_wall_radiation`, `planar_induction`, `body_assembly`, `thermovisco_dynamics`,
+    `spatial_induction_vibration`, `bem_pole_response`, `sheet_plate`.
+  - `frozen-scenario-adapters`: `scenario_pressure`, `scenario_magnetic`,
+    `scenario_open_boundary`, `scenario_velocity`, `scenario_sensor`, `scenario_wall_velocity`,
+    `scenario_electric`.
+  - `frozen-audio-unreached`: `speaker`, `pickup`, `selector`, `description`, `cinematic_stem`,
+    `bakeoff`, `traveling_wave_line`.
+  - Already gated behind dedicated non-default features (retained unchanged and frozen):
+    `nuclear-thermal` (`fission`, `radioactive`), `rod-dynamics` (`rod_motion`),
+    `laminar-enthalpy` (`laminar_enthalpy`, `stokes_motion`), `experimental-stokes-motion`
+    (`stokes_motion`), `layered-wave-heating` (`layered_wave_heating`), `ionized-wave-heating`
+    (`ionized_wave_heating`), `experimental-shock-loading` (`shock_loading`), and `superfluid`
+    (`superfluid`).
+- **Measured default build & check reduction (`--jobs 4`, warm deps):**
+  - Default `fs-couple` lib warnings dropped from `15,991` to `11,829` (`-26.0%`); single-crate
+    `lcheck --lib` dropped `65.86 s` (`--features frozen-unreached`) to `64.70 s` (default);
+    `legacy_regression` (90+ legacy test modules) and 15 unreached test submodules no longer compile
+    on default `cargo lcheck -p fs-couple --tests` (`55.77 s` combined across `fs-material` +
+    `fs-flux` + `fs-couple` default `--tests` vs `268.45 s` for `fs-couple --features frozen-unreached --tests`).
+
+### Sparse pressure on shared curved radiation facets
+
+`cavity_modal::interior::exterior::SparseRadiatingInterior` binds original FE
+pressure to exact matching outward BEM facets, including curved patches.
+The native exterior uses the signed area mean of the FE trace on each facet.
+Both sides use the same geometric support areas to convert the complete
+exterior load to work-conjugate pressure and volume flow. The sparse Robin
+factor and the existing modal closure are retained per frequency. The
+response recovers every original pressure coordinate and audits driven flow,
+exterior pressure, radiation work, and separate isothermal wall work.
+
+`PreparedExteriorRadiation` shares the immutable native matrix and aperture
+bank across sparse pressure models on the same exterior surface. Reuse
+checks the exterior gas density and sound speed and the ordered aperture
+shapes, reference points and normals. Pressure coordinates, wall models
+and wave references are prepared for each interior.
+
+`prepare_exterior_sweep` accepts a positive, increasing frequency list in Hz
+and shares the Galerkin preparation for the entire list. Each returned handle
+selects one frequency through `source_row()`. The handles and pressure
+closures share the original `source()` artifact, including its band
+declaration. Every requested row must pass exterior passivity admission.
+
+`bind_galerkin_exterior` reuses rows of an existing Galerkin artifact on the
+same geometry, ordered traces, gas and angular refinement. It accepts an
+increasing list of exact frequencies and rechecks reciprocity and passivity
+on each selected matrix. It retains the original band and its diagnostics for
+the ordinary sparse pressure and work solve.
+
+`prepare_exterior_with_multipoles` accepts a qualified compact aperture
+provider for a single harmonic frequency. It shares the same retained
+artifact, signed geometric-area conversion, sparse Robin closure, and
+power audit. An unqualified frequency or mismatched exterior uses the
+supplied Galerkin budget and the same exterior passivity admission.
+Compact qualification measures the full impedance matrix. Relative
+radiated-power accuracy for weakly radiating modes requires its own check.
+
+`SparseRadiatingInterior::new_projected` binds independently triangulated
+openings through a declared outward orthographic chart for each mode. It
+integrates signed P1 traces over their overlap with the original exterior
+panels. The transfer uses physical FE area for flux and physical BEM area
+for the resulting panel mean. The existing geometric-area normalization
+and the transpose of that velocity map give conjugate pressure work.
+Each chart requires two facing sheets with complete interior coverage.
+The caller supplies the maximum surface gap and triangle-pair work.
+Sparse pressure bindings admit up to 256 interior ports, subject to the
+declared projection and sparse factor budgets.
+
+`SparseRadiatingInterior::new_projected_transverse` appends two affine
+modes per selected mean opening and preserves the original feed and mean
+coordinates. A positive per-facet constant trace defines the projected
+flux measure. Centered, orthogonal chart directions have unit RMS in
+that measure and integrate to zero net flow. The expanded bank goes
+through the same signed transfer, native load, full sparse pressure solve,
+and work audit. Projection and pressure budgets cover all modes.
+
+`cavity_modal::interior::exterior::causal::BoundCausalRadiation::new_projected`
+uses those same charts for the training and interleaved validation matrices.
+It retains the original FE velocity profiles and native BEM force coordinates
+through the exact time step, including signed modes with zero net flow.
+The declared clock, native causality and fit checks, and original passivity
+reports govern preparation for each independently meshed surface.
+
+### Contact-loss heat on the kernel impact graph (`rc-1109 .6.4`)
+
+`ImpactGraph` admits the obstacle's existing Hunt–Crossley loss and routes
+`ContactInterface::heat` to a named `contact_heat` sink at the caller's
+`heat_sink_k`. The contact owner retains its original discrete potential,
+non-attractive reaction, heat and entropy receipts; the graph adds only the
+declared thermal route. Frame dissipation includes this sink and each body's
+sink. Zero contact loss retains the original ports, connections and arithmetic.
+This supersedes the older impact-graph entry's refusal of internal loss.
+
+`tests/impact_graph.rs` compares lossy strikes with `LinearImpactSystem`,
+checks the contact heat against an independent power-law potential secant on
+loading and unloading, and checks stored energy plus exported heat, entropy
+and warm-step allocations. One contact point between two graph parts remains
+the admitted topology. There is no inferred body heat partition or
+temperature-dependent force law; the sink temperature sets entropy only.
+
+### Resolved finite-reservoir inventory
+
+The resolved reservoir retains streamed mass and sensible energy with the
+existing double-double arithmetic. Its pressure and temperature still come
+from the original material law in binary64. The owner audits the rounded
+material endpoint against the conserved inventory using the declared mass
+and energy tolerances. Small transfers accumulate until the material state
+can respond, and the frame reports the conserved increments even when two
+rounded endpoints agree. The flow exchange and any subsequent heat or
+midpoint volume work remain private until the fluid, duct, and reservoir
+accept together.
+
+### Rigid closure work and loss
+
+When the opening coordinate lands at its rigid stop, the contact solve
+returns the landing mean velocity and the force implied by the residual
+impulse. The dynamic aperture uses this velocity for swept flow and actuator
+work. The exact block uses the constrained held force for Maxwell memory and
+viscous loss. The step dissipates the work absorbed by the stop during closure
+and the kinetic energy removed when the endpoint is brought to rest.
+
+### Physical force program attachment
+
+The scalar, paired, two-sided and loaded DG performance owners implement
+`PlateForceHost`. Each admits a blade's original plate, mechanical clock
+and remaining control budget. The common attachment compiles the force
+program and publishes its complete schedule in one operation. Existing
+builder methods call the same attachment.
+
+### Paired valve port account
+
+The paired aperture publishes two fluid pressure/flux ports and independent
+force/velocity ports for its two blades. The accepted-window account uses
+the source flow after removing the separate coupled body flow, and the same
+mean velocities used for native blade work. Refused trials leave the last
+window intact. The native work acceptance tolerance also bounds the port
+audit, with a roundoff allowance for the separately integrated transfers.
+
+### Shared valve wall transaction
+
+The uniform tube, aperture network, paired network, and two-sided valve
+hosts use the same `ValveWall` preview and accept interface. Each wall
+retains its typed provisional state and its original force projection.
+The connected acoustic host keeps its checks and commits the wall only
+after the acoustic candidate is accepted. The existing fixed-width
+two-sided controls adapt to the wall's ordered force slice.
+
+### Uniform valve gap condensation
+
+The uniform modal opening and independent paired blades share one gap solve
+in `bernoulli_aperture::uniform`. The shared solve owns the free trial,
+bracket expansion, endpoint and midpoint acceptance order, and evaluation
+count. Each mechanical reduction retains its pressure projection,
+floating-point summation order, and documented refusal messages. The
+profiled paired interface continues to solve the spatial blade equations.
+
+### Reed–bore port graph
+
+`PortGraphBuilder` namespaces owner-local port IDs in declaration order and
+admits a closed topology through `JunctionSchema`. Endpoints may appear in
+one junction each. The original coordinates, orientation, roles, and clock
+must agree under the existing junction admission rules.
+
+`ReedBoreVoice::enable_port_graph` binds the two scalar pressure/volume-flow
+ends to a common-effort junction. Its schedule reads the characteristic
+response, solves the original same-sample reed junction, advances the bore
+once and commits the existing observers in order. Both entry points share
+those stages and the original priming state. Block cancellation uses the
+render context's existing gate. The accepted bore transfer and loss are
+audited by the FIR owner.
+
+The `reed-graph` fixture exercises graph scheduling with the same inputs as
+`reed`. The music lane compares both native WAVs byte for byte against each
+other and uses the existing reed golden. The executable schedule covers this
+two-node scalar junction. Other graph topologies can use schema admission.
+
+### Exact physical resistance witness for continuous DG joint coupling (`dg_port::continuous::network`, `render::schedule::force::coupled::exact::dg`)
+
+- `DgContinuousNetwork` carries projected physical dissipation source rows
+  `resistance_source_rows` (`W * P` on multi-branch star junctions, preserving
+  `P (-sym(L)) P = (W P)^T (W P)`), sourced from
+  `fs_duct::DgContinuous::resistance_source_rows`.
+- `PreparedJointDg::new` constructs the duct `PortHamiltonian` with an exact
+  `fs_phs::ResistanceWitness::try_from_source_rows` after checking that the
+  source Gram matrix agrees with `-sym(A)` within floating-point roundoff,
+  preserving exact rank-deficient diffusion nullspaces without eigensolving
+  `-sym(A)` (fixes the four `cavity_modal::shared::dg::exact` reds tracked in
+  `frankensim-twmo6`).
+
+### Dynamic aperture accepted-step port audit
+
+`DynamicAperture` publishes its accepted storage change, slit and structural
+dissipation, and separately integrated pressure and mechanical work through
+`PortedModule`. The first-law limit is `1e-10` times the sum of the magnitudes
+of final storage, storage change, dissipation, differential pressure work,
+and mechanical work. A binary64 allowance of `16 ε` times the sum of the
+absolute pressure-port transfers covers their separate rounding. The
+manufactured distributed-contact fixture checks the ledger with both
+midpoint and exact-ZOH mechanics. The audit does not change stepping and
+does not certify downstream bore or plate storage.
+
+### Instrument preset cards and provenance classification (`glottis`, `turbulence_noise`, `tract`, `examples/grand_piano`)
+
+- Hardcoded numeric physical preset tables and scalar constants for the Steinway Model D piano scale/hammer/damping/board-damping (`examples/grand_piano/steinway_scale.rs`, `steinway_d.rs`) and voice vocal-fold, turbulence-curve, and 10-tube vowel models (`src/glottis.rs`, `src/turbulence_noise.rs`, `src/tract.rs`) are loaded via `OnceLock` / `LazyLock` from `frankensim.instrument-preset.v1` TSV cards under `data/instruments/descriptions/` (`piano/steinway-d-rt0425.preset.tsv`, `voice/ishizaka-flanagan-1972.preset.tsv`, `voice/stevens-shadle-1985.preset.tsv`, `voice/assaneo-2011-vowels.preset.tsv`).
+- Every row carries one of the six canonical provenance classes (`measured-with-source`, `derived-from-physics`, `empirical-whole-instrument-law`, `borrowed-from-specimen`, `hand-set`, `fitted-to-recording`), indexed in `data/instruments/provenance-table.json` with explicit specimen-mismatch disclosures and replacement beads, and registered in `data/instruments/ledger.tsv`.
+- Verified in `crates/fs-couple/tests/preset_cards.rs` (bit-for-bit IEEE-754 reproduction via `to_bits()`, schema and canonical provenance audit over all five cards, specimen-mismatch & replacement-bead linkage checks, ledger registration checks, and automated engine-source audits).
+
+### Unified exterior-observer Component adapter (`exterior_observer`)
+
+- `exterior_observer::ExteriorRadiationComponent` lowers any KYP-certified passive
+  `fs_bem::exterior_observer::ExteriorLoadRealization` onto a drop-in `Component`
+  (`Class::Smooth`, `EndOfStep::Midpoint`, scalar or field-width `FlowIn` mechanical
+  power ports plus mandatory `heat` outlet carrying exact nonnegative outgoing
+  radiated acoustic power `-P_rad`), `PortTangent` (analytic midpoint LU `jvp` and
+  transposed `vjp` including exact KYP power-port gradients), and `StageResidual`
+  (`unknowns`, `initial_guess`, `residual`, `jvp_z`, `vjp_z`, and `accept`).
+- Stored near-field reactive energy `H(x) = 1/2 x^T P x >= 0` and outgoing radiated
+  power `P_rad = 1/2 [x_mid; u]^T K(P) [x_mid; u] >= 0` close First- and Second-Law
+  energy accounting to machine roundoff on every midpoint step with Higham quadratic
+  rounding floor bounds.
+- Verified in `crates/fs-couple/tests/exterior_observer.rs` (full `fs-ports`
+  conformance kit `check_component`, `check_port_tangent`, `check_stage_residual`,
+  state codec, and `identity_words` on both scalar and field-width ports; lossless
+  vibrating baffled membrane coupled to cached full-order and reduced-order
+  `ExteriorRadiationComponent` loads inside `fs_system::System`).
+
+### Multi-rung solid fidelity Component bridge (`solid_fidelity`) and sparse PHS Higham rounding bound (`sparse_phs`)
+
+- `solid_fidelity::solid_rung_component` lowers any `fs_solid::craig_bampton::ReducedSolidBlock`
+  (`Rigid`, `Reduced`, or `FullFe`) directly onto `SparsePortHamiltonianComponent` (`Component` +
+  `PortTangent` + `StageResidual`), preserving identical power ports and `heat` outlet across rungs so
+  live capped runs and full-FE references execute on the exact same `fs_system::System` topology.
+- `sparse_phs::SparsePortHamiltonianComponent::build_receipt` includes the `O(nnz)` Higham quadratic-form
+  cancellation magnitude `0.5 * |x|^T |Q| |x|` for both endpoint states in its arithmetic rounding floor,
+  preventing false `EndpointEnergy` rejections on stiff finite-element stiffness operators while preserving
+  exact First- and Second-Law accounting.
+- Verified in `crates/fs-couple/tests/solid_fidelity.rs` (cantilever full conformance + live `Reduced -> FullFe`
+  energy-conserving handover inside `fs_system::System`; watch hairspring coupled to balance inertia at two
+  rungs with measured mobility and time-domain discrepancy; Sitka spruce guitar top at a live DOF-capped rung
+  vs `FullFe` with disclosed discrepancy) and `crates/fs-couple/tests/sparse_phs.rs`.
+
+### Constitutive-graph and sparse port-Hamiltonian Component adapters (`constitutive_graph`, `sparse_phs`)
+
+- `constitutive_graph::MaterialGraphResidual::jacobian_transpose_apply` computes exact
+  reverse-mode transposed residual Jacobian actions via `ConstitutiveGraph::adjoint`.
+- `constitutive_graph::ConstitutiveGraphComponent` adapts a `ConstitutiveGraph` and optional
+  closed algebraic feedback equations onto `Component` (`Class::Smooth`, typed `SignalIn` /
+  `SignalOut` ports with checked `fs_qty::Dims`, state codec and full parameter `identity_words`),
+  `PortTangent` (exact forward and reverse-mode Implicit Function Theorem via matrix-free FGMRES
+  on `linearize` and `adjoint`), and `StageResidual` (`unknowns`, `initial_guess`, `residual`,
+  `jvp_z`, exact reverse-mode `vjp_z`, and `accept`). Tested in `crates/fs-couple/tests/constitutive_graph.rs`.
+- `sparse_phs::SparsePortHamiltonianComponent` adapts `fs_phs::sparse::SparsePortHamiltonian`
+  onto `Component` (`Class::Smooth`, `EndOfStep::Midpoint`, `m` scalar power ports plus mandatory
+  `heat` outlet, state codec and CSR `identity_words`), `PortTangent` (matrix-free primal and
+  transposed sparse FGMRES solves for `M(dt)` and `M(dt)^T`), and `StageResidual` (exact
+  midpoint `residual`, `jvp_z`, `vjp_z`, and `accept`), with zero dense `n x n` allocation.
+  Tested in `crates/fs-couple/tests/sparse_phs.rs` against dense `fs_phs::step`, the full
+  conformance kit (`check_component`, `check_port_tangent`, `check_stage_residual`), and a
+  256-state sparse chain coupled to `HeatCapacity` inside `fs_system::System`.
+
+### Moisture slab as a shared scalar-diffusion instance (`moisture::shared_diffusion`)
+
+`MoistureSlab::to_diffusion_operator`, `MoistureSlab::advance_shared_diffusion`,
+and `MoistureSlab::advance_shared_sdirk2` lower the dry-basis moisture slab
+(`StorageLaw::Linear` with `capacity_per_m3 = rho_dry`, `FluxLaw` with
+`K(M) = rho_dry * D(M)` under harmonic or Kirchhoff averaging, and
+Dirichlet/Robin/sealed boundary conditions) onto the canonical
+`fs_thermal::diffusion::ScalarDiffusionOperator` (`DiffusionCarrier::Moisture`)
+and execute on `fs_thermal::diffusion::finite_cell`. Boundary, source and unit
+semantics are owned by `crates/fs-thermal/CONTRACT.md` ("Canonical scalar
+diffusion operator and finite-cell discretisation"): canonical face fluxes are
+outward (`kg/s`), opposite in sign to legacy `MoistureStepReport::boundary_water_kg`
+(inward `kg`). Regression coverage in
+`crates/fs-couple/tests/legacy/moisture/shared_diffusion.rs` checks agreement
+with the legacy slab across Dirichlet, sealed, finite surface-exchange Robin,
+implicit nonlinear harmonic `D(M)`, and degenerate Kirchhoff `D(0) = 0` wetting.
 ### The bows' omitted modes compose with geometric stretching and longitudinal waves (`MultipleTrial::stage`, `NonlinearInternalStorage::numerical_loss_j`)
 
 `with_friction_residual_ports` binds the bows' omitted-mode compliance `G` on their fixed ports (the example's `bow-residual-flexibility exact-static-green`). It

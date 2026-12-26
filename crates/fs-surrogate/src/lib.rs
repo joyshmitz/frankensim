@@ -25,18 +25,57 @@
 //! abstraction ladder and graph-aware escalation routing without changing the
 //! default API.
 
+/// Adaptive Conformal Inference (ACI) + anytime-valid miscoverage betting
+/// e-process + one-sided CUSUM drift escalation guard.
+pub mod adaptive_guard;
+/// Mandatory learned-component evidence cards, registration gate, taint checks,
+/// and proposer/authority separation (`f85xj.14.1`, `f85xj.14.3`).
+pub mod card;
 pub mod deim;
 pub mod koopman;
 mod linalg;
+/// Decisive-metrics instrumentation for learned components (`f85xj.14.2`).
+pub mod metrics;
+pub mod spectral_operator;
 
+pub use adaptive_guard::{
+    AdaptiveGuardConfig, AdaptiveGuardError, AdaptiveSurrogateGuard, EscalationReason,
+    GuardDecision, MAX_GUARD_WINDOW, TruthProbeOutcome,
+};
+pub use card::{
+    CalibrationStatus, CardCompleteness, DataPartitionRole, DatasetBinding, EscalationPolicy,
+    GovernedSurrogate, InfluenceChannel, LearnedCardError, LearnedComponentAuditRow,
+    LearnedComponentCard, LearnedComponentKind, LearnedComponentRegistry, MAX_CARD_COLLECTION_ITEMS,
+    MetricWithUncertainty, OodAction, PhysicsResidualCheck, Proposal, VerifierReceipt,
+    verify_proposal, verify_warm_start_independence,
+};
+pub use metrics::{
+    DecisionEvent, DecisiveMetricsError, DecisiveMetricsReport, DomainPosition,
+    MAX_DECISION_EVENTS, MetricThresholds, StratumDecisiveMetrics, StratumStanding,
+    SurrogateDecisionKind, TruthOutcome, compute_decisive_metrics,
+};
 pub use deim::{Deim, GalerkinDeimRom, deim};
 pub use koopman::{Dmd, DmdRank, Edmd, ForecastBands, Forecaster, dmd, edmd, forecast_bands};
+pub use spectral_operator::{
+    ChebSpectralOperator1d, ChebSpectralOperator2d, ExtrapolationPolicy,
+    FourierSpectralOperator1d, OutOfRegimeRefusal, RoughPathSignature, SignatureHull,
+    SpectralOperatorPrediction, SpectralSurrogateError, SpectralWarmStartPredictor,
+};
 
 #[cfg(feature = "abstraction-ladder")]
 pub mod ladder;
 
 #[cfg(feature = "graph-escalation")]
 pub mod escalation;
+
+#[cfg(feature = "quantized-pack")]
+pub mod quantized;
+
+#[cfg(feature = "quantized-pack")]
+pub mod walkin_spread;
+
+#[cfg(feature = "quantized-pack")]
+pub mod kitchen_opt;
 
 /// A structured failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +91,8 @@ pub enum SurrogateError {
     },
     /// The energy threshold is not in `(0, 1]`.
     BadThreshold,
+    /// A snapshot, forcing vector, or parameter contained NaN or infinity.
+    NonFinite,
 }
 
 /// A POD reduced-order model.
@@ -139,6 +180,9 @@ pub fn pod(snapshots: &[Vec<f64>], energy_threshold: f64) -> Result<Pod, Surroga
                 expected: n,
                 found: s.len(),
             });
+        }
+        if !s.iter().all(|v| v.is_finite()) {
+            return Err(SurrogateError::NonFinite);
         }
     }
     let mut mean = vec![0.0; n];
@@ -237,9 +281,21 @@ pub fn conformal_band(residuals: &[f64], alpha: f64) -> ConformalBand {
         !residuals.is_empty(),
         "need at least one calibration residual"
     );
-    assert!(alpha > 0.0 && alpha < 1.0, "alpha must be in (0, 1)");
+    assert!(
+        alpha.is_finite() && alpha > 0.0 && alpha < 1.0,
+        "alpha must be finite and in (0, 1)"
+    );
+    // Any NaN calibration residual makes the order statistic undefined; fail
+    // closed to +inf so `certify_or_escalate` always escalates instead of
+    // violating strict weak ordering or trusting an uncalibrated tight band.
+    if residuals.iter().any(|x| x.is_nan()) {
+        return ConformalBand {
+            half_width: f64::INFINITY,
+            alpha,
+        };
+    }
     let mut r: Vec<f64> = residuals.iter().map(|x| x.abs()).collect();
-    r.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    r.sort_by(f64::total_cmp);
     let n = r.len();
     let rank = ((1.0 - alpha) * (n as f64 + 1.0)).ceil() as usize;
     // `(1−α)(n+1) > 0` so `rank ≥ 1`; only the upper end can fall off the sample.
@@ -375,11 +431,7 @@ fn jacobi_eig(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
         }
     }
     let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&i, &j| {
-        a[j][j]
-            .partial_cmp(&a[i][i])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    idx.sort_by(|&i, &j| a[j][j].total_cmp(&a[i][i]));
     let eigenvalues: Vec<f64> = idx.iter().map(|&i| a[i][i]).collect();
     let eigenvectors: Vec<Vec<f64>> = idx
         .iter()

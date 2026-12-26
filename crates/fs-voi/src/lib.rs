@@ -32,8 +32,28 @@
 //! strict `fs-math` exponential, and the requirement adapter depends only on
 //! lower-layer types.
 
+/// Exact enumeration for decisions over discrete hypotheses and test outcomes.
+pub mod finite;
+
 /// Full-menu, outcome-integrated decision value for correlated Gaussian sensing.
 pub mod knowledge_gradient;
+
+/// Decision-directed commercial kitchen active sensing planner (`<= 3` prompts/wk,
+/// tropical schedule slack weighting, and `EOL < $25/wk` STOP gate; `KM7.2`).
+pub mod kitchen_sensing;
+
+/// Artifact M4 hybrid adjoint physics diagnostics: Griewank-Walther Revolve
+/// binomial checkpointing & snapshot spilling, IFT step adjoints, Leine-Nijmeijer
+/// Filippov saltation reverse sweeps (with grazing fail-closed refusal), Fisher
+/// Information Matrix structural-error decomposition (`r_perp`), and active
+/// `kitchen_sensing` integration.
+pub mod hybrid_diagnostics;
+
+/// Decision-priced sensor placement and experiment-design optimization
+/// (thermocouple A-vs-B, unified priced action menu, correlated noise,
+/// feasibility/budget/cancellation governance, and realized-vs-predicted
+/// calibration tracking; bead `frankensim-extreal-program-f85xj.12.7`).
+pub mod sensor_design;
 
 /// Semantic version of the decision algebra. Bump this whenever a change can
 /// alter opportunity-loss result bits, best/runner-up selection, uncertainty

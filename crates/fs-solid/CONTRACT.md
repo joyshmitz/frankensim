@@ -1,5 +1,86 @@
 # fs-solid CONTRACT
 
+## Dependency-aware competing failure-mode reliability & blind holdout life ladder (`fatigue::life_ladder`)
+
+`fatigue::life_ladder` implements Phase E3 (`frankensim-ext-solid-life-ladder-gahl`,
+`e3.solid_life_holdout`) system-level life aggregation and holdout authority over the
+existing L2/L3 fatigue, crack-growth, cohesive, and ductile owners in `fs-material` and
+`fs-solid`:
+
+- **PO-24 Competing failure-mode reliability (`evaluate_competing_failure_modes`):**
+  distribution-free Fréchet--Hoeffding bounds `[max p_i, min(1, sum p_i)]`, exact
+  bivariate Gaussian copula via Genz (2004) trigonometric Plackett quadrature with
+  geometric boundary-layer panel splitting (`bivariate_normal_cdf`), and PSD-checked
+  multivariate Gaussian copula Ditlevsen (1979) second-order bimodal bounds. Refuses
+  `DependencePolicy::AssumedIndependent` whenever `evidence_ref` is empty/blank.
+- **Blind holdout life ladder & binding NO-CLAIM (`evaluate_life_holdout_ladder`):**
+  requires matching physical/process/environment/spectrum/mode/temperature context,
+  non-empty disjoint calibration vs holdout specimen IDs (`HoldoutDataLeakage`), and
+  strictly refuses promoting `StandardMethodPin` (ASTM E466/E647) or `CalibrationFit`
+  to `BlindHoldoutValidated`.
+- **Conservative internal-state remesh transfer (`transfer_internal_state_conservative`):**
+  verifies cell volume partition-of-unity, exact integral conservation, and discrete
+  maximum principle bounds preservation across parent-to-child overlap maps.
+- **Determinism & safety:** `#![forbid(unsafe_code)]`, 100% `fs_math::det`
+  transcendentals, hard bounds (`MAX_COMPETING_MODES = 32`,
+  `MAX_HOLDOUT_RECORDS = 4_096`, `MAX_REMESH_CELLS = 65_536`,
+  `MAX_REMESH_OVERLAPS = 1_048_576`), and cooperative cancellation checks.
+  Verified by `crates/fs-solid/tests/solid_life_ladder_e3.rs`.
+
+## Coupled implicit deformable–rigid contact stepping (`flex_contact_step`)
+
+`flex_contact_step::step_coupled_flex_rigid_into` wires K3 (`edge_hyper::EdgeTetMesh`),
+K5 (`flex_interp::FlexInterpCage`), K6 (`fs_contact::flex_passive_contact`), and H2
+(`fs_solver::precond::hybrid_rigid_block`) into a single `#![forbid(unsafe_code)]`,
+zero-FMA backward-Euler velocity-acceleration solver `(M + h (D_flex + D_rigid) +
+h^2 K_flex + Delta M_contact) a = f_total - h K_flex v - h K_con_n v`.
+`hex_cage_to_tet_mesh` splits `FlexInterpMode::Solid` coarse cages into watertight,
+positive-volume 5-tet-per-hex meshes via alternating cell parity; `lumped_tet_masses`
+computes exact volume-conserving nodal masses; `cage_point_contact_side` maps arbitrary
+rest surface points onto K6 `InterpolatedFlex` stencils; `assemble_edge_tet_spd_tangent`
+builds the guaranteed-PSD elastic tangent matching central FD of both `StVk` and
+`StableNeoHookean` at rest while staying PSD under full tet inversion (`J <= 0`); and
+`compile_flexcomp_grid_solid` and `compile_flexcomp_direct_solid` / `CompiledFlexCompSolid` lower 3D `<flexcomp>` regular-grid and unstructured tetrahedral (`direct` / star-shaped `mesh` + `origin`)
+specifications (`Full`, `Trilinear`, `Quadratic`, MuJoCo `GridID` pins, rigid poses, exact
+total mass, K4 exact volume-preserving Gram-cubic 3D stretch plasticity with First-Law
+dissipation via `stretch_yield_strain`, and persistent AL ground-plane contact stepping) directly into executable K5+K3+K4+K6+H2
+solids. `compile_flexcomp_shell` / `CompiledFlexCompShell` lower 2D `<flexcomp dim="2">`
+grid and direct curved-rest shell specifications directly into H1 (`Cr1ShellModel`) +
+K2 (`Cr1PlasticState` wrapped dihedral crease plasticity with First-Law dissipation) +
+K3 (`EdgeTriMesh` membrane stretch) + K6 (`flex_passive_contact`) + H2 (`HybridRigidBlockPrecond`)
++ L8 (`BodyBvh` zero-alloc reverse-preorder refit & 3-way self-collision midphase)
++ K7 (`cavity_gas` closed-cavity polytropic gas law `p * V^gamma = const` with exact
+Sherman-Morrison rank-1 implicit bulk tangent `(A + u u^T) a = rhs` via `attach_cavity_gas` /
+`set_cavity_gas_card` / `detach_cavity_gas` / `cavity_gas_state`), with
+FD-verified `assemble_edge_tri_spd_tangent` and `assemble_cr1_shell_spd_tangent`. Verified
+by unit tests in `crates/fs-solid/src/flex_contact_step.rs` (FD + inverted PSD
+oracle, 2x2x2 coarse-cage sponge free-fall & settled weight equilibrium, two-jaw
+coupled rigid pinch momentum conservation + H2-vs-Jacobi PCG iteration drop, pinned
+Dirichlet clamping, 2D cloth weight equilibrium + permanent cardboard crease plasticity,
+and closed-cavity pneumatic bladder inflation, zero-thrust COM invariance, pressure
+modulation, weight equilibrium, and open-mesh refusal).
+
+## Multi-rung Craig--Bampton component-mode synthesis and fidelity policy (`craig_bampton`)
+
+`craig_bampton::SolidPartModel` owns a single symmetric `(K, M, C)` finite-element solid description
+with declared port DOFs and optional `SolidThermalDilation`, lowering cleanly onto three rungs
+(`SolidRung::Rigid`, `SolidRung::Reduced { fixed_modes, residual_flexibility }`, `SolidRung::FullFe`)
+as `ReducedSolidBlock`. Static constraint modes (`Psi_c = -K_ii^{-1} K_ib` via sparse `SymbolicLdlt`)
+preserve exact static port compliance across all rungs; fixed-interface normal modes (`fs_modal::eigh_gen_dense`)
+and optional M-orthonormal Rubin inertia-relief residual-flexibility modes reduce dynamic mobility error
+monotonically. Every rung maps via an exact diagonal symplectic scaling onto a structurally passive
+`fs_phs::sparse::SparsePortHamiltonian` with identical physical port variables and energy.
+
+`handover_state` transfers canonical PHS states between any two rungs of the same part using exact
+`K`-orthogonal displacement and `M`-orthogonal velocity projection: nested prolongation (`Rigid -> Reduced -> FullFe`)
+conserves mechanical energy to roundoff (`omitted_energy_j == 0`), while restriction reports the exact
+nonnegative omitted-subspace energy (`E_after + E_omitted == E_before`). `SolidFidelityLadder` measures
+adjacent and reference port-mobility discrepancies over a declared `ProbeBand`, populates a real
+`fs_ladder::FidelityGraph` with `EdgeEvidenceResolver` support (`query_cheapest_adequate`), and executes
+a certify-or-escalate policy (`select_rung`) that returns `FidelityVerdict::LiveBudgetCapped` with
+explicitly disclosed discrepancy whenever a live DOF cap binds. Verified by 5 tests in
+`crates/fs-solid/tests/craig_bampton.rs` (cantilever beam and `ShellPlate` assembly).
+
 ## Native directional material tangents and local diagonals
 
 Prepared finite-strain tetrahedral tangent actions call each original law's
@@ -14341,3 +14422,134 @@ zero-dimensional motion, signed actuator work, gauge-preserving rigid
 translation, incompatible volume, support-map admission and cancellation.
 These are discrete implementation
 checks, not continuum convergence or physical calibration.
+
+## Culinary blade cutting, rotary slicing, grating, PSD comminution, and topological splits (KM5.1)
+
+`cutting` adds `[S]` deterministic food-cutting and mechanical size-reduction operators
+plus `[F]` feature-gated (`cutting-split`) planar topological splits without adding
+runtime dependencies to `fs-solid`:
+
+- `cutting::blade::BladeCuttingComponent` implements Atkins (2004, 2006) slice-push
+  fracture mechanics with `xi = v_slice / v_push`, Archard edge-radius dulling
+  `Delta_rho = K_a * sigma_y * Delta_s_slide`, cellular-bruising free-moisture release,
+  exact Round-2 Physics #8 work/heat splitting
+  (`W_mech = G_c * Delta_A + Q_fric + W_plast`, `Q_thermal = Q_fric + beta * W_plast`,
+  `E_nonthermal = G_c * Delta_A + (1 - beta) * W_plast`, blunt crushing flag when
+  `rho > G_c / sigma_y`), and high-`xi` commercial rotary-slicer mode emitting
+  monodisperse slabs (`delta_dial in [0.5, 15] mm`) with Jaeger moving-heat-source
+  flank heating and fat-smearing detection.
+- `cutting::grater::GraterShredderComponent` models multi-tooth box graters and
+  shredding discs emitting monodisperse ribbons (`L_c = r_hole / 2`, `A/V ~ 2 / r_hole`)
+  with flank friction heating distinguishing chilled hard-cheese clean shredding from
+  warm soft-cheese melting/clumping.
+- `cutting::comminution::ComminutionBatchComponent` integrates the binned
+  population-balance breakage/selection ODE `dm_i/dt = sum_{j>i} b_ij S_j m_j - S_i m_i`
+  with exact column-stochastic `b_ij`, `< 1e-12` mass closure, Sauter/median PSD
+  metrics (`d_50`, `d_32`, `A/V`, `L_c`), and shaft-power viscous/impeller shear heating.
+  Explicit no-claim boundary: this is a population-balance model and makes no claim of
+  DEM individual-particle collision or trajectory tracking.
+- `cutting::split::EpochTopologicalSplit` (`#[cfg(feature = "cutting-split")]`, `[F]`)
+  executes deterministic `1 -> 2 -> 4 -> 8` planar bisections conserving exact mass,
+  moisture, elemental moles, kinetic energy, and Round-2 #8 enthalpy while emitting
+  BLAKE3-digested `CuttingWorkTransferRecord`s aligned 1-to-1 with `fs-session` KM6.2.
+- All stateful cutting components declare literal `StateIdentityCharterV2` values with
+  deterministic `u64` word codecs, `#![deny(unsafe_code)]`, `#![warn(missing_docs)]`,
+  `fs_math::det` transcendentals only, and zero OEM brand identifiers (Law V-L16).
+
+## Tiled parallel tetrahedral assembly and SoA matrix-free action (`linear3::parallel`)
+
+`linear3::parallel` adds thread-scoped parallel assembly
+(`with_assembly_workers`, `with_parallel_workers`,
+`TetLinearElasticProblem::assemble_with_workers`) and an opt-in
+Structure-of-Arrays matrix-free stiffness operator (`TetElasticSoaOperator`
+implementing `fs_solver::LinearOp` and `apply_controlled`). Fixed
+`ASSEMBLY_TILE = 512` element tiles (and `32`-element tiles in shared
+isoparametric `hex8`, `tet10`, `hex20`, and `hex27` assembly) execute on a
+once-probed `fs_exec::TilePool` sharing the caller's `CancelGate`; tiles emit
+pre-banded `TripletBand` buffers. P1 reference-mass assembly finalizes these
+buffers through `fs_sparse::assemble_banded_tiles_with_checkpoint` on the
+calling thread; its serial path uses `Coo::assemble_with_checkpoint`.
+Both paths poll the caller's `Cx` throughout sparse validation, sorting and
+reduction, between stiffness and mass, and immediately before publishing the
+complete pair. Cancellation publishes neither matrix. Element insertion and
+duplicate accumulation order, every CSR entry, volume, mass total, quality
+minimum and geometry/material refusal order remain unchanged. CSR output and
+fixed-shard matrix-free action remain bit-identical across worker counts on
+the same ISA. The shared isoparametric assembler retains
+`fs_sparse::assemble_banded_tiles`.
+Default execution remains single-worker.
+
+`TetAssemblyBudget` retains structural mesh/DOF and quality limits; it is not a
+sparse work, payload-memory, RSS or executor grant. Finalization uses unlimited
+local sparse ceilings while checking representability and fallible reservations.
+Sparse size overflow maps to `TetElasticError::SizeOverflow`, reservation failure
+to `Allocation`, invalid internal sparse storage to `InvalidSparseGeometry`, and
+checkpoint cancellation to `Cancelled`. Allocation/deallocation latency is not
+bounded by the numerical checkpoint interval. G4 unit regressions in
+`linear3::parallel::tests` request cancellation inside each finalization,
+between matrices and at final publication on actual uniform/graded tetrahedral
+contributions; the G5 `parallel_assembly` integration regression compares
+complete CSR structure and value bits and all assembly diagnostics across workers.
+
+## Flexible-Machine Reduction & Cosserat Rod Ladder (`frankensim-ext-mbd-flexible-ladder-fzcn`, `e3.flexible_machine`)
+
+- `fs_solid::craig_bampton` (`SolidPartModel`, `SolidRung::{Rigid, Reduced, FullFe}`,
+  `SolidFidelityLadder`, `handover_state`, `measure_rung_discrepancy`, `to_sparse_phs`)
+  and `fs_solid::Rod` (geometrically exact Cosserat rod buckling & stability) back the
+  canonical Phase E3 flexible-machine gate without introducing any reverse dependency
+  from `fs-mbd` onto `fs-solid`.
+- Canonical E3 release gate: `crates/fs-solid/tests/flexible_machine_e3.rs` registered via
+  `tests/e2e/new_domains/contributions/fzcn/e3.toml`.
+
+## G2 Structures Envelopes — NAFEMS LE1 & El Centro OpenSees Example 3 (`frankensim-g42o`)
+
+- Canonical cited envelope file: `data/validation/g2_structures_envelopes.json` (`frankensim.g2_structures_envelopes.v1`).
+- NAFEMS LE1 elliptic membrane (`crates/fs-solid/tests/battery.rs::sol_le1_nafems_elliptic_membrane_envelope`,
+  consolidated in `solid_core_thermal`): coarse Q4 ladder 72.714 / 82.773 / 87.917 MPa approaching
+  92.7 MPa (TNSB Rev. 3) inside coarse CI band `[85.0, 100.0] MPa`.
+- OpenSees Example 3 RC portal on pinned El Centro 1940 NS (`crates/fs-solid/tests/el_centro_portal_g2.rs`,
+  wired in `frames_rods_shells`): 5-GL distributed-plasticity fiber columns (`ManderConcrete` +
+  `MenegottoPintoSteel` + `Corotational` + `K0`-Rayleigh) vs OpenSees `Concrete01` + `Steel01` +
+  `PDelta` (`6.3255e-2 m` vs `6.2778e-2 m`, ratio `1.0076`, energy balance error `3.84e-10`), plus
+  separate strict `0.006` unspalled cover refusal test. Pointwise G2 bands only (no a posteriori
+  error enclosure claim).
+
+## Geometrically Exact Cosserat Rod Dynamics on `SO(3)`/`SE(3)` (`frankensim-irp-v5-instrument-realism-pexfp.40`, M1.1-W4b)
+
+- Extends the single Cosserat rod owner (`fs_solid::rod`) via `rod::reference` (`RodReference`,
+  `admit_canonical_frame`, curved/nonuniform reference geometry up to `MAX_DYNAMIC_ROD_SEGMENTS = 512`,
+  explicitly raised from `MAX_MATERIAL_ROD_SEGMENTS = 64` for dynamics and tested at cap and cap+1)
+  and `rod::dynamics` (`DynamicRod`, `RodInertia`, `RodState`, `RodLoads`, `RodBoundary`,
+  `RodDynamicsOptions`, `NewtonBudget`, `RodStepReceipt`), plus `MaterialRod::{try_with_reference,
+  with_reference, step_energy_momentum, linearize_about}` over `ConcentricShearSection`.
+- Time integration: Simo–Tarnow–Doblaré (1995) / Gonzalez (2000) energy–momentum conserving
+  Lie-group discrete-gradient stepper on `SO(3)`/`SE(3)` using canonical `fs_ga::So3` exponential
+  updates, exact Noether-balanced midpoint segment resultants, and banded LU (`kl, ku <= 11`, `O(N)`).
+  Conserves total energy (`<= 1e-10` rel/step), linear momentum (`<= 1e-12`), and spatial angular
+  momentum (`<= 1e-12`) in free flight, and preserves exact `SE(3)` objectivity.
+- Determinism & admission: same-host bitwise deterministic (checkpoint/resume verified bitwise),
+  `fs_math::det` transcendentals, cooperative `fs_exec::Cx` cancellation, explicit `omega_max * dt`
+  admission refusal, canonical hemisphere quaternion validation, and atomic non-mutation on
+  `SolidError::NewtonStalled`.
+- The dynamic step accumulates changes of chord and frame in material coordinates.
+  The quadratic energy change uses midpoint resultants and strain increments.
+  Both the Newton trial and the returned state must close the energy budget.
+- The full `rod_dynamics` target checks the analytic tangent, objectivity, curved material
+  step under translation, 10,000-step free flight, frequency warping, amplitude glide,
+  checkpoint replay and refusals. Run `cargo test --locked -p fs-solid --test rod_dynamics`
+  without a name filter. The filter `rod` selects only the curved material case.
+  Three benchmarks remain unqualified due to Newton stalls on Linux x86-64 in the dev
+  profile (`pexfp.40`), namely the static circle rollup, the static 45-degree bend and
+  the driven whirling onset test.
+  Cross-crate `fs-string` small-amplitude comparison remains pending `fs-string` creation (`pexfp.34`/`pexfp.39`).
+
+## On-the-Fly Energy-Budgeted Dynamic Impact Fracture (`brittle::impact_split`, `frankensim-physika-uplift-root-0vyf4.10`)
+
+- **Scope:** `brittle::impact_split` (`#![deny(unsafe_code)]`, strictly decoupled from `fs-mbd`) provides card-backed impact admissibility (`ImpactMaterialCard` composing read-only `fs_material::brittle::BrittleCrackBandParameters` + cited `fs-matdb` density via `from_matdb_card`), canonical `(target, striker)` contact-impulse aggregation (`AggregatedImpact`), dual-mechanism crater sizing (`r_skin` vs. `r_bulk` via `fs_math::det::{sqrt, pow}`), `SO(3)`-equivariant icosahedron half-space peeling via `fs_rep_mesh::voronoi_cut::subtract_convex_polyhedron`, cut-surface-only Philox Voronoi seeding with `shell_winding_det` material verification (zero void seeds on hollow thin-walled shells), adaptive sliver-absorbing neighbor merge preserving seed 0, scale-normalized `ConvexHull` colliders for excavated shards, concavity-preserving `DecomposedSolid` colliders (`fs_query::convex_decomp`) for open crater remainders, exact linear/angular momentum projection, First-Law energy closure (`W_inelastic == G_c * A_new + W_crush + E_kin_sep + Q_thermal` to `< 1e-10`), multi-generation `source_face` provenance, and deterministic parallel batch execution (`split_impacts_batch`).
+- **Evidence & no-claim boundary:** Crater radius and brittle fragment distributions carry explicit `Color::Estimated` authority; discrete volume (`< 1e-5` rel), mass, linear/angular momentum (`< 1e-10` rel), and First-Law energy balance (`< 1e-10` rel) carry `NumericalKind::Exact` discrete-conservation audits enforced fail-closed before publication. No claim of dynamic crack-tip stress-intensity propagation or mesh-objective continuum fracture toughness validation beyond the declared crater-energy model.
+
+## Resolved Local Continuum Contact-Patch Escalation & Anti-Double-Indentation Ownership (`contact_patch`, `frankensim-b8bxd.5.3`)
+
+- **Scope:** `fs_solid::contact_patch` provides a safe-Rust 2-D plane-strain local continuum solid escalation lane backed by `LinearProblem` (Standard / B-bar) and `SmallStrainPlaneProblem` (`J2Plasticity` + `J2Plasticity::advance_with_energy`) when reduced `fs_contact::normal_patch` laws refuse on finite depth (`HalfSpaceDepth`), thin-layer stiffening (`ThinLayer`), patch/curvature/strain limits, or local yield onset (`YieldOnset`).
+- **Ownership & verification:** `resolve_contact_patch` and `resolve_contact_patch_refined` enforce cooperative `fs_exec::Cx` cancellation, pre-allocation `ResolvedPatchBudget` caps, domain truncation bounds (`DomainTruncated`), reaction and Clapeyron / First-Law energy balance, and `OverlapDiscrepancy::compare` against admitted `LineNormalPatchReceipt` lineages. `IndentationOwnershipLedger` enforces exactly-once indentation ownership per `(material_region_id, interval_id)` with BLAKE3 checkpoints and refuses analytic-plus-resolved double indentation (`DuplicateIndentationOwnership` / `DoubleIndentationViolation`).
+- **Evidence & no-claim boundary:** Every resolved receipt carries `ResolvedPatchAuthority::NumericalOnly` with explicit no-claims: spatial refinement quantifies discretization sensitivity and never confers physical validation; adhesion, finite strain, thermal softening, and rate-dependent viscoplasticity return `UnavailableCapability` without fallback.

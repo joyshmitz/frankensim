@@ -21,7 +21,7 @@ correlation.
 
 ## Public types and semantics
 
-- `CorrelationId` names twenty-five implemented relations: circular-duct 3.66 and
+- `CorrelationId` names twenty-six implemented relations: circular-duct 3.66 and
   4.36 limits; a thermally developing circular-duct relation; rectangular-
   duct constant-temperature and constant-flux limits; one simultaneously
   developing constant-temperature rectangular-duct table slice at
@@ -42,7 +42,8 @@ correlation.
   bulk/surface viscosity correction; and Hollands horizontal enclosed air-layer
   transfer, including gas conduction and stable/subcritical limits; and Hollands
   inclined air-gap transfer with the explicit source inclination correction; and
-  Wright vertical air-cavity transfer with its finite-height correction.
+  Wright vertical air-cavity transfer with its finite-height correction, and
+  the wide-Prandtl-number forced-sphere relation.
 - `CorrelationCard` combines an `fs-evidence::ModelCard`, bibliographic
   provenance, and `DiscrepancyBasis`.
 - `CorrelationInputs` makes Re, Pr, L/Dh, aspect ratio, Ra, bulk/surface
@@ -245,7 +246,7 @@ None. Workspace unsafe-code denial applies.
 
 ## Feature flags
 
-None.
+- `component` (off by default): enables `fs_convection::component` (`ConvectionEvaporationInterface`), coupling Nusselt correlations via the Chilton–Colburn analogy with `fs_thermal::evaporation` Stefan binary-film transfer behind `fs-ports` (requires optional `fs-ports`, `fs-exec`, `fs-thermal`, and `fs-matdb`).
 
 ## Conformance tests
 
@@ -260,7 +261,12 @@ None.
   analytic input partials and dimensional sensitivity propagation;
 - direct `fs-vvreg` execution bindings for both Level-A circular-duct limits,
   with a complete two-row family partition, JSON comparison verdicts, and
-  frozen rectangular-duct square values;
+  frozen rectangular-duct square values; plus a fail-closed Level-B cross-code
+  binding (`convection-b-shah-london-lbm-fv-v1`, bead `frankensim-rc-root-q61wp.34`)
+  tying `RectangularDuctLaminarCwtDevelopingPr072` bit-identically to the
+  retained 3-rung D3Q19 LBM+FV developing-duct refinement ladder
+  (`b=8,12,16`, `Pr=0.72`, `a=0.5`, `Gz~14`, finest discrepancy `+3.22%`,
+  `order_est=3.11`, measured band `0.05` under `DiscrepancyBasis::MeasuredLevelBCrossCode`);
 - per-formula frozen spot values;
 - independent test-owned transcriptions of three of the fourteen retained
   Shah-London Table 52 knots (`Gz=10,20,100`), one explicitly
@@ -379,6 +385,44 @@ None.
   Analytic Re, Pr and viscosity-ratio partials are available only when the
   corresponding input does not move a validity endpoint.
 
+- `WidePrandtlSphere` gives the mean forced transfer for one isolated sphere.
+  [International Journal of Heat and Mass Transfer (2005), Eq. (11)](https://doi.org/10.1016/j.ijheatmasstransfer.2005.05.025)
+  gives `Nu = 2 + 0.47 sqrt(Re) Pr^0.36` for `100 <= Re <= 50000` and
+  `0.003 <= Pr <= 10`. Use the same diameter in Re and in `h = Nu k/D`.
+  Hold fluid properties at the declared state and count the conductive term
+  once. The 20% engineering allowance reflects the scale of comparisons in
+  liquids. It gives no error bound for air. The G0 checks in
+  `tests/forced_sphere.rs` cover the endpoints, both input derivatives and
+  a 400 K Robin boundary at Pr 0.68. Selecting this card leaves the other
+  sphere cards' validity domains unchanged.
+
+  For `frankensim-jm0o9.1.5`, packed, nonspherical, evaporating food in a
+  confined oven is **outside the model domain** even when Re and Pr pass.
+  Any such sensitivity study is ungraded. The two reference appliances
+  retain their original apparent coefficient until a separate model change.
+
+  The screening assumptions below were fixed in comments 11242–11243
+  before any oven regrade. Use 1–1.5 m/s measured 10–15 mm from the food
+  in a [household fan oven](https://doi.org/10.1007/s11694-026-04106-2)
+  as a proxy. Actual speeds in both reference ovens are unknown.
+  [Report 501322014.02-R0](https://www.caenergywise.com/report-library/convection-ovens/)
+  maps to the F1496 unit whose specification lists a 304 stainless liner.
+  F2861 report 501322027.00-R0 lists a stainless interior without a grade.
+  Use emissivities 0.12–0.17 from [clean 304 specimens at 400 K](https://doi.org/10.1016/j.ijthermalsci.2024.109408).
+  Neither appliance has a measured finish or in-service emissivity here.
+
+  With 400 K dry air at 101325 Pa and a 73.421 mm equivalent sphere,
+  the convective estimate spans 10.91–13.16 W/(m² K). For a 448.15 K
+  liner, 300–373 K food of emissivity 0.96 and food/wall area ratios
+  1.18 and 1.07 respectively, varying shading from complete to absent
+  gives total coefficients of 10.91–15.49 and 10.91–15.69 W/(m² K).
+  Scaling throughput by `q = (h / 27.5)^0.6` before fixed handling time
+  predicts relative drops of 29.1–42.6% and 28.6–42.6%. For fixed useful
+  energy and a constant heat leak, the efficiency ratio is
+  `(1 + r) / (1 + r/q)` for baseline loss/useful energy ratio `r >= 0`.
+  This implies a 0–42.6% relative drop for either scenario. Changes in
+  evaporation, duty and storage fall outside this sensitivity calculation.
+
 - `ManningQureshiAidingVerticalPlate` implements the **average**, aiding-only
   isothermal vertical-plate correlation in Manning and Qureshi, Journal of Heat
   Transfer 116(3), 777--780 (1994), doi:10.1115/1.2910940, Eqs. (4), (8), (10),
@@ -446,9 +490,20 @@ None.
   is retained even when the buoyant increment rounds away in Nu.
 
 - Source citations identify formula authority; the repository does not retain
-  a licensed copy of Shah-London or a cross-code validation dataset. The
-  developing rectangular card manually encodes only its declared Table 52
-  numeric slice.
+  a licensed copy of Shah-London. For `RectangularDuctLaminarCwtDevelopingPr072`,
+  the repository DOES retain an independent in-repo Level-B cross-code
+  refinement ladder (`data/vv-corpus/convection-level-b/shah-london-lbm-fv-ladder-v1.tsv`,
+  dataset `convection-b-shah-london-lbm-fv-v1` in `fs-vvreg`, produced by
+  `fs-lbm/tests/conjugate.rs::g2_developing_duct_three_rung_ladder_vs_shah_london`),
+  which exercises full 3-D D3Q19 BGK + finite-volume conjugate convection at
+  `Pr=0.72, a=0.5, L/D_h=1.5, Gz~14` across three grids (`b=8,12,16`,
+  `Nu_lbm_fv = 4.5407, 4.5774, 4.5899` vs `Nu_card = 4.4270, 4.4404, 4.4467`,
+  finest signed discrepancy `+3.22%`, `order_est=3.11`) and backs the card's
+  measured `0.05` relative discrepancy band (`DiscrepancyBasis::MeasuredLevelBCrossCode`).
+  Cross-code parity remains `Estimated` (Level B), not L4 experimental
+  validation, and does not validate the lower-`Gz` engineering bridge (`Gz < 10`).
+  The developing rectangular card still manually encodes only its declared
+  Table 52 numeric slice.
 - Only 3 of the developing card's 14 retained numeric knots are independently
   repeated in the test suite. The other eleven values and the regular `Gz`
   knot grid are implementation data without an in-repository source copy.
@@ -855,3 +910,35 @@ Refine the mesh separately from nonlinear tolerances. Arbitrary callbacks do
 not imply solution uniqueness; this path adds no transient fin storage,
 radiation, root contact resistance, fluid-temperature field, array interference
 or validity for a correlation evaluated on a non-isothermal surface.
+
+
+## Coupled convection–evaporation component (`feature = "component"`, KM4.1)
+
+`component::ConvectionEvaporationInterface` puts any validity-gated
+`CorrelationId` in `fs-convection` behind `fs_ports::Component` and
+`fs_ports::PortTangent`, coupling convective heat transfer `h = Nu k / L` via
+the Chilton–Colburn heat–mass analogy `Sh / Nu = (Sc / Pr)^(1/3)` to
+`fs_thermal::evaporation::surface_flux`'s Stefan binary-film mass transfer.
+
+- **Ports:** `surface_heat` (`Heat`, `EffortIn`), `gas_heat` (`Heat`,
+  `EffortIn`), `liquid_stream` (`identified_stream`, `EffortIn`,
+  `kitchen_liquid_v1` on `janaf-298.15K-formation`), `gas_stream`
+  (`identified_stream`, `EffortIn`, `kitchen_gas_v1` on
+  `janaf-298.15K-formation`), and optional `surface_aw` (`SignalIn`, width `1`).
+- **Single-counted latent heat & exact conservation:** Liquid enters the
+  massless interface at `h_l(T_s)` and leaves as vapor at
+  `h_v(T_s) = h_l(T_s) + h_fg(T_s)` on the shared `janaf-298.15K-formation`
+  datum. `surface_heat` receives `Q_conv + m_dot * h_fg(T_s)` and `gas_heat`
+  receives `-Q_conv`, closing total energy, total mass, and carried `H2O`
+  identically to machine precision without double-counting latent heat.
+- **Explicit altitude / pressure & single-source boiling refusal:** Total
+  ambient pressure `P_atm(z)` is read from `gas_stream[STREAM_PRESSURE]` (never
+  hardcoded to `101325 Pa`). Whenever pure water saturation pressure satisfies
+  `p_sat(T_s) >= P_atm` (including high-altitude kitchens such as Denver at
+  `83.4 kPa`), the interface refuses with
+  `ConvEvapError::BoilingThresholdExceeded` so boiling hands off cleanly to the
+  dedicated boiling/condensation owner.
+- **No-claim boundary:** Sub-boiling binary-film evaporation/condensation only;
+  nucleate/film boiling, droplet entrainment, non-ideal gas fugacity, and
+  thermal diffusion (Soret/Dufour) are out of scope and refused.
+

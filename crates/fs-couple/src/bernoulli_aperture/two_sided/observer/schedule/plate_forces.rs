@@ -1,8 +1,30 @@
 //! Source-mesh actuation through the original force compiler and two-sided solve.
 use super::{ForceSchedule, GestureCompileError, ScheduledTwoSidedPressure, invalid};
 use crate::bernoulli_aperture::dynamic::force::PlateForcePort;
-use crate::bernoulli_aperture::performance::force::{ApertureForceEvent, ApertureForceProgram};
+use crate::bernoulli_aperture::performance::force::{
+    ApertureForceEvent, ApertureForceProgram, PlateForceAttachment,
+    retained_force_plate,
+};
 use crate::bernoulli_aperture::two_sided::LoadedAperture;
+
+impl ScheduledTwoSidedPressure {
+    fn prepare_plate_force_attachment(
+        &mut self,
+        blade: usize,
+    ) -> Result<PlateForceAttachment<'_>, GestureCompileError> {
+        if blade >= 2 || self.poisoned || self.source.poisoned
+            || self.source.mechanical_samples_rendered() != 0
+            || self.plate_forces[blade].is_some() || self.source.held.blade_forces_n[blade] != 0.0
+        {
+            return Err(invalid("plate forces require one cold attachment per existing unloaded blade"));
+        }
+        let plate = retained_force_plate(self.source.system().valve(), blade)?;
+        let budgets = self.remaining_control_budgets()?;
+        let samples = self.config.samples.checked_mul(self.source.mechanics_per_output() as u64)
+            .ok_or_else(|| invalid("physical force mechanical window overflow"))?;
+        Ok(PlateForceAttachment::new(plate, &mut self.plate_forces[blade], samples, budgets))
+    }
+}
 
 impl ScheduledTwoSidedPressure {
     /// Schedule the physical force footprint already defined by one original
@@ -74,20 +96,7 @@ impl ScheduledTwoSidedPressure {
     pub fn with_plate_forces(mut self, blade: usize, program: ApertureForceProgram)
         -> Result<Self, GestureCompileError>
     {
-        if blade >= 2 || self.poisoned || self.source.poisoned
-            || self.source.mechanical_samples_rendered() != 0
-            || self.plate_forces[blade].is_some() || self.source.held.blade_forces_n[blade] != 0.0 {
-            return Err(invalid("plate forces require one cold attachment per existing unloaded blade"));
-        }
-        let plate = match self.source.system().valve() {
-            LoadedAperture::Single(a) if blade == 0 => a.plate_reduction(),
-            LoadedAperture::Paired(a) => a.plates().map(|p| &p[blade]),
-            _ => None,
-        }.ok_or_else(|| invalid("physical force footprints require this blade's retained source plate"))?;
-        let (events, work) = self.remaining_control_budgets()?;
-        let samples = self.config.samples.checked_mul(self.source.mechanics_per_output() as u64)
-            .ok_or_else(|| invalid("physical force mechanical window overflow"))?;
-        self.plate_forces[blade] = Some(ForceSchedule::compile(plate, program, samples, events, work)?);
+        self.prepare_plate_force_attachment(blade)?.bind(program)?;
         Ok(self)
     }
 
