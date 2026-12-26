@@ -479,8 +479,8 @@ test("a balanced grid reproduces the numbers recorded before the bus had three p
   advance(sim, 1200);
   const s = sim.snapshot();
   for (const [slot, recorded] of [
-    // Recorded again on 2026-12-26 on upstream 5c3944e54d: its solver accepts a converged step
-    // one iteration sooner, which moved these by at most 6.3e-9 of their value.
+    // Recorded again on 2026-12-26 on upstream 5c3944e54d, which moved these by at most 6.3e-9
+    // of their value. Which upstream change did it is not established.
     ["ELECTRIC_POWER_KW", 999.9999971769506],
     ["REACTIVE_POWER_KVAR", -193.7042699135142],
     ["ELECTRIC_EFFICIENCY_PCT", 38.19999981802112],

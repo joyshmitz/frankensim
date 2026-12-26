@@ -632,6 +632,21 @@ impl HeatSplitCard {
                 return Err("the heat balance leaves a share outside 0 to 1".to_owned());
             }
         }
+        // Each share may be possible and their sum not. The exhaust is the remainder, so it is
+        // looked at over the whole load range, between the points of the curves too.
+        for load in (0..=110).map(f64::from) {
+            let fuel_w = fuel(load);
+            let waste_w = fuel_w - work.indicated_power_w(fuel_w);
+            let exhaust_w =
+                waste_w * (1.0 - self.wall_share.at(load)) - self.radiation_share.at(load) * fuel_w;
+            if !(exhaust_w > 0.0) {
+                return Err(format!(
+                    "at {load} % load, work, jacket and other heat take all {:.0} kW of the fuel \
+                     and leave nothing for the exhaust",
+                    fuel_w * 1.0e-3
+                ));
+            }
+        }
         Ok(self)
     }
 }

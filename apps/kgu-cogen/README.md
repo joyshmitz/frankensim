@@ -147,7 +147,7 @@ git rev-list --count main..upstream/main                                        
 
 Then build and test this app against `upstream/main` with the `asupersync` revision its `constellation.lock` pins, before pushing the merge.
 
-The test `a balanced grid reproduces the numbers recorded …` holds eight numbers to 1e-12 of their value, while the solve is asked for 1e-9 (`SolveConfig` in `plant.rs`). A change in upstream's solver can therefore fail it with nothing broken. Record the numbers again only after measuring how far they moved and finding out why, in a commit of its own. The merge of upstream `5c3944e54d` moved them by up to 6.3e-9, with one Newton iteration fewer in part of the steps.
+The test `a balanced grid reproduces the numbers recorded …` holds eight numbers to 1e-12 of their value, while the solve is asked for 1e-9 (`SolveConfig` in `plant.rs`). A change in upstream's solver can therefore fail it with nothing broken. Record the numbers again only after measuring how far they moved and comparing the two packages over a run, in a commit of its own. The merge of upstream `5c3944e54d` moved them by up to 6.3e-9. Which of its changes did that is not established: power differs from 91 s on, the count of Newton iterations only from 1207 s, so the earlier acceptance of a converged step does not explain it alone.
 
 ## Not Modelled
 
