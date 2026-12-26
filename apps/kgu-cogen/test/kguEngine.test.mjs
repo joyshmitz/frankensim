@@ -479,16 +479,18 @@ test("a balanced grid reproduces the numbers recorded before the bus had three p
   advance(sim, 1200);
   const s = sim.snapshot();
   for (const [slot, recorded] of [
-    ["ELECTRIC_POWER_KW", 1000.0000010635003],
-    ["REACTIVE_POWER_KVAR", -193.70427017551341],
-    ["ELECTRIC_EFFICIENCY_PCT", 38.2000000587074],
-    ["THERMAL_EFFICIENCY_PCT", 42.75154668529072],
-    ["COOLANT_SUPPLY_C", 88.3156340915915],
+    // Recorded again on 2026-12-26 on upstream 5c3944e54d: its solver accepts a converged step
+    // one iteration sooner, which moved these by at most 6.3e-9 of their value.
+    ["ELECTRIC_POWER_KW", 999.9999971769506],
+    ["REACTIVE_POWER_KVAR", -193.7042699135142],
+    ["ELECTRIC_EFFICIENCY_PCT", 38.19999981802112],
+    ["THERMAL_EFFICIENCY_PCT", 42.751546582094036],
+    ["COOLANT_SUPPLY_C", 88.31563409160174],
     // Changed on 2026-11-26 with its definition (it was 68.17457035344671): the supply less
     // the heat the consumers take, not less the heat the engine puts in.
-    ["COOLANT_RETURN_C", 68.3308048726991],
-    ["EXHAUST_TEMPERATURE_C", 484.76666993389915],
-    ["STACK_TEMPERATURE_C", 214.8341702904337],
+    ["COOLANT_RETURN_C", 68.330804872704],
+    ["EXHAUST_TEMPERATURE_C", 484.76667005843706],
+    ["STACK_TEMPERATURE_C", 214.83417040945818],
   ]) {
     assert.ok(near(s[SNAP[slot]], recorded), `${slot}: ${s[SNAP[slot]]} against the recorded ${recorded}`);
   }

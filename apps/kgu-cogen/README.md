@@ -145,7 +145,9 @@ git diff --stat "$(git merge-base main upstream/main)" main -- . ':!apps/kgu-cog
 git rev-list --count main..upstream/main                                          # commits behind
 ```
 
-Then build and test this app against `upstream/main` with the `asupersync` revision its root `Cargo.lock` expects, before merging it.
+Then build and test this app against `upstream/main` with the `asupersync` revision its `constellation.lock` pins, before pushing the merge.
+
+The test `a balanced grid reproduces the numbers recorded …` holds eight numbers to 1e-12 of their value, while the solve is asked for 1e-9 (`SolveConfig` in `plant.rs`). A change in upstream's solver can therefore fail it with nothing broken. Record the numbers again only after measuring how far they moved and finding out why, in a commit of its own. The merge of upstream `5c3944e54d` moved them by up to 6.3e-9, with one Newton iteration fewer in part of the steps.
 
 ## Not Modelled
 
