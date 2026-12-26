@@ -633,8 +633,12 @@ impl HeatSplitCard {
             }
         }
         // Each share may be possible and their sum not. The exhaust is the remainder, so it is
-        // looked at over the whole load range, between the points of the curves too.
-        for load in (0..=110).map(f64::from) {
+        // looked at over the whole load range: at every point of the curves, where it has its
+        // corners, and between them.
+        let corners = [&self.wall_share, &self.radiation_share, &passport.electric_efficiency_pct]
+            .into_iter()
+            .flat_map(|curve| curve.points().iter().map(|point| point.0));
+        for load in (0..=110).map(f64::from).chain(corners) {
             let fuel_w = fuel(load);
             let waste_w = fuel_w - work.indicated_power_w(fuel_w);
             let exhaust_w =

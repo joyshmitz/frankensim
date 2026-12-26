@@ -3614,6 +3614,7 @@ fn a_machine_whose_data_do_not_fit_is_refused_and_keeps_what_it_had() {
         ("JACKET_HEAT_KW", &[100.0, 4_600.0]),
         // Every share alone is possible; at half load the exhaust would be left below zero.
         ("OTHER_HEAT_KW", &[50.0, 1_400.0, 75.0, 190.0, 100.0, 230.0]),
+        ("OTHER_HEAT_KW", &[50.0, 140.0, 50.5, 1_400.0, 51.0, 140.0, 100.0, 230.0]),
         ("EXHAUST_FLOW_KG_H", &[100.0, 100.0]),
         ("THERMAL_RECOVERY_PCT", &[100.0, 70.0]),
     ] {
